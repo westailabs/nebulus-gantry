@@ -420,7 +420,9 @@ def test_build_manifest_assigns_every_sample_file_from_its_header():
     by = {c["name"]: c for c in m["clients"]}
     assert set(by) == {"Dana and Riley Whitfield", "Harbor Lane Bakery LLC", "Samuel Okafor", "Marisol Vega",
                        "Vega Consulting LLC"}
-    assert by["Harbor Lane Bakery LLC"]["documents"] == ["SAMPLE_whitfield_engagement_letter_2025.txt"]
+    # its engagement letter, plus the owner's 1099 summary (fixture include_files) so it can be asked about alone
+    assert by["Harbor Lane Bakery LLC"]["documents"] == ["SAMPLE_whitfield_engagement_letter_2025.txt",
+                                                         "SAMPLE_whitfield_2025_1099_summary.txt"]
     assert by["Vega Consulting LLC"]["documents"] == ["SAMPLE_vega_consulting_2025_1099_summary.txt"]
     assert m["firm_documents"] == ["SAMPLE_document_requests_2026-11.txt"]
     assert by["Marisol Vega"]["documents"] == ["SAMPLE_requests_vega_2026-11.txt"]
@@ -443,5 +445,12 @@ def test_build_manifest_rejects_a_file_with_no_known_client(tmp_path):
 
 def test_build_manifest_rejects_a_client_with_no_file(tmp_path):
     (tmp_path / "SAMPLE_x.txt").write_text("SYNTHETIC SAMPLE\nClient: Samuel Okafor\n")
+    clients = [{**c, "include_files": []} for c in seed.load_clients()]
     with pytest.raises(ValueError, match="has no SAMPLE file"):
+        seed.build_manifest([tmp_path / "SAMPLE_x.txt"], clients)
+
+
+def test_build_manifest_rejects_an_include_file_that_is_not_a_sample(tmp_path):
+    (tmp_path / "SAMPLE_x.txt").write_text("SYNTHETIC SAMPLE\nClient: Samuel Okafor\n")
+    with pytest.raises(ValueError, match="include_files"):
         seed.build_manifest([tmp_path / "SAMPLE_x.txt"], seed.load_clients())

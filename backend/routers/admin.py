@@ -8,6 +8,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session as DBSession
 
 from backend.dependencies import get_db
+from backend.models.client_manifest import ClientManifest
 from backend.models.session import Session
 from backend.models.user import User
 from backend.routers.auth import get_current_user
@@ -146,6 +147,8 @@ def delete_user(
         raise HTTPException(status_code=404, detail="User not found")
     # Delete associated sessions first to avoid FK constraint violations
     db.query(Session).filter(Session.user_id == user_id).delete()
+    # Client lists name clients; SQLite does not enforce the FK cascade, so remove them explicitly.
+    db.query(ClientManifest).filter(ClientManifest.user_id == user_id).delete()
     email, role = user.email, user.role
     db.delete(user)
     db.commit()

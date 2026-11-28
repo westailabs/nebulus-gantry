@@ -2,7 +2,7 @@ from datetime import datetime
 from enum import Enum
 import json
 
-from pydantic import BaseModel, field_validator
+from pydantic import BaseModel, Field, field_validator
 
 
 class ConversationResponse(BaseModel):
@@ -56,7 +56,7 @@ class ConversationDetailResponse(BaseModel):
 
 
 class SendMessageRequest(BaseModel):
-    content: str
+    content: str = Field(max_length=8000)  # bounds the client resolver's work
     model: str | None = None
 
 

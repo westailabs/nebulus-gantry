@@ -1,11 +1,12 @@
 {
- "_comment": "Clients of the synthetic SAMPLE corpus, for scripts/cpa_demo_seed.py. 'match' is the name the seed looks for in each SAMPLE file's Client:/Taxpayers: header (parenthesized notes ignored) to assign the file. A header naming several clients goes to all of them if they explicitly share (may_share_with, both ways), else it is firm-wide. 'Vega' is an alias of two unrelated clients on purpose: 'the Vega return' must ask which. A household and its LLC are separate clients linked by parent_household and an explicit share list. Fictional names only.",
+ "_comment": "Clients of the synthetic SAMPLE corpus, for scripts/cpa_demo_seed.py. 'match' is the name the seed looks for in each SAMPLE file's Client:/Taxpayers: header (parenthesized notes ignored) to assign the file. A header naming several clients goes to all of them if they explicitly share (may_share_with, both ways), else it is firm-wide. 'Vega' is an alias of two unrelated clients on purpose: 'the Vega return' must ask which. A household and its LLC are separate clients linked by parent_household and an explicit share list. 'include_files' adds files whose header names another client to this client too (the bakery's own 1099-K sits in the owner's 1099 summary), so the entity named alone can reach them. Fictional names only.",
  "clients": [
   {"id": "whitfield-household", "name": "Dana and Riley Whitfield", "type": "household", "match": "Whitfield",
    "aliases": ["Whitfield", "Whitfields", "Dana Whitfield", "Riley Whitfield", "Dana", "Riley"],
    "may_share_with": ["harbor-lane-bakery"]},
   {"id": "harbor-lane-bakery", "name": "Harbor Lane Bakery LLC", "type": "entity", "match": "Harbor Lane Bakery",
    "parent_household": "whitfield-household",
+   "include_files": ["SAMPLE_whitfield_2025_1099_summary.txt"],
    "aliases": ["Harbor Lane Bakery LLC", "Harbor Lane Bakery", "the bakery"],
    "may_share_with": ["whitfield-household"]},
   {"id": "okafor", "name": "Samuel Okafor", "type": "individual", "match": "Okafor",

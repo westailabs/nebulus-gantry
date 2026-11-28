@@ -222,6 +222,19 @@ def load_clients(path: Path = DEFAULT_CLIENTS) -> list[dict]:
     return json.loads(path.read_text())["clients"]
 
 
+def _add_included_files(files: list[Path], clients: list[dict], rows: list[dict], firm: list[str]) -> None:
+    """Files that belong to a client although another name heads them (fixture 'include_files')."""
+    names = {f.name for f in files}
+    for c, row in zip(clients, rows):
+        for extra in c.get("include_files") or []:
+            if extra not in names:
+                raise ValueError(f"client {c['name']!r}: include_files names {extra!r}, which is not a SAMPLE file")
+            if extra in firm:
+                raise ValueError(f"client {c['name']!r}: include_files names the firm-wide file {extra!r}")
+            if extra not in row["documents"]:
+                row["documents"].append(extra)
+
+
 def build_manifest(files: list[Path], clients: list[dict]) -> dict:
     """The collection's client list, derived from the SAMPLE files themselves.
 
@@ -257,6 +270,7 @@ def build_manifest(files: list[Path], clients: list[dict]) -> dict:
                 year = int(a or b)
                 if year not in row["tax_years"]:
                     row["tax_years"].append(year)
+    _add_included_files(files, clients, rows, firm)
     for row in rows:
         if not row["documents"]:
             raise ValueError(f"client {row['name']!r} has no SAMPLE file of its own")

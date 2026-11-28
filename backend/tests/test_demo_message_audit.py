@@ -88,8 +88,21 @@ def admin(db):
 
 
 def _scoped_conversation(client, db, token):
+    """A conversation scoped to collection 1, which has a client list and the Whitfield 1040 as document 7
+    (demo mode is default-deny: a scoped thread needs a manifest and a named client to be answered)."""
+    from backend.models.client_manifest import ClientManifest
+    from backend.models.collection import Collection
+    from backend.models.document import Document
     conv = client.post("/api/chat/conversations", cookies={"session_token": token}).json()
     c = db.get(Conversation, conv["id"])
+    if not db.get(Collection, 1):
+        db.add(Collection(id=1, user_id=c.user_id, name="SAMPLE Clients (synthetic)"))
+        db.add(Document(id=7, user_id=c.user_id, collection_id=1, filename="SAMPLE_whitfield_2025_form1040_summary.txt",
+                        content_type="txt", file_size=1, chunk_count=1, status="ready"))
+        db.add(ClientManifest(collection_id=1, user_id=c.user_id, manifest=json.dumps({
+            "clients": [{"id": "w", "name": "Dana and Riley Whitfield", "aliases": ["Whitfield"],
+                         "documents": ["SAMPLE_whitfield_2025_form1040_summary.txt"]}],
+            "firm_documents": [], "terms": []})))
     c.document_scope = json.dumps([{"type": "collection", "id": 1}])
     db.commit()
     return conv["id"]
@@ -112,7 +125,7 @@ def _send(client, conv_id, token, sources):
          patch("backend.routers.chat._create_document_service") as mk_docs:
         mk_docs.return_value.retrieve_sources.return_value = sources
         MockLLM.return_value = MagicMock(stream_chat=fake_stream, last_usage=None)
-        r = client.post(f"/api/chat/conversations/{conv_id}/messages", json={"content": "What AGI?"},
+        r = client.post(f"/api/chat/conversations/{conv_id}/messages", json={"content": "What AGI did we file for Whitfield?"},
                         cookies={"session_token": token})
     assert r.status_code == 200
     return r

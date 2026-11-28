@@ -22,3 +22,8 @@ exclude =
 ignore = E501, W503, E203
 # Set a reasonable max complexity to prevent the AI from refactoring perfectly working complex code
 max-complexity = 13
+# Fixtures imported from another test module are re-declared as test parameters: pytest idiom, not a bug.
+per-file-ignores =
+    backend/tests/test_id_mask.py: F811
+    backend/tests/test_lookout_probes.py: F811
+    backend/tests/test_plumb_probes.py: F811

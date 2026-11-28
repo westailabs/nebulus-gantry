@@ -30,6 +30,7 @@ from backend.models.conversation import Conversation  # noqa: E402
 from backend.models.document import Document  # noqa: E402
 from backend.services.auth_service import AuthService  # noqa: E402
 from backend.services.client_resolver import resolve  # noqa: E402
+from backend.services.document_service import client_min_similarity  # noqa: E402
 
 REPO = Path(__file__).resolve().parents[2]
 _spec = importlib.util.spec_from_file_location("cpa_demo_seed_for_resolver", REPO / "scripts" / "cpa_demo_seed.py")
@@ -53,7 +54,7 @@ def test_every_unknown_client_question_in_the_calibration_set_is_refused_before_
 
 def test_starter_cards_resolve_firm_wide_or_to_whitfield():
     got = {c["id"]: resolve(c["prompt"], MANIFEST) for c in CARDS}
-    assert got["missing-documents"].kind == "none"  # firm-wide roll-up
+    assert got["missing-documents"].kind == "firm"  # the one allowed firm-wide ask: roll-up only
     # the 1099 card names the household and its LLC, which explicitly share: one scope
     assert (got["client-1099s"].kind, got["client-1099s"].clients) == ("clients", [WHITFIELD, BAKERY])
     for cid in ("irs-notice", "client-1099s", "yoy-return-changes"):
@@ -98,7 +99,8 @@ def test_household_and_entity_are_separate_clients_linked_only_by_an_explicit_sh
 def test_a_name_that_fits_two_clients_asks_which(q):
     r = resolve(q, MANIFEST)
     assert (r.kind, sorted(r.clients)) == ("ambiguous", ["Marisol Vega", "Vega Consulting LLC"])
-    assert resolve("And their refund?", MANIFEST, [q]).kind == "none"  # an open question never binds
+    again = resolve("And their refund?", MANIFEST, [q])  # an open question is asked again, never firm-wide
+    assert (again.kind, again.bound) == ("ambiguous", True)
 
 
 @pytest.mark.parametrize("q", ["Compare Whitfield's AGI to Okafor's.", "Who paid more tax, Whitfield or Okafor?",
@@ -121,11 +123,11 @@ def test_pronoun_follow_up_keeps_the_client_until_a_new_name_or_a_firm_wide_ques
     assert (r.kind, r.clients, r.bound) == ("clients", [WHITFIELD], True)
     assert resolve("And Okafor's?", MANIFEST, hist).clients == ["Samuel Okafor"]
     assert resolve("And her refund?", MANIFEST, ["Which clients are missing documents?"] + hist).kind == "none"
-    assert resolve("Which clients still owe us documents?", MANIFEST, hist).kind == "none"
+    assert resolve("Which clients still owe us documents?", MANIFEST, hist).kind == "firm"
     assert resolve("And their refund?", MANIFEST, ["What about Acme Corp's return?"]).kind == "unknown"
 
 
-def test_generic_questions_with_no_name_stay_firm_wide_and_no_manifest_means_no_change():
+def test_questions_with_no_name_resolve_to_none_and_no_manifest_means_no_change():
     assert resolve("Write a haiku about the ocean.", MANIFEST).kind == "none"
     assert resolve("What did we file for a client named Zed Quinn?", None).kind == "none"
     assert resolve("What did we file for a client named Zed Quinn?", {"clients": []}).kind == "none"
@@ -249,7 +251,8 @@ def test_near_miss_asks_to_confirm_without_llm(demo):
     assert "Did you mean Dana and Riley Whitfield?" in out["text"]
 
 
-def test_named_client_searches_only_that_clients_files(demo):
+def test_named_client_searches_only_that_clients_files(demo, monkeypatch):
+    monkeypatch.setenv("GANTRY_MIN_SOURCE_SIMILARITY", "0.42")
     out = _send(demo, "What was Dana Whitfield's 2025 AGI?")
     assert len(out["retrieve"]) == 1 and out["llm_calls"]
     files = _scoped_files(demo, out["retrieve"][0])
@@ -257,7 +260,8 @@ def test_named_client_searches_only_that_clients_files(demo):
     assert "SAMPLE_document_requests_2026-11.txt" not in files
     assert not any("okafor" in f or "vega" in f for f in files)
     assert out["meta"]["client_resolution"]["clients"] == [WHITFIELD]
-    assert out["retrieve"][0].kwargs["min_similarity"] == 0.0  # the client filter is the gate
+    # the client filter is the main gate; the calibrated client floor (0.38) keeps off-topic asks out
+    assert out["retrieve"][0].kwargs["min_similarity"] == client_min_similarity() == 0.38
 
 
 @pytest.mark.parametrize("q,refusal", [("Compare Whitfield's AGI to Okafor's.", "multiple_client"),
@@ -294,10 +298,11 @@ def test_pronoun_follow_up_stays_on_the_bound_client(demo):
     assert all("whitfield" in f for f in _scoped_files(demo, out["retrieve"][0]))
 
 
-def test_firm_wide_question_keeps_the_thread_scope(demo):
+def test_firm_wide_question_searches_only_the_roll_up_under_the_normal_floor(demo):
     out = _send(demo, CARDS[0]["prompt"])
-    assert out["retrieve"][0].kwargs["document_scope"] == [{"type": "collection", "id": demo["col"]}]
-    assert out["meta"]["client_resolution"]["kind"] == "none"
+    assert out["meta"]["client_resolution"]["kind"] == "firm"
+    assert _scoped_files(demo, out["retrieve"][0]) == {"SAMPLE_document_requests_2026-11.txt"}
+    assert out["retrieve"][0].kwargs["min_similarity"] is None  # M9: the 0.42 floor stays on this path
 
 
 def test_scoped_demo_threads_get_no_ltm_or_graph_context(demo):
@@ -305,10 +310,15 @@ def test_scoped_demo_threads_get_no_ltm_or_graph_context(demo):
     assert out["ltm"] is False
 
 
-def test_without_demo_mode_ltm_is_still_used(demo, monkeypatch):
+def test_isolation_follows_the_manifest_not_the_demo_flag(demo, db, monkeypatch):
     monkeypatch.setattr(settings, "demo_mode", False)
     out = _send(demo, "What was Dana Whitfield's 2025 AGI?")
-    assert out["ltm"] is True
+    assert out["ltm"] is False  # a client manifest is present: no LTM, no history replay
+    assert [m["role"] for m in out["llm_calls"][0]] == ["system", "user"]
+    db.delete(db.get(ClientManifest, demo["col"]))
+    db.commit()
+    plain = _send(demo, "What was Dana Whitfield's 2025 AGI?")
+    assert plain["ltm"] is True and len(plain["llm_calls"][0]) > 2  # plain Gantry keeps LTM and history
 
 
 def test_unknown_client_refusal_is_audited(demo, db):
@@ -316,7 +326,7 @@ def test_unknown_client_refusal_is_audited(demo, db):
     _send(demo, "What was Acme Corp's Q3 payroll tax deposit?")
     row = db.query(AuditEvent).filter_by(action="chat.query").order_by(AuditEvent.id.desc()).first()
     detail = json.loads(row.detail) if isinstance(row.detail, str) else row.detail
-    assert detail["outcome"] == "unknown_client" and detail["client_resolution"]["names"] == ["Acme Corp"]
+    assert detail["outcome"] == "unknown_client" and detail["client_resolution"]["names"] == []  # not stored
     reply = db.query(__import__("backend.models.message", fromlist=["Message"]).Message).filter_by(
         role="assistant").order_by(__import__("backend.models.message", fromlist=["Message"]).Message.id.desc()).first()
     assert "Clients on file:" in reply.content and "Samuel Okafor" in reply.content
@@ -343,9 +353,166 @@ def test_manifest_is_removed_with_its_collection(demo, db):
     assert db.query(ClientManifest).count() == 0
 
 
-def test_demo_date_note_names_today_and_asks_for_later_file_activity():
+def test_date_note_names_today_and_forbids_a_citation_for_the_comparison():
     from datetime import date
 
     from backend.routers.chat import _DATE_NOTE
     note = _DATE_NOTE.format(today=date(2026, 11, 28).isoformat())
-    assert "Today is 2026-11-28" in note and "already past" in note and "received" in note
+    assert "Today is 2026-11-28" in note and "earlier than today" in note and "later sent or received" in note
+    assert "do not put a [n] citation on that sentence" in note
+
+
+# -- default-deny (Lookout INF-9, Plumb r6): nothing unresolved reaches retrieval --------------
+
+
+def _refused_before_anything(out, refusal):
+    assert out["meta"]["refused"] is True and out["meta"]["refusal"] == refusal
+    assert out["retrieve"] == [] and out["llm_calls"] == [] and out["meta"]["sources"] == []
+
+
+@pytest.mark.parametrize("q", [
+    "how much did northwind llc pay in 2025 payroll taxes?",  # lowercase
+    "Hendersons: what is still outstanding for 2025?",  # sentence-initial
+    "Acme's payroll tax deposit for Q3?",
+    "what did we file for zed quinn",
+    "What did ACME CORP pay in payroll tax?",
+    "write a haiku about the ocean",
+    "What was the AGI?",
+])
+def test_an_ask_that_names_no_client_is_refused_not_searched_firm_wide(demo, q):
+    _refused_before_anything(_send(demo, q), "no_client")
+
+
+def test_the_no_client_reply_says_how_to_get_the_roll_up(demo):
+    out = _send(demo, "write a haiku about the ocean")
+    assert "Which client is this about?" in out["text"] and "Samuel Okafor" in out["text"]
+    assert "which clients are missing documents" in out["text"]
+
+
+@pytest.mark.parametrize("q", ["Which clients are missing documents?", "Which client got an IRS notice?",
+                               "Who else got a CP2000?", "Is there any client with a CP2000 notice?",
+                               "What are the other open requests?"])
+def test_firm_wide_cues_search_the_roll_up_only(demo, q):
+    out = _send(demo, q)
+    assert out["meta"]["client_resolution"]["kind"] == "firm"
+    assert _scoped_files(demo, out["retrieve"][0]) == {"SAMPLE_document_requests_2026-11.txt"}
+    assert out["retrieve"][0].kwargs["min_similarity"] is None
+
+
+def test_a_firm_wide_cue_ends_the_binding_to_the_last_client(demo):
+    _send(demo, "What was Samuel Okafor's 2025 AGI?")
+    out = _send(demo, "Which client got an IRS notice?")
+    assert out["meta"]["client_resolution"]["kind"] == "firm" and out["meta"]["client_resolution"]["clients"] == []
+
+
+@pytest.mark.parametrize("q,kind", [
+    ("What is Dana Smith's 2025 AGI?", "confirm"),  # known first name, unknown surname
+    ("Compare Whitfield with Acme Corp", "unknown"),
+    ("Compare Whitfield's AGI to Acme Corp's.", "unknown"),
+    ("Did Dana Whitfield pay Northwind LLC anything?", "unknown"),
+])
+def test_a_known_client_plus_an_unknown_one_is_never_silently_dropped(demo, q, kind):
+    out = _send(demo, q)
+    _refused_before_anything(out, f"{kind}_client")
+
+
+def test_the_partial_name_asks_and_yes_binds_the_suggested_client(demo):
+    out = _send(demo, "What is Dana Smith's 2025 AGI?")
+    assert "Did you mean Dana and Riley Whitfield?" in out["text"] and "Dana Smith" in out["text"]
+    yes = _send(demo, "yes")
+    assert yes["meta"]["client_resolution"]["clients"] == [WHITFIELD]
+    assert yes["llm_calls"][0][-1]["content"] == "What is Dana Smith's 2025 AGI?"  # the confirmed question
+
+
+def test_a_lone_place_name_is_not_a_client(demo):
+    out = _send(demo, "Is the 1099-INT interest Dana Whitfield received taxable in Missouri?")
+    assert out["meta"]["client_resolution"]["kind"] == "clients" and out["llm_calls"]
+
+
+def test_the_binding_survives_confirm_yes_and_a_follow_up(demo):
+    _send(demo, "What was the 2025 AGI on the Whitfeild return?")
+    assert _send(demo, "yes")["meta"]["client_resolution"]["bound"] is True
+    out = _send(demo, "And what was her refund?")
+    assert out["meta"]["client_resolution"]["clients"] == [WHITFIELD] and out["llm_calls"]
+
+
+@pytest.mark.parametrize("first,refusal", [("Compare Whitfield's AGI to Okafor's.", "multiple_client"),
+                                           ("Show me the Vega return.", "ambiguous_client"),
+                                           ("What about the Whitfeild return?", "confirm_client"),
+                                           ("What about Acme Corp's return?", "unknown_client")])
+def test_a_follow_up_after_an_unresolved_turn_asks_again_instead_of_going_firm_wide(demo, first, refusal):
+    _send(demo, first)
+    _refused_before_anything(_send(demo, "And what was their refund?"), refusal)
+
+
+def test_yes_must_be_only_an_affirmation_to_confirm(demo):
+    _send(demo, "What about the Whitfeild return?")
+    _refused_before_anything(_send(demo, "yes what about taxes"), "confirm_client")
+
+
+def test_no_client_manifest_in_demo_mode_fails_closed(demo, db):
+    db.delete(db.get(ClientManifest, demo["col"]))
+    db.commit()
+    _refused_before_anything(_send(demo, "What was Dana Whitfield's 2025 AGI?"), "no_manifest")
+
+
+def test_a_resolver_error_fails_closed(demo):
+    with patch("backend.routers.chat.resolve", side_effect=RuntimeError("boom")):
+        _refused_before_anything(_send(demo, "What was Dana Whitfield's 2025 AGI?"), "client_error")
+
+
+def test_a_message_over_8000_characters_is_rejected(demo):
+    r = demo["client"].post(f"/api/chat/conversations/{demo['conv']}/messages", json={"content": "x" * 8001},
+                            cookies={"session_token": demo["token"]})
+    assert r.status_code == 422
+
+
+def test_bakery_named_alone_reaches_its_1099s_and_okafor_does_not(demo):
+    out = _send(demo, "Summarize the 1099s for Harbor Lane Bakery LLC.")
+    files = _scoped_files(demo, out["retrieve"][0])
+    assert files == {"SAMPLE_whitfield_engagement_letter_2025.txt", "SAMPLE_whitfield_2025_1099_summary.txt"}
+
+
+def test_the_client_floor_is_calibrated_and_never_above_the_global_floor(monkeypatch):
+    monkeypatch.delenv("GANTRY_CLIENT_MIN_SIMILARITY", raising=False)
+    monkeypatch.setenv("GANTRY_MIN_SOURCE_SIMILARITY", "0.42")
+    assert client_min_similarity() == 0.38
+    monkeypatch.setenv("GANTRY_CLIENT_MIN_SIMILARITY", "0.9")
+    assert client_min_similarity() == 0.42
+    monkeypatch.setenv("GANTRY_MIN_SOURCE_SIMILARITY", "0")
+    assert client_min_similarity() == 0.0
+    monkeypatch.setenv("GANTRY_MIN_SOURCE_SIMILARITY", "0.42")
+    monkeypatch.setenv("GANTRY_CLIENT_MIN_SIMILARITY", "junk")
+    assert client_min_similarity() == 0.38
+
+
+def test_the_date_note_is_only_for_deadline_questions_over_a_deadline_source():
+    from backend.routers.chat import _wants_date_note
+    cp = "Response due by 2026-10-02."
+    assert _wants_date_note("When is the response to the Whitfield CP2000 notice due?", cp)
+    assert not _wants_date_note(CARDS[3]["prompt"], cp)  # the yoy card: no deadline in the question
+    assert not _wants_date_note("When is the response due?", "AGI $89,214")  # no deadline in the sources
+
+
+def test_put_manifest_is_audited_with_counts_only_and_a_change_is_recorded(demo, db):  # M10
+    from backend.models.audit_event import AuditEvent
+    row = db.query(AuditEvent).filter_by(action="collection.clients_set").order_by(AuditEvent.id.desc()).first()
+    assert row is not None and row.resource_id == demo["col"]
+    detail = json.loads(row.detail) if isinstance(row.detail, str) else row.detail
+    assert detail == {"clients": 5, "firm_documents": 1}
+    blob = json.dumps(detail)
+    assert not any(n in blob for n in ("Whitfield", "Okafor", "Vega", "Bakery"))
+
+
+def test_manifest_schema_rejects_ids_that_collide_or_point_nowhere(demo):
+    url = f"/api/documents/collections/{demo['col']}/clients"
+    ck = {"session_token": demo["token"]}
+    put = lambda body: demo["client"].put(url, json=body, cookies=ck).status_code  # noqa: E731
+    assert put({"clients": [{"id": "a", "name": "A"}, {"id": "a", "name": "B"}]}) == 422
+    assert put({"clients": [{"id": "a", "name": "A", "may_share_with": ["ghost"]}]}) == 422
+    assert put({"clients": [{"id": "a", "name": "A", "parent_household": "ghost"}]}) == 422
+    assert put({"clients": [{"name": "A", "type": "banana"}]}) == 422
+    assert put({"clients": [{"name": "A", "evil": 1}]}) == 422
+    assert put({"clients": [{"name": "A"}], "terms": ["w"] * 3001}) == 422
+    assert put({"clients": [{"name": f"c{i}"} for i in range(201)]}) == 422
+    assert put(MANIFEST) == 200
