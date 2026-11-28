@@ -39,8 +39,12 @@ _SENTENCE_START = re.compile(r"(^|[.?!:;]\s*)$")
 # Capitalized words that are never a client name on their own.
 _NOT_NAMES = frozenset(
     "i ok okay yes no please thanks hi hello january february march april may june july august "
-    "september october november december monday tuesday wednesday thursday friday saturday sunday".split()
+    "september october november december monday tuesday wednesday thursday friday saturday sunday "
+    # tax and document words that start a capitalized phrase mid-question ("Okafor's Social Security number")
+    "social security medicare medicaid schedule form notice letter return filing federal state estimated "
+    "engagement adjusted gross income qualified business roth traditional quarter tax taxable refund".split()
 )
+_PLURAL_ACRONYM = re.compile(r"^[A-Z0-9][A-Z0-9&-]*[A-Z]s$")  # AGIs, EINs, ITINs
 # Cues that a question is about the firm as a whole, not one client. They end any binding to an
 # earlier client and (with no client named) select the firm-wide roll-up only.
 _FIRM_CUES = frozenset({"clients", "client", "firm", "everyone", "anyone", "everybody", "other", "others", "any"})
@@ -129,6 +133,7 @@ def _name_runs(text: str, spans: list[tuple[int, int]], terms: set[str]) -> list
         is_name = company_tail or (
             word[:1].isupper()
             and not word.isupper()
+            and not _PLURAL_ACRONYM.match(word)
             and not any(ch.isdigit() for ch in word)
             and not _SENTENCE_START.search(text[: m.start()])
             and not any(s <= m.start() < e for s, e in spans)

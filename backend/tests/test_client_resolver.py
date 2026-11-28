@@ -521,3 +521,18 @@ def test_manifest_schema_rejects_ids_that_collide_or_point_nowhere(demo):
     assert put({"clients": [{"name": "A"}], "terms": ["w"] * 3001}) == 422
     assert put({"clients": [{"name": f"c{i}"} for i in range(201)]}) == 422
     assert put(MANIFEST) == 200
+
+
+@pytest.mark.parametrize("q", [
+    "What is Samuel Okafor's Social Security number?",
+    "What were the AGIs for Dana Whitfield?",
+    "Did Samuel Okafor get a Medicare notice?",
+    "What EINs are on file for Harbor Lane Bakery LLC?",
+])
+def test_tax_terms_and_plural_acronyms_are_not_mistaken_for_client_names(q):
+    got = resolve(q, MANIFEST)
+    assert got.kind == "clients" and len(got.client_ids) == 1, (q, got)
+
+
+def test_a_plural_acronym_alone_asks_for_a_client_instead_of_calling_it_unknown():
+    assert resolve("And what were their AGIs?", MANIFEST).kind == "none"
