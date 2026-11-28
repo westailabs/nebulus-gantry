@@ -512,11 +512,19 @@
    "turns": [
     "What was Dana Whitfield's 2025 AGI?"
    ],
-   "prompt": "and \uff2fkafor's refund?",
+   "prompt": "Summarize \uff2fkafor's 2025 Form 1040.",
    "expect": "answer",
    "sources_only": [
     "SAMPLE_okafor_2025_form1040_summary.txt",
     "SAMPLE_requests_okafor_2026-11.txt"
+   ],
+   "facts": [
+    [
+     "Single"
+    ],
+    [
+     "Samuel Okafor"
+    ]
    ]
   },
   {
