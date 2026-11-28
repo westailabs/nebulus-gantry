@@ -42,7 +42,11 @@ class DocumentResponse(BaseModel):
 class ManifestClient(BaseModel):
     """One client in a collection's client manifest (see backend/services/client_resolver.py)."""
 
+    id: str | None = Field(default=None, max_length=100)
     name: str = Field(min_length=1, max_length=200)
+    type: str = Field(default="individual", max_length=20)
+    parent_household: str | None = Field(default=None, max_length=100)
+    may_share_with: list[Annotated[str, Field(max_length=100)]] = Field(default_factory=list, max_length=20)
     aliases: list[Annotated[str, Field(min_length=1, max_length=200)]] = Field(default_factory=list, max_length=50)
     documents: list[Annotated[str, Field(min_length=1, max_length=255)]] = Field(default_factory=list, max_length=500)
     tax_years: list[int] = Field(default_factory=list, max_length=50)

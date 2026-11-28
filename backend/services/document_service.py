@@ -492,8 +492,12 @@ class DocumentService:
         query: str,
         document_scope: list[dict] | None = None,
         top_k: int = 3,
+        min_similarity: float | None = None,
     ) -> list[dict]:
         """Retrieve the top document chunks for a query, honoring the scope.
+
+        ``min_similarity`` overrides GANTRY_MIN_SOURCE_SIMILARITY for this call (the chat
+        path passes 0 once the client is resolved: the client filter is the gate there).
 
         Args:
             user_id: The user ID
@@ -532,7 +536,7 @@ class DocumentService:
         # the raw top_k, then re-sort and truncate after the floor is applied.
         candidate_k = top_k if max_boost <= 0 else max(top_k * 3, top_k)
         results = self._search(user_id, query, where, candidate_k)
-        floor = _min_similarity()
+        floor = _min_similarity() if min_similarity is None else min_similarity
         boosted: list[dict] = []
         for r in results:
             item = dict(r)

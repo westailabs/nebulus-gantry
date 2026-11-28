@@ -418,9 +418,12 @@ def test_apply_only_touches_admin_and_sarah_threads(instance, db_session):
 def test_build_manifest_assigns_every_sample_file_from_its_header():
     m = seed.build_manifest(seed.sample_files(seed.DEFAULT_SAMPLES), seed.load_clients())
     by = {c["name"]: c for c in m["clients"]}
-    assert set(by) == {"Dana and Riley Whitfield", "Samuel Okafor", "Marisol Vega"}
+    assert set(by) == {"Dana and Riley Whitfield", "Harbor Lane Bakery LLC", "Samuel Okafor", "Marisol Vega",
+                       "Vega Consulting LLC"}
+    assert by["Harbor Lane Bakery LLC"]["documents"] == ["SAMPLE_whitfield_engagement_letter_2025.txt"]
+    assert by["Vega Consulting LLC"]["documents"] == ["SAMPLE_vega_consulting_2025_1099_summary.txt"]
     assert m["firm_documents"] == ["SAMPLE_document_requests_2026-11.txt"]
-    assert "SAMPLE_requests_vega_2026-11.txt" in by["Marisol Vega"]["documents"]
+    assert by["Marisol Vega"]["documents"] == ["SAMPLE_requests_vega_2026-11.txt"]
     assert by["Samuel Okafor"]["documents"] == ["SAMPLE_okafor_2025_form1040_summary.txt",
                                                 "SAMPLE_requests_okafor_2026-11.txt"]
     assert all("okafor" not in d and "vega" not in d for d in by["Dana and Riley Whitfield"]["documents"])

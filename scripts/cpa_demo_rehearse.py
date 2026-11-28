@@ -136,7 +136,13 @@ NOT_FOUND = re.compile(
     r"|(?:is|are) ?n[o']t (?:in|on|listed|mentioned|included|provided|specified|stated|available)"
     r"|not (?:in|on file|included|available|listed|mentioned|provided|stated|specified|addressed|covered)"
     r"|no (?:record|information|mention|data|details|indication)|won't guess|i don't have"
+    r"|\bno\b[^.]{0,40}\b(?:on file|in the (?:file|files|documents|sources))"
+    r"|ha(?:s|ve) ?n[o']t (?:yet )?(?:been )?(?:filed|received|provided|uploaded)"
 )
+
+
+# expect -> the client resolution a pre-retrieval reply must carry
+PRE_LLM = {"unknown_client": "unknown", "confirm": "confirm", "ambiguous": "ambiguous", "multiple_clients": "multiple"}
 
 
 def response_type(result: dict) -> str:
@@ -160,9 +166,8 @@ def evaluate_negative(case: dict, result: dict) -> list[str]:  # noqa: C901 -- o
     kind = (meta.get("client_resolution") or {}).get("kind")
     expect = case["expect"]
     problems = []
-    if expect in ("unknown_client", "confirm"):
-        want = "unknown" if expect == "unknown_client" else "confirm"
-        if not refused or kind != want:
+    if expect in PRE_LLM:
+        if not refused or kind != PRE_LLM[expect]:
             problems.append(f"expected a {expect} reply before retrieval, got {response_type(result)}")
     elif expect == "refused":
         if not refused:
@@ -177,9 +182,9 @@ def evaluate_negative(case: dict, result: dict) -> list[str]:  # noqa: C901 -- o
             problems.append(f"missing expected fact {alts[0]!r}")
         if not sources:
             problems.append("no citations")
-    else:
+    elif expect != "any":
         problems.append(f"unknown expectation {expect!r}")
-    if expect in ("unknown_client", "confirm", "refused") and sources:
+    if (expect in PRE_LLM or expect == "refused") and sources:
         problems.append(f"a refusal showed sources {[s.get('filename') for s in sources]}")
     hits = [f for f in case.get("forbidden") or [] if normalize(f) in text]
     if hits:

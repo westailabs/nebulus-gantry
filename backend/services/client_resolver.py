@@ -1,22 +1,26 @@
 """Deterministic client resolution for scoped chat (CPA demo "Client Files").
 
-A collection can carry a client manifest (written by scripts/cpa_demo_seed.py from the
-SAMPLE files it indexes): each client's name, aliases and document filenames, the firm-wide
-documents, and the capitalized words that occur in the documents ("terms"). Before retrieval
-the chat path calls resolve() to decide which client(s) a message is about:
+A collection can carry a client manifest (written by scripts/cpa_demo_seed.py from the SAMPLE
+files it indexes). Each client has an id, a type (household / individual / entity), aliases,
+its document filenames, an optional parent household and an explicit may_share_with list.
+The manifest also lists the firm-wide documents and the capitalized words that occur in the
+documents ("terms"). Before retrieval the chat path calls resolve():
 
-  clients  one or more known clients are named, or none is named and an earlier turn in the
-           thread named one (pronoun follow-ups): retrieve only those clients' documents
-           (the union for two or more). Firm-wide documents are left out.
-  unknown  a capitalized name that is not a client, an alias or a document word, and no
-           known client: answer "I don't have files for X" with no retrieval and no LLM call.
-  confirm  a near-miss of a known name ("Whitfeild"): ask to confirm, no LLM call.
-  none     no client named and nothing bound, or a firm-wide question ("which clients ..."):
-           search everything in scope; the similarity floor stays the backstop.
+  clients    exactly one client is named (or several that explicitly share with each other,
+             e.g. a household and its own LLC), or none is named and an earlier turn named
+             one (pronoun follow-up): retrieve only those clients' documents.
+  unknown    a capitalized name that is no client, alias or document word, and no client:
+             "I don't have files for X", no retrieval, no LLM call.
+  ambiguous  one mention fits several clients ("the Vega return"): ask which. No LLM call.
+  confirm    a near-miss of a known name ("Whitfeild"): ask to confirm. No LLM call.
+  multiple   two clients that do not share were named: decline to mix them, ask for one
+             at a time. No LLM call.
+  none       no client named and nothing bound, or a firm-wide question ("which clients"):
+             search everything in scope; the similarity floor stays the backstop.
 
 No client names live in code: every client word comes from the manifest. Known limits: an
-unknown name typed in lowercase ("zed quinn"), or only as the first word of a sentence, is
-not detected and falls back to the floor and the grounded prompt.
+unknown name typed in lowercase ("zed quinn"), or only as the first word of a sentence, is not
+detected and falls back to the floor and the grounded prompt.
 """
 from __future__ import annotations
 
@@ -35,24 +39,32 @@ _NOT_NAMES = frozenset(
 )
 # A question about the firm as a whole is never bound to the client of an earlier turn.
 _FIRM_WIDE = frozenset({"clients", "firm", "everyone", "anyone", "everybody"})
-_YES = frozenset({"yes", "yeah", "yep", "correct", "right", "sure", "y", "yes,"})
+_YES = frozenset({"yes", "yeah", "yep", "correct", "right", "sure", "y"})
 TYPO_CUTOFF = 0.8
 MAX_HISTORY = 10
+ASK_KINDS = ("unknown", "ambiguous", "confirm", "multiple")
 
 
 @dataclass
 class Resolution:
-    kind: str  # "clients" | "unknown" | "confirm" | "none"
-    clients: list[str] = field(default_factory=list)
+    kind: str  # "clients" | "unknown" | "ambiguous" | "confirm" | "multiple" | "none"
+    clients: list[str] = field(default_factory=list)  # client names (ambiguous: the candidates)
+    client_ids: list[str] = field(default_factory=list)
     documents: list[str] = field(default_factory=list)
-    names: list[str] = field(default_factory=list)  # unknown / near-miss words as typed
+    names: list[str] = field(default_factory=list)  # unknown / near-miss / ambiguous words as typed
     suggestion: str | None = None
     bound: bool = False
+    query: str | None = None  # the question to answer when "yes" confirms an earlier one
 
     def as_dict(self) -> dict:
         d = asdict(self)
         d.pop("documents")
+        d.pop("query")
         return d
+
+
+def _cid(client: dict) -> str:
+    return client.get("id") or client["name"]
 
 
 def _strip_possessive(word: str) -> str:
@@ -67,18 +79,25 @@ def _aliases(client: dict) -> list[str]:
     return sorted((a.strip() for a in names if a and a.strip()), key=len, reverse=True)
 
 
-def _alias_hits(text: str, clients: list[dict]) -> tuple[list[dict], list[tuple[int, int]]]:
+def _mentions(text: str, clients: list[dict]) -> list[tuple[tuple[int, int], list[dict]]]:
+    """Alias mentions as (span, clients that alias fits). A mention inside a longer one is dropped,
+    so "Marisol Vega" is one mention of one client even though "Vega" alone fits two."""
     lowered = text.lower()
-    hits: list[dict] = []
-    spans: list[tuple[int, int]] = []
+    found: dict[tuple[int, int], list[dict]] = {}
     for c in clients:
         for alias in _aliases(c):
             pattern = r"(?<![a-z0-9])" + re.escape(alias.lower()) + r"(?![a-z0-9])"
             for m in re.finditer(pattern, lowered):
-                spans.append(m.span())
-                if c not in hits:
-                    hits.append(c)
-    return hits, spans
+                found.setdefault(m.span(), [])
+                if c not in found[m.span()]:
+                    found[m.span()].append(c)
+    spans = sorted(found, key=lambda s: (s[0], -(s[1] - s[0])))
+    kept: list[tuple[tuple[int, int], list[dict]]] = []
+    for s in spans:
+        if any(k[0] <= s[0] and s[1] <= k[1] and k != s for k, _ in kept):
+            continue
+        kept.append((s, found[s]))
+    return kept
 
 
 def _name_phrases(text: str, spans: list[tuple[int, int]], terms: set[str]) -> list[str]:
@@ -120,13 +139,33 @@ def _documents(clients: list[dict]) -> list[str]:
     return seen
 
 
+def _share(a: dict, b: dict) -> bool:
+    """Both sides list each other in may_share_with (explicit, default empty)."""
+    return _cid(b) in (a.get("may_share_with") or []) and _cid(a) in (b.get("may_share_with") or [])
+
+
+def _chosen(clients: list[dict]) -> Resolution:
+    return Resolution("clients", clients=[c["name"] for c in clients], client_ids=[_cid(c) for c in clients],
+                      documents=_documents(clients))
+
+
 def _resolve_one(text: str, manifest: dict) -> Resolution:
     clients = manifest.get("clients") or []
-    hits, spans = _alias_hits(text, clients)
-    if hits:
-        return Resolution("clients", clients=[c["name"] for c in hits], documents=_documents(hits))
+    mentions = _mentions(text, clients)
+    if mentions:
+        for span, fits in mentions:
+            if len(fits) > 1:
+                return Resolution("ambiguous", clients=[c["name"] for c in fits], client_ids=[_cid(c) for c in fits],
+                                  names=[text[span[0]:span[1]]])
+        named: list[dict] = []
+        for _, fits in mentions:
+            if fits[0] not in named:
+                named.append(fits[0])
+        if all(_share(a, b) for i, a in enumerate(named) for b in named[i + 1:]):
+            return _chosen(named)
+        return Resolution("multiple", clients=[c["name"] for c in named], client_ids=[_cid(c) for c in named])
     terms = {t.lower() for t in manifest.get("terms") or []}
-    phrases = _name_phrases(text, spans, terms)
+    phrases = _name_phrases(text, [], terms)
     if not phrases:
         return Resolution("none")
     alias_words = {
@@ -158,13 +197,14 @@ def resolve(text: str, manifest: dict | None, history: list[str] | tuple = ()) -
         p = _resolve_one(prev, manifest)
         if p.kind == "none":
             continue
-        if p.kind == "confirm":
-            if words & _YES and len(words) <= 4:
-                chosen = [c for c in manifest["clients"] if c["name"] == p.suggestion]
-                return Resolution("clients", clients=[p.suggestion], documents=_documents(chosen), bound=True)
-            break
-        p.bound = True
-        return p
+        if p.kind == "confirm" and words & _YES and len(words) <= 4:
+            out = _chosen([c for c in manifest["clients"] if c["name"] == p.suggestion])
+            out.bound, out.query = True, prev
+            return out
+        if p.kind in ("clients", "unknown"):
+            p.bound = True
+            return p
+        break  # an open question (ambiguous / confirm / multiple) is never carried forward
     return res
 
 
@@ -180,17 +220,27 @@ def merge_manifests(manifests: list[dict]) -> dict:
     return out
 
 
-def unknown_client_message(names: list[str]) -> str:
-    shown = ", ".join(f'"{n}"' for n in names[:3]) or "that client"
-    return (
-        f"I don't have files for {shown} in Client Files, so I won't answer from another "
-        "client's documents. Check the client list in Client Files, or upload that client's "
-        "documents first."
-    )
+def _quoted(names: list[str]) -> str:
+    return ", ".join(f'"{n}"' for n in names[:3]) or "that client"
 
 
-def confirm_client_message(name: str, suggestion: str) -> str:
-    return (
-        f'I don\'t have a client named "{name}". Did you mean {suggestion}? '
-        f'Reply "yes" to use {suggestion}\'s files, or ask again with the client\'s name.'
-    )
+def _or_list(names: list[str]) -> str:
+    return names[0] if len(names) == 1 else ", ".join(names[:-1]) + " or " + names[-1]
+
+
+def reply_for(res: Resolution, on_file: list[str]) -> str | None:
+    """The fixed reply for a resolution answered before retrieval, else None."""
+    if res.kind == "unknown":
+        listing = f" Clients on file: {', '.join(on_file)}." if on_file else ""
+        return (f"I don't have files for {_quoted(res.names)} in Client Files, so I won't answer from "
+                f"another client's documents.{listing}")
+    if res.kind == "ambiguous":
+        return (f'"{res.names[0]}" matches more than one client: {_or_list(res.clients)}. '
+                "Which one do you mean? I won't guess.")
+    if res.kind == "confirm":
+        return (f'I don\'t have a client named "{res.names[0]}". Did you mean {res.suggestion}? '
+                f'Reply "yes" to use {res.suggestion}\'s files, or ask again with the client\'s name.')
+    if res.kind == "multiple":
+        return (f"I answer about one client at a time so their files never mix in one answer. "
+                f"Ask about {_or_list(res.clients).replace(' or ', ' first, then ', 1)}.")
+    return None

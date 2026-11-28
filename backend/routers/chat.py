@@ -2,6 +2,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 import time
 import uuid
 from typing import Literal
@@ -21,12 +22,7 @@ from backend.models.conversation import Conversation
 from backend.models.message import Message
 from backend.services.audit_service import AuditService, client_ip, event_to_dict
 from backend.services.chat_service import ChatService
-from backend.services.client_resolver import (
-    confirm_client_message,
-    merge_manifests,
-    resolve,
-    unknown_client_message,
-)
+from backend.services.client_resolver import ASK_KINDS, merge_manifests, reply_for, resolve
 from backend.services.document_service import (
     RetrievalError,
     cited_citations,
@@ -117,32 +113,35 @@ def _resolve_client(db: DBSession, user_id: int, document_scope: list[dict], con
                     history: list[str]):
     """Resolve the client(s) a scoped message is about, from the scoped collections' manifests.
 
-    Returns (resolution, per-client document scopes). Both are None when no scoped collection
-    has a client manifest (plain Gantry: behaviour unchanged). For kind "clients" there is one
-    document scope per resolved client that has documents uploaded (empty list if none).
+    Returns (resolution, document_scope, on_file). All None when no scoped collection has a
+    client manifest (plain Gantry: behaviour unchanged). For kind "clients" the scope is those
+    clients' own uploaded documents (empty list if none); on_file lists the client names.
     """
     col_ids = [s["id"] for s in document_scope or [] if s.get("type") == "collection"]
     if not col_ids:
-        return None, None
+        return None, None, None
     rows = db.query(ClientManifest).filter(
         ClientManifest.collection_id.in_(col_ids), ClientManifest.user_id == user_id
     ).all()
     if not rows:
-        return None, None
-    manifests = [json.loads(r.manifest) for r in rows]
-    res = resolve(content, merge_manifests(manifests), history)
+        return None, None, None
+    manifest = merge_manifests([json.loads(r.manifest) for r in rows])
+    on_file = [c["name"] for c in manifest["clients"]]
+    res = resolve(content, manifest, history)
     if res.kind != "clients":
-        return res, None
-    rows = db.query(Document.id, Document.filename).filter(
+        return res, None, on_file
+    docs = db.query(Document.id).filter(
         Document.user_id == user_id, Document.collection_id.in_(col_ids), Document.filename.in_(res.documents)
     ).all()
-    by_client = {c["name"]: set(c.get("documents") or []) for m in manifests for c in m.get("clients") or []}
-    scopes = []
-    for name in res.clients:
-        scope = [{"type": "document", "id": r.id} for r in rows if r.filename in by_client.get(name, ())]
-        if scope:
-            scopes.append(scope)
-    return res, scopes
+    return res, [{"type": "document", "id": d.id} for d in docs], on_file
+
+
+_SSN = re.compile(r"\b\d{3}-\d{2}-(\d{4})\b")
+
+
+def _mask_ids(results: list[dict]) -> list[dict]:
+    """Demo mode: SSN-shaped numbers reach neither the prompt nor the source chips in full."""
+    return [{**r, "chunk_text": _SSN.sub(r"***-**-\1", r.get("chunk_text") or "")} for r in results]
 
 
 def build_ltm_context(similar_messages: list, related_facts: list) -> str:
@@ -572,25 +571,28 @@ async def send_message(  # noqa: C901
             document_scope = json.loads(conversation.document_scope)
             history = [m.content for m in chat.get_messages(conversation_id)
                        if m.role == "user" and m.id != user_msg.id][::-1]
-            resolution, client_scopes = _resolve_client(db, user.id, document_scope, request.content, history)
-            if resolution is not None and resolution.kind == "unknown":
-                client_refusal = (unknown_client_message(resolution.names), "unknown_client")
-            elif resolution is not None and resolution.kind == "confirm":
-                client_refusal = (confirm_client_message(resolution.names[0], resolution.suggestion),
-                                  "confirm_client")
-            elif resolution is not None and resolution.kind == "clients" and not client_scopes:
-                client_refusal = (unknown_client_message(resolution.clients), "no_client_files")
+            resolution, client_scope, on_file = _resolve_client(
+                db, user.id, document_scope, request.content, history)
+            if resolution is not None and resolution.kind in ASK_KINDS:
+                client_refusal = (reply_for(resolution, on_file), f"{resolution.kind}_client")
+            elif resolution is not None and resolution.kind == "clients" and not client_scope:
+                client_refusal = (f"I don't have any documents on file for {', '.join(resolution.clients)} yet.",
+                                  "no_client_files")
             if client_refusal is None:
                 document_service = _create_document_service(db)
-                # One search per resolved client (two clients: top 2 of each), else the thread scope.
-                results = []
-                for scope in client_scopes or [document_scope]:
-                    results += document_service.retrieve_sources(
-                        user_id=user.id,
-                        query=request.content,
-                        document_scope=scope,
-                        top_k=3 if len(client_scopes or [None]) == 1 else 2,
-                    )
+                question = (resolution.query if resolution is not None and resolution.query else None) \
+                    or request.content
+                # A resolved client's own files are the gate; the floor stays the backstop only
+                # when no client is named.
+                results = document_service.retrieve_sources(
+                    user_id=user.id,
+                    query=question,
+                    document_scope=client_scope or document_scope,
+                    top_k=3,
+                    min_similarity=0.0 if client_scope else None,
+                )
+                if settings.demo_mode:
+                    results = _mask_ids(results)
                 citations = sources_to_citations(results)
                 rag_context = format_sources_context(results)
         except RetrievalError as e:
@@ -697,8 +699,15 @@ async def send_message(  # noqa: C901
     llm_messages = [
         {"role": "system", "content": system_content},
     ]
-    for msg in messages:
-        llm_messages.append({"role": msg.role, "content": msg.content})
+    if settings.demo_mode and rag_scoped:
+        # Scoped demo threads: only this turn's question goes to the model, so an earlier answer
+        # about another client cannot leak into this one (Purser T5). Follow-ups still work: the
+        # resolver binds the client and retrieval brings that client's files.
+        question = (resolution.query if resolution is not None and resolution.query else None) or request.content
+        llm_messages.append({"role": "user", "content": question})
+    else:
+        for msg in messages:
+            llm_messages.append({"role": msg.role, "content": msg.content})
 
     # Stream response from LLM — use requested model or default
     llm = LLMService()

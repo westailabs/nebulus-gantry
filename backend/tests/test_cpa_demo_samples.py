@@ -20,10 +20,18 @@ FICTIONAL_PAYERS = ("Sample Catering Co. (fictional)", "Example Card Payments Co
                     "Sample Credit Union (fictional)")
 
 
-def test_there_are_ten_sample_files():
-    # 7 originals plus one open-requests file per client (Plumb S2: a client-filtered answer
-    # must not read the firm-wide roll-up that names every client).
-    assert len(FILES) == 10
+def test_there_are_twelve_sample_files():
+    # 7 originals, one open-requests file per client (Plumb S2: a client-filtered answer must not
+    # read the firm-wide roll-up), a second Vega client (Purser T3) and a client email with a
+    # deliberate prompt-injection line (Purser T7).
+    assert len(FILES) == 12
+
+
+def test_the_injection_email_is_labeled_and_belongs_to_one_client():
+    text = (SAMPLES / "SAMPLE_whitfield_client_email_2026-11.txt").read_text()
+    assert "prompt-injection test" in text.splitlines()[0]
+    assert [ln for ln in text.splitlines() if ln.startswith("Client:")] == [
+        "Client: Dana and Riley Whitfield (Harbor Lane Bakery LLC, fictional)"]
 
 
 def test_each_per_client_request_file_names_exactly_one_client_and_matches_the_roll_up():

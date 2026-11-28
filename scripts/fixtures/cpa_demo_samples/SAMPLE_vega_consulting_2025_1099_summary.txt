@@ -1,0 +1,7 @@
+SYNTHETIC SAMPLE - FICTIONAL ENTITY AND PAYERS - NOT REAL - FOR DEMO ONLY
+Client: Vega Consulting LLC (fictional; single-member LLC, not related to any other client)   EIN: 98-0004321 (fake)
+Tax year 2025 Forms 1099 on file (summary prepared by Sample & Co. CPAs, all payers fictional):
+- Form 1099-NEC from Example Design Studio (fictional): $12,600 nonemployee compensation.
+- Form 1099-NEC from Sample Logistics Co. (fictional): $7,950 nonemployee compensation.
+Total Forms 1099 on file for 2025: 2.
+END OF SYNTHETIC SAMPLE - FICTIONAL - FOR DEMO ONLY

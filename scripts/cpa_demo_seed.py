@@ -214,6 +214,10 @@ _OUTSTANDING = re.compile(r"^\s*Outstanding:\s*(.+?)\s*$", re.MULTILINE)
 _CAPITALIZED = re.compile(r"\b[A-Z][a-z][A-Za-z]*\b")
 
 
+def _shares(a: dict, b: dict) -> bool:
+    return b["id"] in (a.get("may_share_with") or []) and a["id"] in (b.get("may_share_with") or [])
+
+
 def load_clients(path: Path = DEFAULT_CLIENTS) -> list[dict]:
     return json.loads(path.read_text())["clients"]
 
@@ -221,33 +225,38 @@ def load_clients(path: Path = DEFAULT_CLIENTS) -> list[dict]:
 def build_manifest(files: list[Path], clients: list[dict]) -> dict:
     """The collection's client list, derived from the SAMPLE files themselves.
 
-    A file belongs to the one client whose 'match' word appears in its Client:/Taxpayers:
-    header; a header naming several clients makes it firm-wide (the requests roll-up). Every
-    file must name a known client and every client must own a file, so the list cannot drift
-    from the corpus. Names come from the fixture and the files, never from product code.
+    A file belongs to the client whose 'match' name appears in its Client:/Taxpayers: header
+    (parenthesized notes ignored). A header naming several clients goes to all of them if they
+    explicitly share with each other (a household and its LLC), else the file is firm-wide (the
+    requests roll-up). Every file must name a known client and every client must own a file, so
+    the list cannot drift from the corpus. Names come from the fixture and the files, never from
+    product code.
     """
-    rows = [{"name": c["name"], "aliases": list(c.get("aliases") or []), "documents": [],
-             "tax_years": [], "outstanding": []} for c in clients]
+    rows = [{"id": c["id"], "name": c["name"], "type": c.get("type", "individual"),
+             "parent_household": c.get("parent_household"), "may_share_with": list(c.get("may_share_with") or []),
+             "aliases": list(c.get("aliases") or []), "documents": [], "tax_years": [], "outstanding": []}
+            for c in clients]
     firm: list[str] = []
     terms: set[str] = set()
     for f in files:
         text = f.read_text()
         terms.update(w.lower() for w in _CAPITALIZED.findall(text))
-        header = " ".join(_HEADER.findall(text))
+        header = re.sub(r"\([^)]*\)", " ", " ".join(_HEADER.findall(text)))
         owners = [i for i, c in enumerate(clients) if re.search(rf"\b{re.escape(c['match'])}\b", header)]
         if not owners:
             raise ValueError(f"{f.name}: its Client:/Taxpayers: header names no known client")
-        if len(owners) > 1:
+        if not all(_shares(clients[a], clients[b]) for a in owners for b in owners if a != b):
             firm.append(f.name)
             continue
-        row = rows[owners[0]]
-        row["documents"].append(f.name)
         outstanding = _OUTSTANDING.findall(text)
-        row["outstanding"] += outstanding
-        for a, b in ([] if outstanding else _TAX_YEAR.findall(text)):  # a request list names years it lacks
-            year = int(a or b)
-            if year not in row["tax_years"]:
-                row["tax_years"].append(year)
+        for i in owners:
+            row = rows[i]
+            row["documents"].append(f.name)
+            row["outstanding"] += outstanding
+            for a, b in ([] if outstanding else _TAX_YEAR.findall(text)):  # a request list names years it lacks
+                year = int(a or b)
+                if year not in row["tax_years"]:
+                    row["tax_years"].append(year)
     for row in rows:
         if not row["documents"]:
             raise ValueError(f"client {row['name']!r} has no SAMPLE file of its own")

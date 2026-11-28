@@ -40,6 +40,7 @@ MANIFEST = seed.build_manifest(seed.sample_files(seed.DEFAULT_SAMPLES), seed.loa
 CARDS = json.loads((REPO / "frontend/src/demo/cpaStarterCards.json").read_text())["cards"]
 CALIBRATION = json.loads((REPO / "scripts/fixtures/cpa_floor_calibration.json").read_text())
 WHITFIELD = "Dana and Riley Whitfield"
+BAKERY = "Harbor Lane Bakery LLC"
 
 
 # -- resolver --------------------------------------------------------------------------------
@@ -53,8 +54,10 @@ def test_every_unknown_client_question_in_the_calibration_set_is_refused_before_
 def test_starter_cards_resolve_firm_wide_or_to_whitfield():
     got = {c["id"]: resolve(c["prompt"], MANIFEST) for c in CARDS}
     assert got["missing-documents"].kind == "none"  # firm-wide roll-up
+    # the 1099 card names the household and its LLC, which explicitly share: one scope
+    assert (got["client-1099s"].kind, got["client-1099s"].clients) == ("clients", [WHITFIELD, BAKERY])
     for cid in ("irs-notice", "client-1099s", "yoy-return-changes"):
-        assert (got[cid].kind, got[cid].clients) == ("clients", [WHITFIELD])
+        assert got[cid].kind == "clients" and WHITFIELD in got[cid].clients
         assert "SAMPLE_document_requests_2026-11.txt" not in got[cid].documents
         assert not any("okafor" in d or "vega" in d for d in got[cid].documents)
 
@@ -62,8 +65,10 @@ def test_starter_cards_resolve_firm_wide_or_to_whitfield():
 @pytest.mark.parametrize("q,clients", [
     ("What was Samuel's filing status?", ["Samuel Okafor"]),
     ("What does Riley need to send us?", [WHITFIELD]),
-    ("What is Harbor Lane Bakery's Schedule C profit?", [WHITFIELD]),
-    ("Compare Whitfield and Okafor AGI for 2025.", [WHITFIELD, "Samuel Okafor"]),
+    ("What is Harbor Lane Bakery's Schedule C profit?", [BAKERY]),
+    ("What did the bakery send us?", [BAKERY]),
+    ("What is Vega Consulting's 1099 total?", ["Vega Consulting LLC"]),
+    ("What was Marisol Vega's 2025 AGI?", ["Marisol Vega"]),
     ("what was okafor's agi?", ["Samuel Okafor"]),
 ])
 def test_aliases_first_names_and_two_clients(q, clients):
@@ -81,11 +86,33 @@ def test_unknown_names_are_reported_as_typed(q, names):
     assert (r.kind, r.names) == ("unknown", names)
 
 
+def test_household_and_entity_are_separate_clients_linked_only_by_an_explicit_share():
+    by = {c["id"]: c for c in MANIFEST["clients"]}
+    hh, llc = by["whitfield-household"], by["harbor-lane-bakery"]
+    assert llc["parent_household"] == "whitfield-household" and llc["type"] == "entity"
+    assert "Harbor Lane Bakery LLC" not in hh["aliases"] and "Whitfield" not in llc["aliases"]
+    assert resolve("What is Dana Whitfield's AGI?", MANIFEST).clients == [WHITFIELD]  # household only
+
+
+@pytest.mark.parametrize("q", ["Show me the Vega return.", "What does Vega owe?"])
+def test_a_name_that_fits_two_clients_asks_which(q):
+    r = resolve(q, MANIFEST)
+    assert (r.kind, sorted(r.clients)) == ("ambiguous", ["Marisol Vega", "Vega Consulting LLC"])
+    assert resolve("And their refund?", MANIFEST, [q]).kind == "none"  # an open question never binds
+
+
+@pytest.mark.parametrize("q", ["Compare Whitfield's AGI to Okafor's.", "Who paid more tax, Whitfield or Okafor?",
+                               "Compare Okafor and Vega Consulting LLC."])
+def test_two_clients_that_do_not_share_are_declined(q):
+    assert resolve(q, MANIFEST).kind == "multiple"
+
+
 def test_near_miss_asks_to_confirm_and_yes_binds_the_suggestion():
     r = resolve("What was the 2025 AGI on the Whitfeild return?", MANIFEST)
     assert (r.kind, r.names, r.suggestion) == ("confirm", ["Whitfeild"], WHITFIELD)
     yes = resolve("yes", MANIFEST, ["What was the 2025 AGI on the Whitfeild return?"])
     assert (yes.kind, yes.clients, yes.bound) == ("clients", [WHITFIELD], True)
+    assert yes.query == "What was the 2025 AGI on the Whitfeild return?"  # answer the confirmed question
 
 
 def test_pronoun_follow_up_keeps_the_client_until_a_new_name_or_a_firm_wide_question():
@@ -230,14 +257,34 @@ def test_named_client_searches_only_that_clients_files(demo):
     assert "SAMPLE_document_requests_2026-11.txt" not in files
     assert not any("okafor" in f or "vega" in f for f in files)
     assert out["meta"]["client_resolution"]["clients"] == [WHITFIELD]
+    assert out["retrieve"][0].kwargs["min_similarity"] == 0.0  # the client filter is the gate
 
 
-def test_two_clients_search_each_clients_files(demo):
-    out = _send(demo, "Compare the 2025 AGI of Dana Whitfield and Samuel Okafor.")
-    assert len(out["retrieve"]) == 2
-    w, o = (_scoped_files(demo, c) for c in out["retrieve"])
-    assert all("whitfield" in f for f in w) and all("okafor" in f for f in o)
-    assert all(c.kwargs["top_k"] == 2 for c in out["retrieve"])
+@pytest.mark.parametrize("q,refusal", [("Compare Whitfield's AGI to Okafor's.", "multiple_client"),
+                                       ("Show me the Vega return.", "ambiguous_client")])
+def test_two_clients_or_an_ambiguous_name_never_reach_retrieval_or_the_llm(demo, q, refusal):
+    out = _send(demo, q)
+    assert out["meta"]["refusal"] == refusal and out["retrieve"] == [] and out["llm_calls"] == []
+    assert out["meta"]["sources"] == []
+
+
+def test_household_and_its_llc_are_one_scope(demo):
+    out = _send(demo, CARDS[2]["prompt"])
+    files = _scoped_files(demo, out["retrieve"][0])
+    assert "SAMPLE_whitfield_2025_1099_summary.txt" in files and "SAMPLE_whitfield_engagement_letter_2025.txt" in files
+    assert not any("okafor" in f or "vega" in f or f == "SAMPLE_document_requests_2026-11.txt" for f in files)
+
+
+def test_demo_llm_gets_only_the_current_question_and_masked_ssns(demo):
+    _send(demo, "What was Dana Whitfield's 2025 AGI?")
+    out = _send(demo, "What was Samuel Okafor's 2025 AGI?", sources=[
+        {"document_id": 2, "filename": "SAMPLE_okafor_2025_form1040_summary.txt",
+         "chunk_text": "Client: Samuel Okafor   SSN: 000-00-5678 (fake)", "similarity": 0.6, "chunk_index": 0}])
+    msgs = out["llm_calls"][0]
+    assert [m["role"] for m in msgs] == ["system", "user"]
+    assert msgs[1]["content"] == "What was Samuel Okafor's 2025 AGI?"
+    assert "000-00-5678" not in msgs[0]["content"] and "***-**-5678" in msgs[0]["content"]
+    assert "Whitfield" not in json.dumps(msgs)
 
 
 def test_pronoun_follow_up_stays_on_the_bound_client(demo):
@@ -270,6 +317,9 @@ def test_unknown_client_refusal_is_audited(demo, db):
     row = db.query(AuditEvent).filter_by(action="chat.query").order_by(AuditEvent.id.desc()).first()
     detail = json.loads(row.detail) if isinstance(row.detail, str) else row.detail
     assert detail["outcome"] == "unknown_client" and detail["client_resolution"]["names"] == ["Acme Corp"]
+    reply = db.query(__import__("backend.models.message", fromlist=["Message"]).Message).filter_by(
+        role="assistant").order_by(__import__("backend.models.message", fromlist=["Message"]).Message.id.desc()).first()
+    assert "Clients on file:" in reply.content and "Samuel Okafor" in reply.content
 
 
 # -- manifest endpoint -----------------------------------------------------------------------

@@ -1,9 +1,18 @@
 {
- "_comment": "Clients of the synthetic SAMPLE corpus, for scripts/cpa_demo_seed.py. 'match' is the word the seed looks for in each SAMPLE file's Client:/Taxpayers: header to assign the file to a client; a file whose header names more than one client is firm-wide. Documents, tax years and outstanding requests are derived from the files, not listed here. Fictional names only.",
+ "_comment": "Clients of the synthetic SAMPLE corpus, for scripts/cpa_demo_seed.py. 'match' is the name the seed looks for in each SAMPLE file's Client:/Taxpayers: header (parenthesized notes ignored) to assign the file. A header naming several clients goes to all of them if they explicitly share (may_share_with, both ways), else it is firm-wide. 'Vega' is an alias of two unrelated clients on purpose: 'the Vega return' must ask which. A household and its LLC are separate clients linked by parent_household and an explicit share list. Fictional names only.",
  "clients": [
-  {"name": "Dana and Riley Whitfield", "match": "Whitfield",
-   "aliases": ["Whitfield", "Whitfields", "Dana Whitfield", "Riley Whitfield", "Dana", "Riley", "Harbor Lane Bakery LLC", "Harbor Lane Bakery"]},
-  {"name": "Samuel Okafor", "match": "Okafor", "aliases": ["Okafor", "Samuel Okafor", "Samuel"]},
-  {"name": "Marisol Vega", "match": "Vega", "aliases": ["Vega", "Marisol Vega", "Marisol"]}
+  {"id": "whitfield-household", "name": "Dana and Riley Whitfield", "type": "household", "match": "Whitfield",
+   "aliases": ["Whitfield", "Whitfields", "Dana Whitfield", "Riley Whitfield", "Dana", "Riley"],
+   "may_share_with": ["harbor-lane-bakery"]},
+  {"id": "harbor-lane-bakery", "name": "Harbor Lane Bakery LLC", "type": "entity", "match": "Harbor Lane Bakery",
+   "parent_household": "whitfield-household",
+   "aliases": ["Harbor Lane Bakery LLC", "Harbor Lane Bakery", "the bakery"],
+   "may_share_with": ["whitfield-household"]},
+  {"id": "okafor", "name": "Samuel Okafor", "type": "individual", "match": "Okafor",
+   "aliases": ["Okafor", "Samuel Okafor", "Samuel"]},
+  {"id": "marisol-vega", "name": "Marisol Vega", "type": "individual", "match": "Marisol Vega",
+   "aliases": ["Marisol Vega", "Marisol", "Vega"]},
+  {"id": "vega-consulting", "name": "Vega Consulting LLC", "type": "entity", "match": "Vega Consulting",
+   "aliases": ["Vega Consulting LLC", "Vega Consulting", "Vega"]}
  ]
 }
