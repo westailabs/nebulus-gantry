@@ -623,8 +623,12 @@ async def send_message(  # noqa: C901
                 scope, floor = client_scope, client_min_similarity()
             else:  # firm-wide: the roll-up only, under the normal floor
                 scope, floor = client_scope, None
+            retrieval_query = question
+            if resolution is not None and resolution.kind == "clients" and resolution.bound:
+                # a pronoun follow-up ("And his refund?") is too terse to embed well: name the client
+                retrieval_query = f"{', '.join(resolution.clients)}: {question}"
             results = document_service.retrieve_sources(
-                user_id=user.id, query=question, document_scope=scope, top_k=3, min_similarity=floor,
+                user_id=user.id, query=retrieval_query, document_scope=scope, top_k=3, min_similarity=floor,
             )
             if client_mode:
                 results = _mask_ids(results)

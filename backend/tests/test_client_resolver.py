@@ -260,8 +260,8 @@ def test_named_client_searches_only_that_clients_files(demo, monkeypatch):
     assert "SAMPLE_document_requests_2026-11.txt" not in files
     assert not any("okafor" in f or "vega" in f for f in files)
     assert out["meta"]["client_resolution"]["clients"] == [WHITFIELD]
-    # the client filter is the main gate; the calibrated client floor (0.38) keeps off-topic asks out
-    assert out["retrieve"][0].kwargs["min_similarity"] == client_min_similarity() == 0.38
+    # the client filter is the main gate; the calibrated client floor (0.39) keeps off-topic asks out
+    assert out["retrieve"][0].kwargs["min_similarity"] == client_min_similarity() == 0.39
 
 
 @pytest.mark.parametrize("q,refusal", [("Compare Whitfield's AGI to Okafor's.", "multiple_client"),
@@ -296,6 +296,11 @@ def test_pronoun_follow_up_stays_on_the_bound_client(demo):
     out = _send(demo, "And what was her refund?")
     assert out["meta"]["client_resolution"]["bound"] is True
     assert all("whitfield" in f for f in _scoped_files(demo, out["retrieve"][0]))
+    # a terse follow-up is embedded with the client's name so it clears the client floor; a named ask is not touched
+    assert out["retrieve"][0].kwargs["query"].endswith(": And what was her refund?")
+    assert "Whitfield" in out["retrieve"][0].kwargs["query"]
+    named = _send(demo, "What was Dana Whitfield's 2025 AGI?")
+    assert named["retrieve"][0].kwargs["query"] == "What was Dana Whitfield's 2025 AGI?"
 
 
 def test_firm_wide_question_searches_only_the_roll_up_under_the_normal_floor(demo):
@@ -476,14 +481,14 @@ def test_bakery_named_alone_reaches_its_1099s_and_okafor_does_not(demo):
 def test_the_client_floor_is_calibrated_and_never_above_the_global_floor(monkeypatch):
     monkeypatch.delenv("GANTRY_CLIENT_MIN_SIMILARITY", raising=False)
     monkeypatch.setenv("GANTRY_MIN_SOURCE_SIMILARITY", "0.42")
-    assert client_min_similarity() == 0.38
+    assert client_min_similarity() == 0.39
     monkeypatch.setenv("GANTRY_CLIENT_MIN_SIMILARITY", "0.9")
     assert client_min_similarity() == 0.42
     monkeypatch.setenv("GANTRY_MIN_SOURCE_SIMILARITY", "0")
     assert client_min_similarity() == 0.0
     monkeypatch.setenv("GANTRY_MIN_SOURCE_SIMILARITY", "0.42")
     monkeypatch.setenv("GANTRY_CLIENT_MIN_SIMILARITY", "junk")
-    assert client_min_similarity() == 0.38
+    assert client_min_similarity() == 0.39
 
 
 def test_the_date_note_is_only_for_deadline_questions_over_a_deadline_source():

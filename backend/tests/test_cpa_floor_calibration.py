@@ -120,3 +120,31 @@ class TestStopwordsAreCheckedBeforeFolding:
             text = path.read_text()
             for q in ("How does it work?", "Does it rain?", "What does Paris do?"):
                 assert lexical_score(q, text) == 0.0, (path.name, q)
+
+
+CLIENT_FLOOR = 0.39  # DEFAULT_CLIENT_MIN_SIMILARITY: one resolved client's own files
+CLIENT_ON = [r for r in FIXTURE["client_scoped"] if r["side"] == "on"]
+CLIENT_OFF = [r for r in FIXTURE["client_scoped"] if r["side"] == "off"]
+
+
+def test_the_client_floor_constant_matches_the_pinned_value():
+    from backend.services.document_service import DEFAULT_CLIENT_MIN_SIMILARITY
+    assert DEFAULT_CLIENT_MIN_SIMILARITY == CLIENT_FLOOR < FLOOR
+
+
+@pytest.mark.parametrize("rec", CLIENT_ON, ids=lambda r: r["query"][:40])
+def test_on_topic_client_questions_clear_the_client_floor(rec):
+    final, _ = _final(rec["query"], rec["file"], rec["dense"])
+    assert final >= CLIENT_FLOOR, f"{rec['query']!r} would be refused: {final:.4f}"
+
+
+@pytest.mark.parametrize("rec", CLIENT_OFF, ids=lambda r: r["query"][:40])
+def test_off_topic_questions_that_name_a_client_stay_below_the_client_floor(rec):
+    final, _ = _final(rec["query"], rec["file"], rec["dense"])
+    assert final < CLIENT_FLOOR, f"{rec['query']!r} would reach the model: {final:.4f}"
+
+
+def test_the_client_floor_sits_between_the_two_recorded_sides():
+    on = min(_final(r["query"], r["file"], r["dense"])[0] for r in CLIENT_ON)
+    off = max(_final(r["query"], r["file"], r["dense"])[0] for r in CLIENT_OFF)
+    assert off < CLIENT_FLOOR < on and len(CLIENT_ON) >= 15 and len(CLIENT_OFF) >= 5

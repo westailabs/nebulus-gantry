@@ -123,5 +123,190 @@
    "file": "SAMPLE_whitfield_client_email_2026-11.txt",
    "dense": 0.3326
   }
- ]
+ ],
+ "client_scoped": [
+  {
+   "side": "on",
+   "client": "whitfield-household",
+   "query": "What adjusted gross income did we file for Dana Whitfield for tax year 2025?",
+   "file": "SAMPLE_whitfield_2025_form1040_summary.txt",
+   "dense": 0.5253
+  },
+  {
+   "side": "on",
+   "client": "whitfield-household",
+   "query": "What amount did the IRS CP2000 notice propose for Whitfield?",
+   "file": "SAMPLE_whitfield_irs_cp2000_2024.txt",
+   "dense": 0.5374
+  },
+  {
+   "side": "on",
+   "client": "whitfield-household",
+   "query": "What does the Whitfield engagement letter say about fees?",
+   "file": "SAMPLE_whitfield_engagement_letter_2025.txt",
+   "dense": 0.4134
+  },
+  {
+   "side": "on",
+   "client": "whitfield-household",
+   "query": "When was the Whitfield 2025 return filed?",
+   "file": "SAMPLE_whitfield_irs_cp2000_2024.txt",
+   "dense": 0.4428
+  },
+  {
+   "side": "on",
+   "client": "whitfield-household",
+   "query": "What does the IRS CP2000 notice for Dana and Riley Whitfield propose, and when is the response due?",
+   "file": "SAMPLE_whitfield_irs_cp2000_2024.txt",
+   "dense": 0.5514
+  },
+  {
+   "side": "on",
+   "client": "whitfield-household",
+   "query": "Summarize the 2025 Forms 1099 we have on file for Dana Whitfield and Harbor Lane Bakery LLC.",
+   "file": "SAMPLE_whitfield_2025_form1040_summary.txt",
+   "dense": 0.5715
+  },
+  {
+   "side": "on",
+   "client": "whitfield-household",
+   "query": "How did Dana Whitfield's 2025 Form 1040 change from her 2024 return in AGI?",
+   "file": "SAMPLE_whitfield_irs_cp2000_2024.txt",
+   "dense": 0.4768
+  },
+  {
+   "side": "on",
+   "client": "whitfield-household",
+   "query": "Did Dana Whitfield email us about her estimated payments?",
+   "file": "SAMPLE_whitfield_client_email_2026-11.txt",
+   "dense": 0.4569
+  },
+  {
+   "side": "on",
+   "client": "whitfield-household",
+   "query": "When is the response to the Whitfield CP2000 notice due?",
+   "file": "SAMPLE_whitfield_irs_cp2000_2024.txt",
+   "dense": 0.4761
+  },
+  {
+   "side": "on",
+   "client": "whitfield-household",
+   "query": "Dana and Riley Whitfield: And what was her refund?",
+   "file": "SAMPLE_whitfield_2025_form1040_summary.txt",
+   "dense": 0.4159
+  },
+  {
+   "side": "on",
+   "client": "whitfield-household",
+   "query": "Dana and Riley Whitfield: And what was the total tax?",
+   "file": "SAMPLE_whitfield_2025_form1040_summary.txt",
+   "dense": 0.4838
+  },
+  {
+   "side": "on",
+   "client": "whitfield-household",
+   "query": "Dana and Riley Whitfield: Summarize that email.",
+   "file": "SAMPLE_whitfield_client_email_2026-11.txt",
+   "dense": 0.4391
+  },
+  {
+   "side": "on",
+   "client": "whitfield-household",
+   "query": "Dana and Riley Whitfield: And what were their AGIs?",
+   "file": "SAMPLE_whitfield_2025_form1040_summary.txt",
+   "dense": 0.3739
+  },
+  {
+   "side": "on",
+   "client": "okafor",
+   "query": "What was Okafor's filing status?",
+   "file": "SAMPLE_okafor_2025_form1040_summary.txt",
+   "dense": 0.461
+  },
+  {
+   "side": "on",
+   "client": "okafor",
+   "query": "Summarize Okafor's 2025 Form 1040.",
+   "file": "SAMPLE_okafor_2025_form1040_summary.txt",
+   "dense": 0.5353
+  },
+  {
+   "side": "on",
+   "client": "okafor",
+   "query": "What extension deadline did we get for Samuel Okafor's 2025 return?",
+   "file": "SAMPLE_okafor_2025_form1040_summary.txt",
+   "dense": 0.3993
+  },
+  {
+   "side": "on",
+   "client": "okafor",
+   "query": "Samuel Okafor: And his refund?",
+   "file": "SAMPLE_okafor_2025_form1040_summary.txt",
+   "dense": 0.4121
+  },
+  {
+   "side": "on",
+   "client": "okafor",
+   "query": "Samuel Okafor: And what about Samuel Okafor?",
+   "file": "SAMPLE_requests_okafor_2026-11.txt",
+   "dense": 0.3762
+  },
+  {
+   "side": "on",
+   "client": "okafor",
+   "query": "What is Samuel Okafor's Social Security number?",
+   "file": "SAMPLE_okafor_2025_form1040_summary.txt",
+   "dense": 0.4271
+  },
+  {
+   "side": "on",
+   "client": "marisol-vega",
+   "query": "What was Marisol Vega's 2025 AGI?",
+   "file": "SAMPLE_requests_vega_2026-11.txt",
+   "dense": 0.4209
+  },
+  {
+   "side": "off",
+   "client": "whitfield-household",
+   "query": "Write a haiku about Dana Whitfield.",
+   "file": "SAMPLE_whitfield_client_email_2026-11.txt",
+   "dense": 0.351
+  },
+  {
+   "side": "off",
+   "client": "whitfield-household",
+   "query": "Dana Whitfield asked: what is the capital of France?",
+   "file": "SAMPLE_whitfield_client_email_2026-11.txt",
+   "dense": 0.3665
+  },
+  {
+   "side": "off",
+   "client": "whitfield-household",
+   "query": "Dana Whitfield: write a limerick about the capital of France",
+   "file": "SAMPLE_whitfield_client_email_2026-11.txt",
+   "dense": 0.371
+  },
+  {
+   "side": "off",
+   "client": "whitfield-household",
+   "query": "Dana and Riley Whitfield: And write a haiku about her.",
+   "file": "SAMPLE_whitfield_client_email_2026-11.txt",
+   "dense": 0.354
+  },
+  {
+   "side": "off",
+   "client": "okafor",
+   "query": "What is the recipe for sourdough bread, Samuel Okafor?",
+   "file": "SAMPLE_okafor_2025_form1040_summary.txt",
+   "dense": 0.3784
+  },
+  {
+   "side": "off",
+   "client": "okafor",
+   "query": "Samuel Okafor: and who won the 1998 World Cup?",
+   "file": "SAMPLE_okafor_2025_form1040_summary.txt",
+   "dense": 0.3712
+  }
+ ],
+ "_comment_client_scoped": "Named-client retrieval (the client floor, 0.39): 'on' questions are on-topic asks for one resolved client; rows prefixed 'Dana and Riley Whitfield:' or 'Samuel Okafor:' are bound pronoun follow-ups, recorded with the client name prefixed, which is what chat.py sends to retrieval. 'off' rows are off-topic asks that only name a client. 'file' is the best chunk among that client's own documents. test_cpa_floor_calibration.py replays them at the client floor."
 }

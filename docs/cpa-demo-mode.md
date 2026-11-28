@@ -49,6 +49,42 @@ With the flag off, every item below stays exactly as it is in normal Gantry.
   motorcycle emoji becomes the Gantry mark. There is deliberately no offline or "network
   not required" badge until a pulled-network rehearsal passes.
 
+## Client separation (default-deny)
+
+In demo mode a question reaches retrieval and the model only when its scope is known.
+
+| What the question names | What happens |
+|---|---|
+| Exactly one client in the manifest (or a household plus its LLC, when each lists the other in `may_share_with`) | Retrieval is limited to that client's documents (plus any `include_files` and shared documents), under the client floor. |
+| No name, with a firm-wide cue ("which clients", "who else", "other", "any") | Retrieval is limited to the firm roll-up documents (`firm_documents`), under the normal floor (`GANTRY_MIN_SOURCE_SIMILARITY`). |
+| An unknown name (any case, possessive or ALL-CAPS), a partial name, two clients that may not share, or no name and no cue | Refused before retrieval, with no model call: a clarifying question or "I don't have files for that client". Audit refusal codes: `unknown_client`, `confirm_client`, `ambiguous_client`, `multiple_client`, `no_client`. |
+| A scoped collection with no manifest | Refused (`no_manifest`). Fails closed. |
+
+- **Follow-ups.** The binding is recomputed from the stored user turns (no extra column). A
+  pronoun follow-up keeps the client through a confirm, an ambiguous reply or a two-client
+  turn; a follow-up after a declined or unresolved turn asks again and never goes firm-wide.
+  Terse bound follow-ups are embedded with the client's name.
+- **Client floor.** `GANTRY_CLIENT_MIN_SIMILARITY` (default 0.39, never above the global floor).
+  On the recorded corpus on-topic client questions score 0.41 and up and off-topic questions
+  that only name a client score 0.35-0.378. Recorded in `scripts/fixtures/cpa_floor_calibration.json`
+  (`client_scoped`) and pinned by `backend/tests/test_cpa_floor_calibration.py`. Re-record after any
+  corpus, manifest or embedding change.
+- **Isolation follows the manifest, not the flag.** In any thread whose collection has a
+  manifest: no long-term-memory or graph context, no history replay (the model sees the system
+  prompt and the current question), and SSN/ITIN/EIN-shaped numbers are masked in the question,
+  the sources, the chunk viewer and document search (`backend/services/id_mask.py`).
+- **Not claimed.** Per-staff authorization (who on the firm may open which client) and
+  retention/purge controls are not built. The manifest is a convenience for the demo, not an
+  access-control system.
+
+### Migration and rollback
+
+The only schema change is the `client_manifests` table (created on startup by `create_all`; no
+data migration). To roll back, deploy the previous build and, if you want the table gone,
+`DROP TABLE client_manifests;` (nothing else references it). Deleting a user through the admin
+route removes that user's manifest rows; manifests whose collection no longer exists can be
+dropped with `DELETE FROM client_manifests WHERE collection_id NOT IN (SELECT id FROM collections);`.
+
 ## Seeding the demo instance
 
 `scripts/cpa_demo_seed.py` resets an instance for the walkthrough. It is re-runnable, a dry

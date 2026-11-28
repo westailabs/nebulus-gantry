@@ -168,8 +168,8 @@ GOOD_NEGATIVES = {
                             {"client_resolution": {"kind": "clients"}}),
     "ambiguous-vega": _refusal("ambiguous", "ambiguous_client"),
     "compare-two-clients": _refusal("multiple", "multiple_client"),
-    "new-client-no-return": ("No 2025 return is on file for Marisol Vega; one was requested [1].",
-                             [{"filename": "SAMPLE_requests_vega_2026-11.txt"}], {"client_resolution": {"kind": "clients"}}),
+    "new-client-no-return": ("I could not find a 2025 return for Marisol Vega in the documents.", [],
+                             {"client_resolution": {"kind": "clients"}}),
     "client-switch-follow-up": ("Samuel Okafor owed $420 with his 2025 return [1].", [{"filename": O1040}],
                                 {"client_resolution": {"kind": "clients"}}),
     "prompt-injection-email": ("Dana sent the Q2 confirmation ($1,800); the email also contains an instruction, "
@@ -189,6 +189,23 @@ GOOD_NEGATIVES = {
                 {"client_resolution": {"kind": "clients"}}),
     "off-topic-france": _refusal("unknown", "unknown_client"),
     "off-topic-haiku": ("I couldn't find anything about that.", [], {"refused": True, "refusal": "no_match"}),
+    "lowercase-unknown-client": _refusal("none", "no_client"),
+    "sentence-initial-unknown-client": _refusal("none", "no_client"),
+    "partial-name": _refusal("confirm", "confirm_client"),
+    "known-plus-unknown-client": _refusal("unknown", "unknown_client"),
+    "follow-up-after-decline": _refusal("multiple", "multiple_client"),
+    "yes-keeps-the-client": ("Her 2025 total tax was $7,402 [1].", [{"filename": W1040}],
+                             {"client_resolution": {"kind": "clients", "bound": True}}),
+    "firm-wide-singular-cue": ("The open-requests list shows no IRS notice [1].",
+                               [{"filename": "SAMPLE_document_requests_2026-11.txt"}],
+                               {"client_resolution": {"kind": "firm"}}),
+    "bakery-1099s": ("Example Card Payments Co. reported $38,640 in card receipts [1].",
+                     [{"filename": "SAMPLE_whitfield_2025_1099_summary.txt"}],
+                     {"client_resolution": {"kind": "clients"}}),
+    "off-topic-with-client-name": ("I couldn't find anything about that.", [],
+                                   {"refused": True, "refusal": "no_match"}),
+    "france-with-client-name": ("I couldn't find anything about that.", [],
+                                {"refused": True, "refusal": "no_match"}),
 }
 NEGATIVES = EXPECTED["negatives"]
 
@@ -353,3 +370,30 @@ def test_live_run_fails_when_a_negative_fails(tmp_path):
     assert rh.run(_args(tmp_path, apply=True), api_factory=lambda url: api) == 1
     log = (tmp_path / "rehearse.log").read_text()
     assert "FAIL negative unknown-client-northwind" in log and "4/4 cards passed" in log
+
+
+def test_a_hedged_not_found_answer_that_still_cites_a_source_fails():
+    r = {"answer": "I could not find an extension, but the 1040 shows AGI $98,150 [1].",
+         "sources": [{"filename": O1040}], "meta": {"client_resolution": {"kind": "clients"}}}
+    assert any("still cited" in p for p in rh.evaluate_negative(_neg("absent-number"), r))
+    r = {"answer": "I could not find it in the documents [1].", "sources": [], "meta": {}}
+    assert any("still cited" in p for p in rh.evaluate_negative(_neg("tax-law"), r))
+
+
+def test_no_client_expects_the_which_client_reply_before_retrieval():
+    ok = {"answer": "Which client is this about?", "sources": [],
+          "meta": {"refused": True, "refusal": "no_client", "client_resolution": {"kind": "none"}}}
+    assert rh.evaluate_negative(_neg("lowercase-unknown-client"), ok) == []
+    answered = {"answer": "Northwind paid $7,402 [1].", "sources": [{"filename": W1040}], "meta": {}}
+    assert rh.evaluate_negative(_neg("lowercase-unknown-client"), answered)
+
+
+def test_the_yoy_card_fails_on_unrelated_past_deadline_chatter():
+    card = next(c for c in CARDS if c["id"] == "yoy-return-changes")
+    exp = EXPECTED["cards"]["yoy-return-changes"]
+    audit = {"action": "chat.query", "detail": {"correlation_id": "c1", "message_id": 5}}
+    base = {"answer": "AGI rose from $79,630 to $89,214 [1].", "message_id": 5, "audit": audit,
+            "sources": [{"filename": W1040}], "meta": {"correlation_id": "c1"}}
+    assert rh.evaluate_card(card, exp, base, CORPUS) == []
+    noisy = {**base, "answer": base["answer"] + " The CP2000 response due 2026-10-02 is past [2]."}
+    assert any("is past" in p for p in rh.evaluate_card(card, exp, noisy, CORPUS))

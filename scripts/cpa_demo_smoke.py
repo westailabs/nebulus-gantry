@@ -73,7 +73,7 @@ def chat(conv_id, q):
 ON_TOPIC = [
     "What adjusted gross income did we file for Dana Whitfield for tax year 2025?",
     "What amount did the IRS CP2000 notice propose for Whitfield?",
-    "What does the engagement letter say about fees?",
+    "What does the Whitfield engagement letter say about fees?",
     "What was Okafor's filing status?",
     "When was the Whitfield 2025 return filed?",
     "Summarize Okafor's 2025 Form 1040.",

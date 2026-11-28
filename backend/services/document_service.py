@@ -33,13 +33,13 @@ class RetrievalError(Exception):
 DEFAULT_MIN_SOURCE_SIMILARITY = 0.42
 
 
-DEFAULT_CLIENT_MIN_SIMILARITY = 0.38
+DEFAULT_CLIENT_MIN_SIMILARITY = 0.39
 
 
 def client_min_similarity() -> float:
     """The floor for retrieval filtered to one resolved client's own files (GANTRY_CLIENT_MIN_SIMILARITY,
-    default 0.38). Lower than the firm-wide floor because the client filter is already the main gate, but
-    not zero: an off-topic ask that merely names a client (haiku, France) scores 0.33-0.37 and never
+    default 0.39). Lower than the firm-wide floor because the client filter is already the main gate, but
+    not zero: an off-topic ask that merely names a client (haiku, France) scores 0.35-0.378 and never
     reaches the model. Never above the global floor, so turning the global floor off turns this off."""
     raw = os.getenv("GANTRY_CLIENT_MIN_SIMILARITY")
     try:

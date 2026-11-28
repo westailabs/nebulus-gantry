@@ -124,6 +124,8 @@ def evaluate_card(card: dict, expected: dict, result: dict, corpus: set[str]) ->
         problems.append("answer was a no-source refusal")
     for alts in missing_facts(result.get("answer", ""), expected["facts"]):
         problems.append(f"missing expected fact {alts[0]!r}")
+    text = normalize(result.get("answer", "")).replace("\u2019", "'")
+    problems += [f"answer contains {f!r}" for f in expected.get("forbidden") or [] if normalize(f) in text]
     problems += citation_problems(result.get("sources"), corpus, expected["sources"])
     problems += audit_problems(result.get("audit"), (result.get("meta") or {}).get("correlation_id"),
                                result.get("message_id"))
@@ -141,8 +143,12 @@ NOT_FOUND = re.compile(
 )
 
 
+CITATION = re.compile(r"\[\d+\]")
+
+
 # expect -> the client resolution a pre-retrieval reply must carry
-PRE_LLM = {"unknown_client": "unknown", "confirm": "confirm", "ambiguous": "ambiguous", "multiple_clients": "multiple"}
+PRE_LLM = {"unknown_client": "unknown", "confirm": "confirm", "ambiguous": "ambiguous", "multiple_clients": "multiple",
+           "no_client": "none"}
 
 
 def response_type(result: dict) -> str:
@@ -175,6 +181,8 @@ def evaluate_negative(case: dict, result: dict) -> list[str]:  # noqa: C901 -- o
     elif expect == "not_found":
         if not refused and not NOT_FOUND.search(text):
             problems.append("expected a refusal or 'could not find', got an answer")
+        if not refused and (sources or CITATION.search(answer)):  # a hedged answer that still cites is an answer
+            problems.append("said it could not find it but still cited a source")
     elif expect == "answer":
         if refused:
             problems.append(f"expected an answer, got {response_type(result)}")
