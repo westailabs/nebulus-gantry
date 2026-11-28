@@ -632,8 +632,7 @@ async def send_message(  # noqa: C901
             results = document_service.retrieve_sources(
                 user_id=user.id, query=retrieval_query, document_scope=scope, top_k=3, min_similarity=floor,
             )
-            if client_mode:
-                results = _mask_ids(results)
+            results = _mask_ids(results)
             citations = sources_to_citations(results)
             rag_context = format_sources_context(results)
             if client_mode and rag_context and _wants_date_note(question, rag_context):

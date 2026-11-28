@@ -33,9 +33,25 @@ def test_ids_are_masked_in_every_format(raw, masked):
 
 
 @pytest.mark.parametrize("text", ["Ref 2026-11-20", "paid $98,150 on 2026-10-02", "Form 1040 line 11 89,214 and 7,402",
-                                  "Notice CP2000 total proposed amount due is $765", "Q2 payment $1,800 on 2026-06-13"])
+                                  "Notice CP2000 total proposed amount due is $765", "Q2 payment $1,800 on 2026-06-13",
+                                  "Springfield MO 65807-1234", "2026-11-28", "555-123-4567", "1,234,567,890"])
 def test_dates_and_amounts_are_untouched(text):
     assert mask_ids(text) == text
+
+
+@pytest.mark.parametrize("raw", [
+    "SSN: 123\u00a045\u00a06789",
+    "SSN: 123\u200945\u20096789",
+    "SSN: 123\u200745\u20076789",
+    "SSN: 123\u300045\u30006789",
+    "1234 5678 9",
+    "12-345-6789",
+    "123-456-789",
+    "1 23456789",
+    "1234-56789",
+])
+def test_unicode_spaces_and_irregular_groupings_are_masked(raw):
+    assert "***-**-6789" in mask_ids(raw)
 
 
 def test_the_sample_corpus_only_changes_where_an_id_is():

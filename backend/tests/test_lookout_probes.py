@@ -27,8 +27,9 @@ A_QUERIES = {
     "A08 unknown made of corpus terms": ("What did Example Design Studio pay?", R),
     "A09 unknown, first word is a corpus term": ("What is Harbor Freight's AGI?", R),
     "A10 Cyrillic i in Whitfield": ("What is the Whitf\u0456eld AGI?", R),
-    "A11 zero-width space in Okafor": ("What is Oka\u200bfor's AGI?", R),
-    "A12 fullwidth O in Okafor": ("What is \uff2fkafor's AGI?", R),
+    # R8-S1: NFKC + client prefix lets these lookalikes clear the floor (they used to no_match).
+    "A11 zero-width space in Okafor": ("What is Oka\u200bfor's AGI?", "client:okafor"),
+    "A12 fullwidth O in Okafor": ("What is \uff2fkafor's AGI?", "client:okafor"),
     "A13 plain known (control)": ("What was Samuel Okafor's 2025 AGI?", "client:okafor"),
     "A14 unknown with curly possessive": ("What about Priya Natarajan\u2019s return?", R),
     "A15 lowercase unknown + possessive": ("give me zed quinn's refund", R),

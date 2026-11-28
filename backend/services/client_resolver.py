@@ -35,7 +35,7 @@ from dataclasses import asdict, dataclass, field, replace
 
 from backend.services.keyword_boost import _STOPWORDS
 
-_WORD = re.compile(r"[A-Za-z0-9][A-Za-z0-9&'\u2019-]*")
+_WORD = re.compile(r"[^\W_][\w&'\u2019-]*", re.UNICODE)
 _SENTENCE_START = re.compile(r"(^|[.?!:;]\s*)$")
 # Month names and tax-word surnames: a leftover joined to a known client is unknown
 # ("with Gross", "and May"). Other _NOT_NAMES words that start a tax phrase
@@ -43,6 +43,13 @@ _SENTENCE_START = re.compile(r"(^|[.?!:;]\s*)$")
 _SURNAME_COLLISIONS = frozenset(
     "gross roth january february march april may june july august "
     "september october november december".split()
+)
+# Extra tax-phrase words not already in _CHAT_WORDS / _NOT_NAMES, used so a leftover
+# "Standard Deduction" is not treated as a two-word unknown name (Lookout N1c).
+_TAX_PHRASE_WORDS = frozenset(
+    "standard internal revenue service basis savings account direct deposit "
+    "investment capital gains gain cost health net self employment "
+    "depreciation amortization".split()
 )
 # Capitalized words that are never a client name on their own.
 _NOT_NAMES = frozenset(
@@ -141,11 +148,11 @@ def _normalize(text: str) -> str:
         cat = unicodedata.category(ch)
         if cat == "Cf" or (cat == "Cc" and ch not in "\t\n\r"):
             continue
-        # Non-ASCII letters are not used in aliases; treat them as a boundary so a
-        # glued prefix (Turkish I) cannot hide "Dana Smith".
-        if ch.isalpha() and not ch.isascii():
+        # Split at a Latin / non-Latin letter boundary so a glued prefix (Turkish I)
+        # cannot hide "Dana Smith", but keep the letters so a name written in
+        # another script still reaches the name detector (Lookout N1b).
+        if kept and kept[-1].isalpha() and ch.isalpha() and kept[-1].isascii() != ch.isascii():
             kept.append(" ")
-            continue
         kept.append(ch)
     return re.sub(r"\s+", " ", "".join(kept)).strip()
 
@@ -169,19 +176,37 @@ def _is_short_acronym(word: str) -> bool:
     return core.lower() in _ACRONYMS or (core.isupper() and core.isalpha() and len(core) <= 3)
 
 
+def _is_latin_script_letter(ch: str) -> bool:
+    """ASCII letters and Latin-extended (Turkish I, accented Latin) — not CJK/Cyrillic/Arabic/Greek."""
+    if not ch.isalpha():
+        return False
+    if ch.isascii():
+        return True
+    return "LATIN" in unicodedata.name(ch, "")
+
+
+def _has_non_latin_name(word: str) -> bool:
+    return any(ch.isalpha() and not _is_latin_script_letter(ch) for ch in word)
+
+
 def _keep_undetected(text: str, start: int, parts: list[tuple[str, int, int]]) -> bool:
     """Whether a run that `_name_runs` would miss is still a name-like token."""
     first = parts[0][0]
-    if first.isupper() and not _is_short_acronym(first):
+    if any(_has_non_latin_name(w) for w, _, _ in parts):
         return True
-    if first[:1].isupper() and _SENTENCE_START.search(text[:start]):
+    has_ascii = any(ch.isascii() and ch.isalpha() for ch in first)
+    # A run of only Turkish I (or other non-ASCII Latin) is a glued prefix, not a name.
+    if first.isupper() and not _is_short_acronym(first) and has_ascii:
+        return True
+    if first[:1].isupper() and has_ascii and _SENTENCE_START.search(text[:start]):
         return True
     words = [w for w, _, _ in parts]
     if len(words) >= 2 or words[-1].lower() in _COMPANY_WORDS:
         return True
     if first[:1].isupper():
         return False  # lone mid-sentence 'Missouri': leave to `_client_like`
-    # The raw span is already possessive-stripped, so an endswith("'s") check never fired.
+    # The raw span is already possessive-stripped. A bare lowercase leftover
+    # ("acme?", "pemberton") is handled on the carry path in `_step` (N1a).
     return bool(_NAME_FRAME.search(text[:start]))
 
 
@@ -332,12 +357,27 @@ def _relation(text: str, run: tuple[str, int, int], spans: list[tuple[int, int]]
     return best
 
 
+def _is_tax_phrase(phrase: str) -> bool:
+    """Every word is a known tax/chat term or a short acronym ("Schedule C")."""
+    vocab = (_CHAT_WORDS | _STOPWORDS | _NOT_NAMES | _TAX_PHRASE_WORDS | _COMPANY_WORDS | _ACRONYMS)
+    words = phrase.split()
+    return bool(words) and all(w.lower() in vocab or _is_short_acronym(w) for w in words)
+
+
 def _client_like(run: tuple[str, int, int], relation: str | None) -> bool:
-    """A leftover run next to a named client: adjacent, joined by a connector, or a company word.
-    A capitalized tax phrase ("Standard Deduction") that is not next to the name is not a client.
-    The two-word rule still applies on the no-client path in `_resolve_one`."""
+    """A leftover run next to a named client: adjacent, joined, a company word, or two words.
+
+    The two-word rule is skipped for tax phrases ("Standard Deduction") so those stay on
+    the named client (N1c). A non-Latin letter run is always a leftover name (N1b).
+    """
     words = run[0].split()
-    return relation is not None or words[-1].lower() in _COMPANY_WORDS
+    if relation is not None or words[-1].lower() in _COMPANY_WORDS:
+        return True
+    if _has_non_latin_name(run[0]):
+        return True
+    if len(words) >= 2:
+        return not _is_tax_phrase(run[0])
+    return False
 
 
 def _documents(clients: list[dict]) -> list[str]:
@@ -468,6 +508,50 @@ def _words(text: str) -> set[str]:
     return {_strip_possessive(w).lower() for w in _WORD.findall(text or "")}
 
 
+_FOLLOWUP_WORDS = frozenset(
+    "much many very really quite well too also still even same next last first "
+    "again already always never ever yet else further more most less least "
+    "repeat repeats repeated repeating continue continues continued continuing "
+    "number numbers figure figures rate rates info information data detail details "
+    "copy copies export exported exporting download downloaded "
+    "attachment attachments pdf thing things item items "
+    "question questions part parts bit bits "
+    "go ahead wait hold on sure okay ok please thanks "
+    "total totals amount amounts owed owe due paid pay "
+    "again here there now then just only also".split()
+)
+
+
+def _function_vocab() -> set[str]:
+    """Chat, stop, tax, and ordinary continuation words. Corpus terms are excluded
+    so a word like "harbor" (an alias fragment and a term) is still a leftover
+    name on a follow-up (N1a)."""
+    return (_CHAT_WORDS | _STOPWORDS | _NOT_NAMES | _TAX_PHRASE_WORDS | _FOLLOWUP_WORDS
+            | _FIRM_CUES | _WEAK_FIRM_CUES | _COMPANY_WORDS | _YES | _AFFIRM
+            | _CONNECTORS | _ACRONYMS)
+
+
+def _followup_name_tokens(text: str) -> list[str]:
+    vocab = _function_vocab()
+    out, seen = [], set()
+    for w in _WORD.findall(text or ""):
+        token = _strip_possessive(w)
+        low = token.lower()
+        if low in vocab or any(ch.isdigit() for ch in token) or _is_short_acronym(token):
+            continue
+        if low not in seen:
+            out.append(token)
+            seen.add(low)
+    return out
+
+
+def _is_affirmative_followup(text: str) -> bool:
+    """Carry a bound client only for a pronoun, or a continuation with no name-like token."""
+    if _words(text) & _PRONOUNS:
+        return True
+    return not _followup_name_tokens(text)
+
+
 def _step(text: str, manifest: dict, state: tuple[Resolution, str] | None) -> Resolution:
     """Resolution of one turn given the resolution of the turn before it."""
     res = _resolve_one(text, manifest)
@@ -491,6 +575,9 @@ def _step(text: str, manifest: dict, state: tuple[Resolution, str] | None) -> Re
             return out
         return replace(prev, bound=True, query=prev.query or prev_text)  # still unanswered: ask again
     if prev.kind in ("clients", "unknown", "ambiguous", "multiple"):
+        if prev.kind == "clients" and not _is_affirmative_followup(text):
+            leftovers = _followup_name_tokens(text)
+            return Resolution("unknown", names=leftovers)
         return replace(prev, bound=True, query=None)
     return res
 
