@@ -23,7 +23,7 @@ from backend.models.conversation import Conversation
 from backend.models.message import Message
 from backend.services.audit_service import AuditService, client_ip, event_to_dict
 from backend.services.chat_service import ChatService
-from backend.services.client_resolver import ASK_KINDS, merge_manifests, reply_for, resolve
+from backend.services.client_resolver import ASK_KINDS, merge_manifests, reply_for, resolve, _normalize
 from backend.services.id_mask import mask_ids
 from backend.services.document_service import (
     client_min_similarity,
@@ -623,10 +623,12 @@ async def send_message(  # noqa: C901
                 scope, floor = client_scope, client_min_similarity()
             else:  # firm-wide: the roll-up only, under the normal floor
                 scope, floor = client_scope, None
-            retrieval_query = question
-            if resolution is not None and resolution.kind == "clients" and resolution.bound:
-                # a pronoun follow-up ("And his refund?") is too terse to embed well: name the client
-                retrieval_query = f"{', '.join(resolution.clients)}: {question}"
+            # NFKC the query the same way the resolver does, and prefix the client name on
+            # every client-scoped retrieval (not only bound pronoun follow-ups) so a fullwidth
+            # or terse follow-up still clears the client floor.
+            retrieval_query = _normalize(question)
+            if resolution is not None and resolution.kind == "clients":
+                retrieval_query = f"{', '.join(resolution.clients)}: {retrieval_query}"
             results = document_service.retrieve_sources(
                 user_id=user.id, query=retrieval_query, document_scope=scope, top_k=3, min_similarity=floor,
             )

@@ -210,7 +210,7 @@ GOOD_NEGATIVES = {
     "follow-up-acme-sentence-initial": _refusal("unknown", "unknown_client"),
     "follow-up-acme-all-caps": _refusal("unknown", "unknown_client"),
     "follow-up-acme-lowercase": _refusal("unknown", "unknown_client"),
-    "follow-up-fullwidth-okafor": ("Samuel Okafor filed as Single [1].",
+    "follow-up-fullwidth-okafor": ("The 2025 refund was $2,214 [1].",
                                    [{"filename": "SAMPLE_okafor_2025_form1040_summary.txt"}],
                                    {"client_resolution": {"kind": "clients"}}),
     "follow-up-lowercase-smith": _refusal("unknown", "unknown_client"),

@@ -297,11 +297,22 @@ def test_pronoun_follow_up_stays_on_the_bound_client(demo):
     out = _send(demo, "And what was her refund?")
     assert out["meta"]["client_resolution"]["bound"] is True
     assert all("whitfield" in f for f in _scoped_files(demo, out["retrieve"][0]))
-    # a terse follow-up is embedded with the client's name so it clears the client floor; a named ask is not touched
+    # every client-scoped retrieval is embedded with the client's name so terse and
+    # fullwidth follow-ups still clear the client floor (R8-S1)
     assert out["retrieve"][0].kwargs["query"].endswith(": And what was her refund?")
     assert "Whitfield" in out["retrieve"][0].kwargs["query"]
     named = _send(demo, "What was Dana Whitfield's 2025 AGI?")
-    assert named["retrieve"][0].kwargs["query"] == "What was Dana Whitfield's 2025 AGI?"
+    assert named["retrieve"][0].kwargs["query"] == (
+        "Dana and Riley Whitfield: What was Dana Whitfield's 2025 AGI?")
+
+
+def test_a_fullwidth_client_query_is_normalized_and_prefixed(demo):
+    """R8-S1: NFKC folds Ｏkafor to Okafor, and the client name is prefixed for retrieval."""
+    out = _send(demo, "and \uff2fkafor's refund?")
+    q = out["retrieve"][0].kwargs["query"]
+    assert "\uff2f" not in q and "\uFF2F" not in q
+    assert q.startswith("Samuel Okafor: ")
+    assert "Okafor" in q and "refund" in q
 
 
 def test_firm_wide_question_searches_only_the_roll_up_under_the_normal_floor(demo):
@@ -620,3 +631,15 @@ def test_a_tax_or_month_word_joined_to_a_client_is_not_dropped(q, word):
 def test_a_tax_phrase_next_to_a_named_client_is_not_treated_as_an_unknown_client():
     got = resolve("What Standard Deduction did Whitfield have in 2025?", MANIFEST)
     assert (got.kind, got.clients) == ("clients", [WHITFIELD])
+
+
+@pytest.mark.parametrize("q", [
+    "Compare Whitfield's wages with Federal withholding",
+    "Compare Whitfield with Schedule C",
+    "Compare Whitfield with Schedule",
+    "Did Whitfield file a Schedule C?",
+])
+def test_a_joined_tax_phrase_is_not_an_unknown_client(q):
+    """R8-S2: Federal withholding / Schedule C (and a trailing Schedule) stay on the named client."""
+    got = resolve(q, MANIFEST)
+    assert (got.kind, got.clients) == ("clients", [WHITFIELD]), (q, got)

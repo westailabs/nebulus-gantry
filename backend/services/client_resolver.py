@@ -37,6 +37,13 @@ from backend.services.keyword_boost import _STOPWORDS
 
 _WORD = re.compile(r"[A-Za-z0-9][A-Za-z0-9&'\u2019-]*")
 _SENTENCE_START = re.compile(r"(^|[.?!:;]\s*)$")
+# Month names and tax-word surnames: a leftover joined to a known client is unknown
+# ("with Gross", "and May"). Other _NOT_NAMES words that start a tax phrase
+# ("Federal withholding", "Schedule C") are not treated as surnames (R8-S2).
+_SURNAME_COLLISIONS = frozenset(
+    "gross roth january february march april may june july august "
+    "september october november december".split()
+)
 # Capitalized words that are never a client name on their own.
 _NOT_NAMES = frozenset(
     "i ok okay yes no please thanks hi hello january february march april may june july august "
@@ -174,8 +181,8 @@ def _keep_undetected(text: str, start: int, parts: list[tuple[str, int, int]]) -
         return True
     if first[:1].isupper():
         return False  # lone mid-sentence 'Missouri': leave to `_client_like`
-    raw = text[parts[0][1]:parts[0][2]]
-    return bool(_NAME_FRAME.search(text[:start])) or raw.endswith(("'s", "\u2019s"))
+    # The raw span is already possessive-stripped, so an endswith("'s") check never fired.
+    return bool(_NAME_FRAME.search(text[:start]))
 
 
 def _undetected_name_likes(text: str, spans: list[tuple[int, int]], terms: set[str]) -> list[tuple[str, int, int]]:
@@ -375,14 +382,18 @@ def _given_name_partials(text, mentions, spans, vocab, seen):
 
 
 def _joined_taxword_runs(text, spans, seen):
-    """A _NOT_NAMES word (Gross, Roth, May) joined to a known client by a connector."""
+    """A surname/month collision (Gross, Roth, May) joined to a known client by a connector.
+
+    A lone leftover tax word that starts a phrase ("Federal withholding", "Schedule C",
+    or a trailing "Schedule") is not a surname (R8-S2).
+    """
     extra = []
     for m in _WORD.finditer(text):
         if any(a <= m.start() < b for a, b in spans):
             continue
         word = _strip_possessive(m.group())
         low = word.lower()
-        if low not in _NOT_NAMES or not (word[:1].isupper() and not word.isupper()):
+        if low not in _SURNAME_COLLISIONS or not (word[:1].isupper() and not word.isupper()):
             continue
         run = (word, m.start(), m.start() + len(word))
         if (run[1], run[2]) in seen:
