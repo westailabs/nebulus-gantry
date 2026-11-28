@@ -582,6 +582,38 @@ def _step(text: str, manifest: dict, state: tuple[Resolution, str] | None) -> Re
     return res
 
 
+def _query_already_names_client(query: str, client_names: list[str]) -> bool:
+    """The normalized query already contains a token from a resolved client's name."""
+    qwords = _words(query)
+    for name in client_names:
+        if not name:
+            continue
+        if re.search(rf"(?i)(?<![A-Za-z0-9]){re.escape(name)}(?![A-Za-z0-9])", query):
+            return True
+        for w in _WORD.findall(name):
+            low = _strip_possessive(w).lower()
+            if low in _STOPWORDS or low in _COMPANY_WORDS or len(low) < 3:
+                continue
+            if low in qwords:
+                return True
+    return False
+
+
+def client_retrieval_query(question: str, resolution: Resolution | None) -> str:
+    """NFKC the question; prefix the client name only when it is not already in the query.
+
+    Pronoun and terse follow-ups still get the prefix so they clear the client floor;
+    a question that already names the client is left unprefixed so extra name tokens
+    do not push another of that client's files out of the top-k (stale-cp2000-date).
+    """
+    query = _normalize(question or "")
+    if resolution is None or resolution.kind != "clients":
+        return query
+    if _query_already_names_client(query, resolution.clients):
+        return query
+    return f"{', '.join(resolution.clients)}: {query}"
+
+
 def resolve(text: str, manifest: dict | None, history: list[str] | tuple = ()) -> Resolution:
     """Resolve the client(s) of ``text``. ``history``: earlier user turns, newest first."""
     if not manifest or not manifest.get("clients"):

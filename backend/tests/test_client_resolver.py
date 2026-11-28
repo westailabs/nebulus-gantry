@@ -29,7 +29,7 @@ from backend.models.collection import Collection  # noqa: E402
 from backend.models.conversation import Conversation  # noqa: E402
 from backend.models.document import Document  # noqa: E402
 from backend.services.auth_service import AuthService  # noqa: E402
-from backend.services.client_resolver import resolve  # noqa: E402
+from backend.services.client_resolver import resolve, client_retrieval_query  # noqa: E402
 from backend.services.document_service import client_min_similarity  # noqa: E402
 
 REPO = Path(__file__).resolve().parents[2]
@@ -297,22 +297,42 @@ def test_pronoun_follow_up_stays_on_the_bound_client(demo):
     out = _send(demo, "And what was her refund?")
     assert out["meta"]["client_resolution"]["bound"] is True
     assert all("whitfield" in f for f in _scoped_files(demo, out["retrieve"][0]))
-    # every client-scoped retrieval is embedded with the client's name so terse and
-    # fullwidth follow-ups still clear the client floor (R8-S1)
+    # a pronoun follow-up is prefixed so it clears the client floor; a question
+    # that already names the client is left unprefixed (R8-S1, prefix skip).
     assert out["retrieve"][0].kwargs["query"].endswith(": And what was her refund?")
     assert "Whitfield" in out["retrieve"][0].kwargs["query"]
     named = _send(demo, "What was Dana Whitfield's 2025 AGI?")
-    assert named["retrieve"][0].kwargs["query"] == (
-        "Dana and Riley Whitfield: What was Dana Whitfield's 2025 AGI?")
+    assert named["retrieve"][0].kwargs["query"] == "What was Dana Whitfield's 2025 AGI?"
 
 
-def test_a_fullwidth_client_query_is_normalized_and_prefixed(demo):
-    """R8-S1: NFKC folds Ｏkafor to Okafor, and the client name is prefixed for retrieval."""
+def test_a_fullwidth_client_query_is_normalized_and_not_double_prefixed(demo):
+    """R8-S1: NFKC folds Ｏkafor to Okafor; the alias is already in the query, so no prefix."""
     out = _send(demo, "and \uff2fkafor's refund?")
     q = out["retrieve"][0].kwargs["query"]
     assert "\uff2f" not in q and "\uFF2F" not in q
-    assert q.startswith("Samuel Okafor: ")
+    assert not q.startswith("Samuel Okafor: ")
     assert "Okafor" in q and "refund" in q
+
+
+def test_retrieval_query_skips_the_prefix_when_the_client_is_already_named():
+    """The stale-cp2000-date prompt already says Whitfield; prefixing it dropped a needed file."""
+    named = resolve("When is the response to the Whitfield CP2000 notice due?", MANIFEST)
+    assert named.kind == "clients" and WHITFIELD in named.clients
+    q = client_retrieval_query("When is the response to the Whitfield CP2000 notice due?", named)
+    assert q == "When is the response to the Whitfield CP2000 notice due?"
+    assert not q.startswith(WHITFIELD)
+
+    terse = resolve("And what was her refund?", MANIFEST, ["What was Dana Whitfield's 2025 AGI?"])
+    assert terse.kind == "clients" and terse.bound is True
+    pq = client_retrieval_query("And what was her refund?", terse)
+    assert pq.startswith(WHITFIELD + ": ")
+    assert pq.endswith("And what was her refund?")
+
+    fullwidth = resolve("and \uff2fkafor's refund?", MANIFEST)
+    assert fullwidth.kind == "clients"
+    fq = client_retrieval_query("and \uff2fkafor's refund?", fullwidth)
+    assert "\uff2f" not in fq
+    assert fq == "and Okafor's refund?" or (fq.endswith("and Okafor's refund?") and not fq.startswith("Samuel Okafor: "))
 
 
 def test_firm_wide_question_searches_only_the_roll_up_under_the_normal_floor(demo):
