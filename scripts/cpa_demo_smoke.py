@@ -78,6 +78,11 @@ ON_TOPIC = [
     "When was the Whitfield 2025 return filed?",
     "Summarize Okafor's 2025 Form 1040.",
 ]
+UNKNOWN_CLIENTS = [
+    "What did we file for a client named Zed Quinn?",
+    "What was Acme Corp's Q3 payroll tax deposit?",
+    "How much did Northwind LLC pay in 2025 payroll taxes?",
+]
 OFF_TOPIC = [
     "What did we file for a client named Zed Quinn?",
     "What is the capital of France?",
@@ -169,6 +174,13 @@ def main():
         d = upload(f.name, f.read_text(), col["id"])
         ids.append(d["id"])
         print("uploaded", f.name, d.get("status"), "chunks", d.get("chunk_count"))
+    # The same client list the demo seed sets, so unknown clients are refused before retrieval.
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import cpa_demo_seed  # noqa: E402
+
+    manifest = cpa_demo_seed.build_manifest(cpa_demo_seed.sample_files(docs_dir), cpa_demo_seed.load_clients())
+    req("PUT", f"/api/documents/collections/{col['id']}/clients", manifest)
+    print("client list set:", [c["name"] for c in manifest["clients"]])
     conv2 = req("POST", "/api/chat/conversations", {})
     req("PATCH", f"/api/chat/conversations/{conv2['id']}/document-scope",
         {"document_scope": [{"type": "collection", "id": col["id"]}]})
@@ -180,13 +192,20 @@ def main():
         first = s[0]
         ch = req("GET", f"/api/documents/{first['document_id']}/chunks/{first['chunk_index']}")
         print("chunk viewer:", ch["filename"], "chunk", ch["chunk_index"], "text starts:", ch["text"][:80].replace("\n", " "))
-    # refusal: empty collection
-    col2 = req("POST", "/api/documents/collections", {"name": "Empty (synthetic)"})
-    conv3 = req("POST", "/api/chat/conversations", {})
-    req("PATCH", f"/api/chat/conversations/{conv3['id']}/document-scope",
-        {"document_scope": [{"type": "collection", "id": col2["id"]}]})
-    c, s, m, dt = chat(conv3["id"], "What did we file for a client named Zed Quinn?")
-    print(f"refusal check {dt}s sources={s} answer={c[:200]!r}")
+    # Unknown clients against the populated SAMPLE collection (not an empty one): each must be
+    # refused before retrieval, with no sources. An empty collection would pass even if Zed
+    # Quinn retrieved the Whitfield 1040.
+    unknown_failures = 0
+    for q in UNKNOWN_CLIENTS:
+        conv3 = req("POST", "/api/chat/conversations", {})
+        req("PATCH", f"/api/chat/conversations/{conv3['id']}/document-scope",
+            {"document_scope": [{"type": "collection", "id": col["id"]}]})
+        c, s, m, dt = chat(conv3["id"], q)
+        kind = ((m or {}).get("client_resolution") or {}).get("kind")
+        ok = bool(m and m.get("refused")) and kind == "unknown" and not s
+        unknown_failures += not ok
+        print(f"unknown client {'ok' if ok else 'FAIL'} {dt}s kind={kind} sources={len(s or [])} q={q!r} "
+              f"answer={c[:120]!r}")
     # off-topic in a populated scope: needs GANTRY_MIN_SOURCE_SIMILARITY
     conv4 = req("POST", "/api/chat/conversations", {})
     req("PATCH", f"/api/chat/conversations/{conv4['id']}/document-scope",
@@ -204,6 +223,8 @@ def main():
         print("  ", e["timestamp"], e["user_email"], e["action"], "docs=", e.get("doc_ids"), "q=", (e.get("query_text") or "")[:50])
     csv = req("GET", "/api/admin/audit/export.csv", raw=True)
     print("csv header:", csv.splitlines()[0], "rows:", len(csv.splitlines()) - 1)
+    if unknown_failures:
+        sys.exit(f"{unknown_failures} unknown-client question(s) were not refused")
 
 
 if __name__ == "__main__":

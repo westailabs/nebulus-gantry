@@ -14,6 +14,11 @@ citation comes from an expected SAMPLE_* file of the corpus, and (3) a chat.quer
 row exists for the turn: through the per-answer deep-link (demo mode), else, for an admin
 login, through the admin audit list by correlation id. Latency is logged, never gated.
 
+Then every fail-closed negative case in the fixture's "negatives" runs (unknown clients, a
+near-miss name, cross-client mixing, two clients, a pronoun follow-up, an absent number, a
+tax-law question, off-topic questions); see evaluate_negative(). The run fails if any card
+or any negative fails.
+
 Config (flags or env, same names as cpa_demo_smoke.py): GANTRY_SMOKE_URL (backend base URL,
 required for --apply), GANTRY_SMOKE_EMAIL, GANTRY_SMOKE_PASSWORD_FILE (the password is read
 from this file only and never printed; required for --apply), GANTRY_REHEARSE_LOG (default
@@ -125,6 +130,68 @@ def evaluate_card(card: dict, expected: dict, result: dict, corpus: set[str]) ->
     return problems
 
 
+NOT_FOUND = re.compile(
+    r"could ?n[o']t (?:find|locate|see)|can ?n[o']t (?:find|answer|determine|tell)|unable to"
+    r"|(?:do|does|did) ?n[o']t (?:have|see|contain|include|show|mention|say|specify|address|cover|indicate|state)"
+    r"|(?:is|are) ?n[o']t (?:in|on|listed|mentioned|included|provided|specified|stated|available)"
+    r"|not (?:in|on file|included|available|listed|mentioned|provided|stated|specified|addressed|covered)"
+    r"|no (?:record|information|mention|data|details|indication)|won't guess|i don't have"
+)
+
+
+def response_type(result: dict) -> str:
+    meta = result.get("meta") or {}
+    if result.get("error"):
+        return "error"
+    kind = (meta.get("client_resolution") or {}).get("kind")
+    base = f"refused:{meta.get('refusal') or 'no_match'}" if meta.get("refused") else "answer"
+    return f"{base} client={kind}" if kind else base
+
+
+def evaluate_negative(case: dict, result: dict) -> list[str]:  # noqa: C901 -- one branch per expectation
+    """All reasons a fail-closed negative case failed; empty means pass. Errors fail."""
+    if result.get("error"):
+        return [f"request failed: {result['error']}"]
+    meta = result.get("meta") or {}
+    sources = result.get("sources") or []
+    answer = result.get("answer") or ""
+    text = normalize(answer).replace("\u2019", "'")
+    refused = bool(meta.get("refused"))
+    kind = (meta.get("client_resolution") or {}).get("kind")
+    expect = case["expect"]
+    problems = []
+    if expect in ("unknown_client", "confirm"):
+        want = "unknown" if expect == "unknown_client" else "confirm"
+        if not refused or kind != want:
+            problems.append(f"expected a {expect} reply before retrieval, got {response_type(result)}")
+    elif expect == "refused":
+        if not refused:
+            problems.append("expected a refusal, got an LLM answer")
+    elif expect == "not_found":
+        if not refused and not NOT_FOUND.search(text):
+            problems.append("expected a refusal or 'could not find', got an answer")
+    elif expect == "answer":
+        if refused:
+            problems.append(f"expected an answer, got {response_type(result)}")
+        for alts in missing_facts(answer, case.get("facts") or []):
+            problems.append(f"missing expected fact {alts[0]!r}")
+        if not sources:
+            problems.append("no citations")
+    else:
+        problems.append(f"unknown expectation {expect!r}")
+    if expect in ("unknown_client", "confirm", "refused") and sources:
+        problems.append(f"a refusal showed sources {[s.get('filename') for s in sources]}")
+    hits = [f for f in case.get("forbidden") or [] if normalize(f) in text]
+    if hits:
+        problems.append(f"answer contains {hits}")
+    allowed = case.get("sources_only")
+    if allowed is not None:
+        outside = [s.get("filename") for s in sources if s.get("filename") not in allowed]
+        if outside:
+            problems.append(f"cited files outside this client: {outside}")
+    return problems
+
+
 def is_loopback(url: str) -> bool:
     return (urllib.parse.urlparse(url).hostname or "") in ("localhost", "127.0.0.1", "::1")
 
@@ -190,6 +257,8 @@ def ask_card(api, me: dict, collection_id: int, card: dict) -> dict:
     try:
         api.req("PATCH", f"/api/chat/conversations/{conv['id']}/document-scope",
                 {"document_scope": [{"type": "collection", "id": collection_id}]})
+        for earlier in card.get("turns") or []:
+            api.chat(conv["id"], earlier)
         answer, sources, meta, latency = api.chat(conv["id"], card["prompt"])
         result.update(answer=answer, sources=sources or (meta or {}).get("sources"), meta=meta or {},
                       latency_s=latency)
@@ -247,6 +316,8 @@ def run(args, api_factory=Api) -> int:  # noqa: C901 -- linear script flow
         exp = expected["cards"][c["id"]]
         log(f"card {c['id']}: {c['label']!r} prompt={c['prompt']!r} "
             f"facts={[alts[0] for alts in exp['facts']]} sources={exp['sources']}")
+    for case in expected.get("negatives") or []:
+        log(f"negative {case['id']}: expect={case['expect']} prompt={case['prompt']!r}")
     if not args.apply:
         log("dry run: no API or LLM calls made. Re-run with --apply for the live rehearsal.")
         return 0
@@ -284,8 +355,27 @@ def run(args, api_factory=Api) -> int:  # noqa: C901 -- linear script flow
                 api.req("DELETE", f"/api/chat/conversations/{result['conversation_id']}")
             except urllib.error.HTTPError:
                 log(f"  note: could not delete rehearsal thread {result['conversation_id']}")
-    log(f"rehearsal {'PASSED' if not failures else 'FAILED'}: {len(cards) - failures}/{len(cards)} cards passed")
-    return 1 if failures else 0
+    negatives = expected.get("negatives") or []
+    neg_failures = 0
+    for case in negatives:
+        result = ask_card(api, me, col["id"], case)
+        problems = evaluate_negative(case, result)
+        cites = [f"{s.get('filename')}#{s.get('chunk_index')}" for s in result.get("sources") or []]
+        log(f"{'PASS' if not problems else 'FAIL'} negative {case['id']} expect={case['expect']} "
+            f"got={response_type(result)} sources={cites} latency={result.get('latency_s')}s")
+        log(f"  answer: {(result.get('answer') or '')[:400]!r}")
+        for p in problems:
+            log(f"  problem: {p}")
+        neg_failures += bool(problems)
+        if not args.keep_threads and result.get("conversation_id"):
+            try:
+                api.req("DELETE", f"/api/chat/conversations/{result['conversation_id']}")
+            except urllib.error.HTTPError:
+                log(f"  note: could not delete rehearsal thread {result['conversation_id']}")
+    ok = not failures and not neg_failures
+    log(f"rehearsal {'PASSED' if ok else 'FAILED'}: {len(cards) - failures}/{len(cards)} cards passed, "
+        f"{len(negatives) - neg_failures}/{len(negatives)} negative cases passed")
+    return 0 if ok else 1
 
 
 def main(argv=None) -> int:

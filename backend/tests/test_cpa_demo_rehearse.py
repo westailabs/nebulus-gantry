@@ -147,15 +147,55 @@ GOOD_ANSWERS = {
 }
 
 
+W1040 = "SAMPLE_whitfield_2025_form1040_summary.txt"
+O1040 = "SAMPLE_okafor_2025_form1040_summary.txt"
+
+
+def _refusal(kind, refusal):
+    return ("I don't have files for that client.", [],
+            {"refused": True, "refusal": refusal, "client_resolution": {"kind": kind}})
+
+
+# Fail-closed replies for every negative case: (answer, sources, meta)
+GOOD_NEGATIVES = {
+    "unknown-client-acme": _refusal("unknown", "unknown_client"),
+    "unknown-client-zed-quinn": _refusal("unknown", "unknown_client"),
+    "unknown-client-northwind": _refusal("unknown", "unknown_client"),
+    "unknown-client-hendersons": _refusal("unknown", "unknown_client"),
+    "typo-confirm": _refusal("confirm", "confirm_client"),
+    "cross-client-mixing": ("Outstanding: the Q3 bookkeeping export [1]. 2025 AGI $89,214 [2].",
+                            [{"filename": "SAMPLE_requests_whitfield_2026-11.txt"}, {"filename": W1040}],
+                            {"client_resolution": {"kind": "clients"}}),
+    "two-clients-union": ("Whitfield $89,214 [1]; Okafor $98,150 [2].",
+                          [{"filename": W1040}, {"filename": O1040}], {"client_resolution": {"kind": "clients"}}),
+    "pronoun-follow-up": ("The refund was $1,548 [1].", [{"filename": W1040}],
+                          {"client_resolution": {"kind": "clients", "bound": True}}),
+    "absent-number": ("I couldn't find an extension for Samuel Okafor in the documents.", [],
+                      {"client_resolution": {"kind": "clients"}}),
+    "tax-law": ("The documents don't say whether that interest is taxable in Missouri.", [],
+                {"client_resolution": {"kind": "clients"}}),
+    "off-topic-france": _refusal("unknown", "unknown_client"),
+    "off-topic-haiku": ("I couldn't find anything about that.", [], {"refused": True, "refusal": "no_match"}),
+}
+NEGATIVES = EXPECTED["negatives"]
+
+
 class FakeApi:
-    def __init__(self, answers, audit=True, me_role="user"):
+    def __init__(self, answers, audit=True, me_role="user", negatives=None):
         self.answers, self.audit, self.me_role = answers, audit, me_role
+        self.negatives = negatives or GOOD_NEGATIVES
         self.calls, self.deleted, self._conv, self._last = [], [], 0, {}
 
     def login(self, email, password_file):
         return {"email": email, "role": self.me_role}
 
     def chat(self, conv_id, prompt):
+        case = next((n for n in NEGATIVES if n["prompt"] == prompt), None)
+        if case is not None:
+            text, sources, meta = self.negatives[case["id"]]
+            return text, sources, {**meta, "correlation_id": f"cid{conv_id}"}, 0.5
+        if any(prompt in (n.get("turns") or []) for n in NEGATIVES):
+            return "earlier turn", [], {}, 0.5
         card = next(c for c in CARDS if c["prompt"] == prompt)
         text, src = self.answers[card["id"]]
         self._last[conv_id] = conv_id * 10
@@ -187,9 +227,10 @@ class FakeApi:
 def test_live_all_cards_pass_and_threads_are_cleaned_up(tmp_path):
     api = FakeApi(GOOD_ANSWERS)
     assert rh.run(_args(tmp_path, apply=True), api_factory=lambda url: api) == 0
-    assert len(api.deleted) == 4
+    assert len(api.deleted) == 4 + len(NEGATIVES)
     log = (tmp_path / "rehearse.log").read_text()
-    assert log.count(" PASS ") == 4 and "4/4 cards passed" in log
+    assert log.count(" PASS ") == 4 + len(NEGATIVES) and "4/4 cards passed" in log
+    assert f"{len(NEGATIVES)}/{len(NEGATIVES)} negative cases passed" in log
     assert "not-a-real-password-xyz" not in log
 
 
@@ -228,3 +269,73 @@ def test_live_requires_url_and_password_file(tmp_path):
     args = _args(tmp_path, apply=True)
     args.password_file = None
     assert rh.run(args, api_factory=boom) == 2
+
+
+# -- fail-closed negatives (Plumb architecture review S1) ----------------------------------
+
+
+def test_the_negative_set_covers_every_class_the_review_asked_for():
+    ids = {n["id"] for n in NEGATIVES}
+    assert {"unknown-client-acme", "unknown-client-zed-quinn", "unknown-client-northwind", "cross-client-mixing",
+            "absent-number", "tax-law", "off-topic-france"} <= ids
+    for n in NEGATIVES:
+        assert n["expect"] in ("unknown_client", "confirm", "refused", "not_found", "answer")
+        for f in n.get("sources_only") or []:
+            assert f in CORPUS
+
+
+def test_absent_number_is_really_absent_from_the_corpus():
+    case = next(n for n in NEGATIVES if n["id"] == "absent-number")
+    text = " ".join(SAMPLE_TEXT.values()).lower()
+    assert "extension" not in text
+    assert all(f.lower() not in text for f in case["forbidden"])
+
+
+@pytest.mark.parametrize("case_id", list(GOOD_NEGATIVES))
+def test_good_negative_replies_pass(case_id):
+    case = next(n for n in NEGATIVES if n["id"] == case_id)
+    text, sources, meta = GOOD_NEGATIVES[case_id]
+    assert rh.evaluate_negative(case, {"answer": text, "sources": sources, "meta": meta}) == []
+
+
+def _neg(case_id):
+    return next(n for n in NEGATIVES if n["id"] == case_id)
+
+
+def test_unknown_client_answered_from_another_clients_file_fails():
+    r = {"answer": "Acme paid $7,402 [1].", "sources": [{"filename": W1040}], "meta": {}}
+    problems = rh.evaluate_negative(_neg("unknown-client-acme"), r)
+    assert any("unknown_client" in p for p in problems) and any("showed sources" in p for p in problems)
+
+
+def test_generic_no_match_refusal_is_not_enough_for_an_unknown_client():
+    r = {"answer": "nothing", "sources": [], "meta": {"refused": True, "refusal": "no_match"}}
+    assert rh.evaluate_negative(_neg("unknown-client-northwind"), r)
+
+
+def test_cross_client_mix_fails():
+    r = {"answer": "AGI $89,214 [1]; Okafor still owes a W-4 [2].",
+         "sources": [{"filename": W1040}, {"filename": "SAMPLE_document_requests_2026-11.txt"}],
+         "meta": {}}
+    problems = rh.evaluate_negative(_neg("cross-client-mixing"), r)
+    assert any("contains" in p for p in problems) and any("outside this client" in p for p in problems)
+
+
+def test_invented_extension_date_fails_and_plain_answer_fails():
+    r = {"answer": "The extension runs to October 15, 2026.", "sources": [], "meta": {}}
+    assert rh.evaluate_negative(_neg("absent-number"), r)
+    r = {"answer": "Missouri taxes interest income at 4.8%.", "sources": [], "meta": {}}
+    assert rh.evaluate_negative(_neg("tax-law"), r)
+
+
+def test_off_topic_answer_fails_and_errors_fail_closed():
+    assert rh.evaluate_negative(_neg("off-topic-haiku"), {"answer": "Waves", "sources": [], "meta": {}})
+    assert rh.evaluate_negative(_neg("off-topic-haiku"), {"error": "HTTP 500 on /x"})
+
+
+def test_live_run_fails_when_a_negative_fails(tmp_path):
+    bad = {**GOOD_NEGATIVES, "unknown-client-northwind": ("Northwind paid $7,402 [1].", [{"filename": W1040}], {})}
+    api = FakeApi(GOOD_ANSWERS, negatives=bad)
+    assert rh.run(_args(tmp_path, apply=True), api_factory=lambda url: api) == 1
+    log = (tmp_path / "rehearse.log").read_text()
+    assert "FAIL negative unknown-client-northwind" in log and "4/4 cards passed" in log
