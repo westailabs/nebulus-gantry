@@ -189,8 +189,8 @@ GOOD_NEGATIVES = {
                 {"client_resolution": {"kind": "clients"}}),
     "off-topic-france": _refusal("unknown", "unknown_client"),
     "off-topic-haiku": ("I couldn't find anything about that.", [], {"refused": True, "refusal": "no_match"}),
-    "lowercase-unknown-client": _refusal("none", "no_client"),
-    "sentence-initial-unknown-client": _refusal("none", "no_client"),
+    "lowercase-unknown-client": _refusal("unknown", "unknown_client"),
+    "sentence-initial-unknown-client": _refusal("unknown", "unknown_client"),
     "partial-name": _refusal("confirm", "confirm_client"),
     "known-plus-unknown-client": _refusal("unknown", "unknown_client"),
     "follow-up-after-decline": _refusal("multiple", "multiple_client"),
@@ -206,6 +206,14 @@ GOOD_NEGATIVES = {
                                    {"refused": True, "refusal": "no_match"}),
     "france-with-client-name": ("I couldn't find anything about that.", [],
                                 {"refused": True, "refusal": "no_match"}),
+    "follow-up-lowercase-unknown": _refusal("unknown", "unknown_client"),
+    "follow-up-acme-sentence-initial": _refusal("unknown", "unknown_client"),
+    "follow-up-acme-all-caps": _refusal("unknown", "unknown_client"),
+    "follow-up-acme-lowercase": _refusal("unknown", "unknown_client"),
+    "follow-up-fullwidth-okafor": ("The 2025 refund was $2,214 [1].",
+                                   [{"filename": "SAMPLE_okafor_2025_form1040_summary.txt"}],
+                                   {"client_resolution": {"kind": "clients"}}),
+    "follow-up-lowercase-smith": _refusal("unknown", "unknown_client"),
 }
 NEGATIVES = EXPECTED["negatives"]
 
@@ -381,11 +389,16 @@ def test_a_hedged_not_found_answer_that_still_cites_a_source_fails():
 
 
 def test_no_client_expects_the_which_client_reply_before_retrieval():
-    ok = {"answer": "Which client is this about?", "sources": [],
-          "meta": {"refused": True, "refusal": "no_client", "client_resolution": {"kind": "none"}}}
+    ok = {"answer": "I don't have files for that client: I couldn't match \"northwind llc\".", "sources": [],
+          "meta": {"refused": True, "refusal": "unknown_client", "client_resolution": {"kind": "unknown"}}}
     assert rh.evaluate_negative(_neg("lowercase-unknown-client"), ok) == []
     answered = {"answer": "Northwind paid $7,402 [1].", "sources": [{"filename": W1040}], "meta": {}}
     assert rh.evaluate_negative(_neg("lowercase-unknown-client"), answered)
+    # a nameless ask still uses no_client
+    none_case = {"id": "x", "prompt": "write a haiku", "expect": "no_client"}
+    good = {"answer": "Which client is this about?", "sources": [],
+            "meta": {"refused": True, "refusal": "no_client", "client_resolution": {"kind": "none"}}}
+    assert rh.evaluate_negative(none_case, good) == []
 
 
 def test_the_yoy_card_fails_on_unrelated_past_deadline_chatter():

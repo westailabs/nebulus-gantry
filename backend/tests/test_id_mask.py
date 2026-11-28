@@ -67,7 +67,7 @@ def test_document_search_masks_in_demo_mode(demo):
     assert json.dumps(r.json()).count("***-**-6789") == 1 and "123 45 6789" not in json.dumps(r.json())
 
 
-def test_without_demo_mode_the_viewer_returns_the_raw_text(demo, db, monkeypatch):
+def test_the_chunk_viewer_masks_ids_even_when_demo_mode_is_off(demo, db, monkeypatch):
     from backend.config import settings
     monkeypatch.setattr(settings, "demo_mode", False)
     did = demo["ids"]["SAMPLE_okafor_2025_form1040_summary.txt"]
@@ -76,4 +76,28 @@ def test_without_demo_mode_the_viewer_returns_the_raw_text(demo, db, monkeypatch
     db.commit()
     with patch("backend.services.document_service.DocumentService.get_chunk_text", return_value="SSN 123456789"):
         r = demo["client"].get(f"/api/documents/{did}/chunks/0", cookies={"session_token": demo["token"]})
-    assert r.json()["text"] == "SSN 123456789"
+    assert r.json()["text"] == "SSN ***-**-6789"
+
+
+@pytest.mark.parametrize("raw,last4", [
+    ("000_00_1234", "1234"),
+    ("000/00/1234", "1234"),
+    ("000\n\n00\n\n1234", "1234"),
+    ("000\r\n\r\n00\r\n\r\n1234", "1234"),
+    ("000  -  00  -  1234", "1234"),
+    ("000\u200b00\u200b1234", "1234"),
+    ("00\u200b0-00-1234", "1234"),
+    ("98_0004321", "4321"),
+    ("98/0004321", "4321"),
+])
+def test_odd_separators_and_zero_width_are_masked(raw, last4):
+    out = mask_ids("id " + raw)
+    assert last4 in out
+    assert "***-**-" in out or "**-***" in out
+    assert "000" not in out and "98_" not in out and "98/" not in out
+
+
+def test_dates_dollars_and_phones_are_not_masked():
+    assert mask_ids("due 2026-11-20, paid $1,234,567, call 555-123-4567") == (
+        "due 2026-11-20, paid $1,234,567, call 555-123-4567"
+    )

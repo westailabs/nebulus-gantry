@@ -8,7 +8,6 @@ import logging
 from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, Form, Request
 from sqlalchemy.orm import Session as DBSession
 
-from backend.config import settings
 from backend.dependencies import get_db
 from backend.routers.auth import get_current_user
 from backend.models.client_manifest import ClientManifest
@@ -275,7 +274,7 @@ def get_document_chunk(
         "filename": document.filename,
         "chunk_index": chunk_index,
         "chunk_count": document.chunk_count,
-        "text": mask_ids(text) if settings.demo_mode else text,  # same masking as the chat sources
+        "text": mask_ids(text),  # same masking as the chat sources, whether or not demo mode is on
     }
 
 
@@ -315,7 +314,7 @@ def search_documents(
             DocumentSearchResult(
                 document_id=r["document_id"],
                 filename=r["filename"],
-                chunk_text=mask_ids(r["chunk_text"]) if settings.demo_mode else r["chunk_text"],
+                chunk_text=mask_ids(r["chunk_text"]),
                 similarity=r["similarity"],
             )
             for r in results

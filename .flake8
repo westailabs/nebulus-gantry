@@ -27,3 +27,4 @@ per-file-ignores =
     backend/tests/test_id_mask.py: F811
     backend/tests/test_lookout_probes.py: F811
     backend/tests/test_plumb_probes.py: F811
+    backend/tests/test_lookout_r2_probes.py: F811

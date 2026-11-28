@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import difflib
 import re
+import unicodedata
 from dataclasses import asdict, dataclass, field, replace
 
 from backend.services.keyword_boost import _STOPWORDS
@@ -53,6 +54,36 @@ _YES = frozenset({"yes", "yeah", "yep", "correct", "right", "sure", "y"})
 _AFFIRM = _YES | {"please", "thanks"}
 _CONNECTORS = frozenset({"and", "with", "to", "vs", "versus", "or", "than", "against", "from", "between"})
 _COMPANY_WORDS = frozenset({"llc", "inc", "corp", "co", "ltd", "company", "corporation", "partners", "group"})
+# Short tax/business acronyms: not treated as an unknown ALL-CAPS client name.
+_ACRONYMS = frozenset("agi ein itin ssn irs cpa ytd yoy llc inc ltd".split())
+# A follow-up names someone else if an unknown token follows one of these.
+_NAME_FRAME = re.compile(
+    r"(?i)(?:[.?!:;]\s*|\b(?:about|for|did|does|do|vs|versus|than|or|with|and)\s+)$"
+)
+# Function and ordinary tax-chat words: not a client name on a follow-up.
+_CHAT_WORDS = frozenset(
+    "a an the this that these those there here it its i me my mine we us our you your "
+    "he she they him her his hers theirs them their what which who whom whose where when why how "
+    "is are was were be been being am do does did doing done have has had having will would could "
+    "should may might must and or but if then than as of in on at to for from by with about into "
+    "over after before out up so not no yes yeah yep ok okay please thanks thank hi hello also "
+    "still just only already again any other others another all each every both few more most such "
+    "refund refunds return returns tax taxes total totals income wage wages payment payments pay "
+    "paid paying owe owed owing due amount amounts estimated confirmation confirmations deadline "
+    "deadlines extension extensions notice notices letter letters email emails form forms schedule "
+    "schedules document documents request requests outstanding missing filed file filing interest "
+    "deduction deductions credit credits withhold withholding withheld summarize summary change "
+    "changes propose proposed status year years quarterly quarter q1 q2 q3 q4 ytd yoy agi ein itin "
+    "ssn irs cpa social security medicare medicaid federal state engagement adjusted gross "
+    "qualified business roth traditional taxable payroll bookkeeping one two three four five six "
+    "seven eight nine ten print tell say said give show list compare versus vs recipe haiku "
+    "limerick capital ocean bread sourdough wifi router open received signed partner part line "
+    "note reason options services sample named name names using write wrote writing explain "
+    "describe review check confirm update draft prepare calculate estimate report include provide "
+    "follow create make take get find look need want try help keep put set run see consider given "
+    "based after before during without regarding per please can could would should will our each "
+    "profit profits loss losses owner owners accountant accountants partners signature sign else got gets getting gone yet ever never already always something anything nothing everything someone anyone everyone somehow anyway however therefore".split()
+)
 TYPO_CUTOFF = 0.8
 MAX_HISTORY = 10
 ASK_KINDS = ("unknown", "ambiguous", "confirm", "multiple", "none")  # answered before retrieval
@@ -89,6 +120,97 @@ def _strip_possessive(word: str) -> str:
     return word
 
 
+def _normalize(text: str) -> str:
+    """NFKC, drop format/control characters (zero-width, soft hyphen, bidi), collapse space.
+
+    Mentions and name-runs then share one string and one set of offsets, so a length-changing
+    case-fold (Turkish I) cannot shift a later span and skip an unknown name.
+    """
+    text = unicodedata.normalize("NFKC", text or "")
+    kept = []
+    for ch in text:
+        cat = unicodedata.category(ch)
+        if cat == "Cf" or (cat == "Cc" and ch not in "\t\n\r"):
+            continue
+        # Non-ASCII letters are not used in aliases; treat them as a boundary so a
+        # glued prefix (Turkish I) cannot hide "Dana Smith".
+        if ch.isalpha() and not ch.isascii():
+            kept.append(" ")
+            continue
+        kept.append(ch)
+    return re.sub(r"\s+", " ", "".join(kept)).strip()
+
+
+def _normalize_manifest(manifest: dict) -> dict:
+    out = {**manifest, "clients": [], "terms": [_normalize(t) for t in manifest.get("terms") or []]}
+    for c in manifest.get("clients") or []:
+        cc = {**c, "name": _normalize(c["name"])}
+        if c.get("aliases"):
+            cc["aliases"] = [_normalize(a) for a in c["aliases"]]
+        out["clients"].append(cc)
+    return out
+
+
+def _chat_vocab(terms: set[str]) -> set[str]:
+    return _CHAT_WORDS | _STOPWORDS | _NOT_NAMES | _FIRM_CUES | _COMPANY_WORDS | _YES | _AFFIRM | _CONNECTORS | terms
+
+
+def _is_short_acronym(word: str) -> bool:
+    core = word.replace("-", "")
+    return core.lower() in _ACRONYMS or (core.isupper() and core.isalpha() and len(core) <= 3)
+
+
+def _keep_undetected(text: str, start: int, parts: list[tuple[str, int, int]]) -> bool:
+    """Whether a run that `_name_runs` would miss is still a name-like token."""
+    first = parts[0][0]
+    if first.isupper() and not _is_short_acronym(first):
+        return True
+    if first[:1].isupper() and _SENTENCE_START.search(text[:start]):
+        return True
+    words = [w for w, _, _ in parts]
+    if len(words) >= 2 or words[-1].lower() in _COMPANY_WORDS:
+        return True
+    if first[:1].isupper():
+        return False  # lone mid-sentence 'Missouri': leave to `_client_like`
+    raw = text[parts[0][1]:parts[0][2]]
+    return bool(_NAME_FRAME.search(text[:start])) or raw.endswith(("'s", "\u2019s"))
+
+
+def _undetected_name_likes(text: str, spans: list[tuple[int, int]], terms: set[str]) -> list[tuple[str, int, int]]:
+    """Name-like runs `_name_runs` misses: sentence-initial, ALL-CAPS, or lowercase."""
+    vocab = _chat_vocab(terms)
+    runs: list[tuple[str, int, int]] = []
+    current: list[tuple[str, int, int]] = []
+    prev_end = None
+
+    def flush():
+        if current:
+            phrase, s, e = " ".join(w for w, _, _ in current), current[0][1], current[-1][2]
+            if _keep_undetected(text, s, current):
+                runs.append((phrase, s, e))
+
+    for m in _WORD.finditer(text):
+        if any(a <= m.start() < b for a, b in spans):
+            flush()
+            current, prev_end = [], None
+            continue
+        word = _strip_possessive(m.group())
+        low = word.lower()
+        adjacent = bool(current) and prev_end is not None and not text[prev_end:m.start()].strip()
+        company_tail = adjacent and low in _COMPANY_WORDS
+        if (any(ch.isdigit() for ch in word) or low in vocab or _is_short_acronym(word)) and not company_tail:
+            flush()
+            current, prev_end = [], None
+            continue
+        if current and not adjacent:
+            flush()
+            current = []
+        current.append((word, m.start(), m.start() + len(word)))
+        prev_end = m.end()
+    flush()
+    return runs
+
+
 def _aliases(client: dict) -> list[str]:
     names = {client["name"], *(client.get("aliases") or [])}
     return sorted((a.strip() for a in names if a and a.strip()), key=len, reverse=True)
@@ -97,12 +219,13 @@ def _aliases(client: dict) -> list[str]:
 def _mentions(text: str, clients: list[dict]) -> list[tuple[tuple[int, int], list[dict]]]:
     """Alias mentions as (span, clients that alias fits). A mention inside a longer one is dropped,
     so "Marisol Vega" is one mention of one client even though "Vega" alone fits two."""
-    lowered = text.lower()
     found: dict[tuple[int, int], list[dict]] = {}
     for c in clients:
         for alias in _aliases(c):
-            pattern = r"(?<![a-z0-9])" + re.escape(alias.lower()) + r"(?![a-z0-9])"
-            for m in re.finditer(pattern, lowered):
+            # IGNORECASE on the same string `_name_runs` uses, so offsets cannot drift.
+            # (?i:alias) so IGNORECASE does not widen the ASCII lookarounds to Turkish I.
+            pattern = r"(?<![A-Za-z0-9])(?i:" + re.escape(alias) + r")(?![A-Za-z0-9])"
+            for m in re.finditer(pattern, text):
                 found.setdefault(m.span(), [])
                 if c not in found[m.span()]:
                     found[m.span()].append(c)
@@ -211,13 +334,23 @@ def _resolve_mentions(text: str, mentions: list, terms: set[str]) -> Resolution:
     spans = [s for s, _ in mentions]
     extra = [(r, _relation(text, r, spans)) for r in _name_runs(text, spans, terms)]
     extra = [(r, rel) for r, rel in extra if _client_like(r, rel)]
+    seen = {(r[1], r[2]) for r, _ in extra}
+    for r in _undetected_name_likes(text, spans, terms):
+        if (r[1], r[2]) not in seen:
+            extra.append((r, _relation(text, r, spans)))
+            seen.add((r[1], r[2]))
     if extra:  # a known client plus a name that is not one: never drop it silently
         for r, rel in extra:
             if rel == "adjacent" and len(named) == 1:  # "Dana Smith": a partial name, confirm it
                 lo = min(r[1], *(s[0] for s in spans))
                 hi = max(r[2], *(s[1] for s in spans))
                 return Resolution("confirm", names=[text[lo:hi]], suggestion=named[0]["name"])
-        return Resolution("unknown", clients=[c["name"] for c in named], names=[r[0] for r, _ in extra])
+        names, seen_n = [], set()
+        for r, _ in extra:
+            if r[0] not in seen_n:
+                names.append(r[0])
+                seen_n.add(r[0])
+        return Resolution("unknown", clients=[c["name"] for c in named], names=names)
     if all(_share(a, b) for i, a in enumerate(named) for b in named[i + 1:]):
         return _chosen(named)
     return Resolution("multiple", clients=[c["name"] for c in named], client_ids=[_cid(c) for c in named])
@@ -230,6 +363,9 @@ def _resolve_one(text: str, manifest: dict) -> Resolution:
     if mentions:
         return _resolve_mentions(text, mentions, terms)
     phrases = [r[0] for r in _name_runs(text, [], terms)]
+    for r in _undetected_name_likes(text, [], terms):
+        if r[0] not in phrases:
+            phrases.append(r[0])
     if not phrases:
         return Resolution("none")
     alias_words = {
@@ -273,9 +409,11 @@ def resolve(text: str, manifest: dict | None, history: list[str] | tuple = ()) -
     """Resolve the client(s) of ``text``. ``history``: earlier user turns, newest first."""
     if not manifest or not manifest.get("clients"):
         return Resolution("none")
+    manifest = _normalize_manifest(manifest)
+    text = _normalize(text)
     state: tuple[Resolution, str] | None = None
     res = Resolution("none")
-    for turn in [*reversed(list(history)[:MAX_HISTORY]), text]:
+    for turn in [*reversed([_normalize(t) for t in list(history)[:MAX_HISTORY]]), text]:
         res = _step(turn, manifest, state)
         state = (res, turn)
     return res

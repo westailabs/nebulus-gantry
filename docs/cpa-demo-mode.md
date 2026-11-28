@@ -63,7 +63,12 @@ In demo mode a question reaches retrieval and the model only when its scope is k
 - **Follow-ups.** The binding is recomputed from the stored user turns (no extra column). A
   pronoun follow-up keeps the client through a confirm, an ambiguous reply or a two-client
   turn; a follow-up after a declined or unresolved turn asks again and never goes firm-wide.
-  Terse bound follow-ups are embedded with the client's name.
+  A follow-up that names a person or company that is not the bound client (or its allowed
+  share) — including lowercase, sentence-initial and ALL-CAPS forms — is refused or confirmed,
+  never inherited. Terse bound follow-ups are embedded with the client's name.
+- **Unicode.** The question and the manifest aliases are NFKC-normalised, and format characters
+  (zero-width, bidi) are stripped, before matching. Mentions and unknown-name checks share one
+  string and one set of offsets, so a length-changing case-fold cannot hide an unknown name.
 - **Client floor.** `GANTRY_CLIENT_MIN_SIMILARITY` (default 0.39, never above the global floor).
   On the recorded corpus on-topic client questions score 0.41 and up and off-topic questions
   that only name a client score 0.35-0.378. Recorded in `scripts/fixtures/cpa_floor_calibration.json`

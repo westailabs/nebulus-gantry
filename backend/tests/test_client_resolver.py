@@ -41,6 +41,7 @@ MANIFEST = seed.build_manifest(seed.sample_files(seed.DEFAULT_SAMPLES), seed.loa
 CARDS = json.loads((REPO / "frontend/src/demo/cpaStarterCards.json").read_text())["cards"]
 CALIBRATION = json.loads((REPO / "scripts/fixtures/cpa_floor_calibration.json").read_text())
 WHITFIELD = "Dana and Riley Whitfield"
+OKAFOR = "Samuel Okafor"
 BAKERY = "Harbor Lane Bakery LLC"
 
 
@@ -375,17 +376,17 @@ def _refused_before_anything(out, refusal):
     assert out["retrieve"] == [] and out["llm_calls"] == [] and out["meta"]["sources"] == []
 
 
-@pytest.mark.parametrize("q", [
-    "how much did northwind llc pay in 2025 payroll taxes?",  # lowercase
-    "Hendersons: what is still outstanding for 2025?",  # sentence-initial
-    "Acme's payroll tax deposit for Q3?",
-    "what did we file for zed quinn",
-    "What did ACME CORP pay in payroll tax?",
-    "write a haiku about the ocean",
-    "What was the AGI?",
+@pytest.mark.parametrize("q,refusal", [
+    ("how much did northwind llc pay in 2025 payroll taxes?", "unknown_client"),
+    ("Hendersons: what is still outstanding for 2025?", "unknown_client"),
+    ("Acme's payroll tax deposit for Q3?", "unknown_client"),
+    ("what did we file for zed quinn", "unknown_client"),
+    ("What did ACME CORP pay in payroll tax?", "unknown_client"),
+    ("write a haiku about the ocean", "no_client"),
+    ("What was the AGI?", "no_client"),
 ])
-def test_an_ask_that_names_no_client_is_refused_not_searched_firm_wide(demo, q):
-    _refused_before_anything(_send(demo, q), "no_client")
+def test_an_ask_that_names_no_client_is_refused_not_searched_firm_wide(demo, q, refusal):
+    _refused_before_anything(_send(demo, q), refusal)
 
 
 def test_the_no_client_reply_says_how_to_get_the_roll_up(demo):
@@ -536,3 +537,43 @@ def test_tax_terms_and_plural_acronyms_are_not_mistaken_for_client_names(q):
 
 def test_a_plural_acronym_alone_asks_for_a_client_instead_of_calling_it_unknown():
     assert resolve("And what were their AGIs?", MANIFEST).kind == "none"
+
+
+W1 = "What was Dana Whitfield's 2025 AGI?"
+
+
+@pytest.mark.parametrize("q,kind,names", [
+    ("and what about zed quinn's refund?", "unknown", ["zed quinn"]),
+    ("Acme's refund?", "unknown", ["Acme"]),
+    ("what about ACME CORP?", "unknown", ["ACME CORP"]),
+    ("how about acme corp payroll", "unknown", ["acme corp"]),
+    ("what did smith pay", "unknown", ["smith"]),
+])
+def test_a_bound_follow_up_does_not_swallow_an_undetected_name(q, kind, names):
+    got = resolve(q, MANIFEST, [W1])
+    assert got.kind == kind and got.names == names and got.clients == []
+    assert got.bound is False
+
+
+def test_a_true_pronoun_follow_up_still_inherits_the_bound_client():
+    got = resolve("and her refund?", MANIFEST, [W1])
+    assert (got.kind, got.clients, got.bound) == ("clients", [WHITFIELD], True)
+    got = resolve("And what was the total tax?", MANIFEST, [W1])
+    assert (got.kind, got.clients, got.bound) == ("clients", [WHITFIELD], True)
+
+
+def test_a_fullwidth_lookalike_of_a_known_client_switches_to_that_client():
+    got = resolve("and \uff2fkafor's refund?", MANIFEST, [W1])
+    assert got.kind == "clients" and got.clients == [OKAFOR] and got.bound is False
+
+
+def test_turkish_i_prefix_does_not_disable_unknown_name_checks():
+    prefix = "\u0130" * 20
+    ctrl = resolve("What is Okafor's AGI and Acme Corp's?", MANIFEST)
+    got = resolve(prefix + "What is Okafor's AGI and Acme Corp's?", MANIFEST)
+    assert (got.kind, got.clients, got.names) == (ctrl.kind, ctrl.clients, ctrl.names) == (
+        "unknown", [OKAFOR], ["Acme Corp"])
+    ctrl = resolve("Dana Smith AGI", MANIFEST)
+    got = resolve(prefix + "Dana Smith AGI", MANIFEST)
+    assert (got.kind, got.names, got.suggestion) == (ctrl.kind, ctrl.names, ctrl.suggestion) == (
+        "confirm", ["Dana Smith"], WHITFIELD)

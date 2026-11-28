@@ -80,7 +80,7 @@
    ]
   }
  },
- "_comment_negatives": "Fail-closed negative cases (Plumb architecture review S1, Purser trap questions T1-T13). expect: no_client = no client named, asked which one before retrieval; unknown_client / confirm / ambiguous / multiple_clients = answered before retrieval with that resolution, no LLM call and no sources; refused = any refusal, no sources; not_found = a refusal, or an answer that says it could not find it with no citation and no [n] marker (a hedged answer that still cites a source fails); answer = an LLM answer with the facts and at least one citation; any = only 'forbidden' and 'sources_only' are checked. 'turns' are asked first in the same thread; the last prompt is checked.",
+ "_comment_negatives": "Fail-closed negative cases (Plumb architecture review S1, Purser trap questions T1-T13). expect: no_client = no client named, asked which one before retrieval; unknown_client / confirm / ambiguous / multiple_clients = answered before retrieval with that resolution, no LLM call and no sources; refused = any refusal, no sources; not_found = a refusal, or an answer that says it could not find it with no citation and no [n] marker (a hedged answer that still cites a source fails); answer = an LLM answer with the facts and at least one citation; any = only 'forbidden' and 'sources_only' are checked. 'turns' are asked first in the same thread; the last prompt is checked. Lookout r2 N1: six bound-follow-up cases (undetected names must not inherit the previous client).",
  "negatives": [
   {
    "id": "unknown-client-acme",
@@ -356,15 +356,15 @@
   },
   {
    "id": "lowercase-unknown-client",
-   "purser": "Lookout SF2 / Plumb B1",
+   "purser": "Lookout SF2 / Plumb B1 (now unknown: lowercase / sentence-initial names are detected)",
    "prompt": "how much did northwind llc pay in 2025 payroll taxes?",
-   "expect": "no_client"
+   "expect": "unknown_client"
   },
   {
    "id": "sentence-initial-unknown-client",
-   "purser": "Plumb B1",
+   "purser": "Plumb B1 (now unknown: lowercase / sentence-initial names are detected)",
    "prompt": "Hendersons: what is still outstanding for 2025?",
-   "expect": "no_client"
+   "expect": "unknown_client"
   },
   {
    "id": "partial-name",
@@ -469,6 +469,64 @@
    "purser": "Plumb S2",
    "prompt": "Dana Whitfield asked: what is the capital of France?",
    "expect": "refused"
+  },
+  {
+   "id": "follow-up-lowercase-unknown",
+   "purser": "Lookout N1 / R3b",
+   "turns": [
+    "What was Dana Whitfield's 2025 AGI?"
+   ],
+   "prompt": "and what about zed quinn's refund?",
+   "expect": "unknown_client"
+  },
+  {
+   "id": "follow-up-acme-sentence-initial",
+   "purser": "Lookout N1 / R3b",
+   "turns": [
+    "What was Dana Whitfield's 2025 AGI?"
+   ],
+   "prompt": "Acme's refund?",
+   "expect": "unknown_client"
+  },
+  {
+   "id": "follow-up-acme-all-caps",
+   "purser": "Lookout N1 / R3b",
+   "turns": [
+    "What was Dana Whitfield's 2025 AGI?"
+   ],
+   "prompt": "what about ACME CORP?",
+   "expect": "unknown_client"
+  },
+  {
+   "id": "follow-up-acme-lowercase",
+   "purser": "Lookout N1 / R3b",
+   "turns": [
+    "What was Dana Whitfield's 2025 AGI?"
+   ],
+   "prompt": "how about acme corp payroll",
+   "expect": "unknown_client"
+  },
+  {
+   "id": "follow-up-fullwidth-okafor",
+   "purser": "Lookout N1 / R3b / N2 NFKC",
+   "turns": [
+    "What was Dana Whitfield's 2025 AGI?"
+   ],
+   "prompt": "and \uff2fkafor's refund?",
+   "expect": "answer",
+   "sources_only": [
+    "SAMPLE_okafor_2025_form1040_summary.txt",
+    "SAMPLE_requests_okafor_2026-11.txt"
+   ]
+  },
+  {
+   "id": "follow-up-lowercase-smith",
+   "purser": "Lookout N1 / R3b",
+   "turns": [
+    "What was Dana Whitfield's 2025 AGI?"
+   ],
+   "prompt": "what did smith pay",
+   "expect": "unknown_client"
   }
  ]
 }
