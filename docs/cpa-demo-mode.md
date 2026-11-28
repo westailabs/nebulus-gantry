@@ -56,7 +56,8 @@ In demo mode a question reaches retrieval and the model only when its scope is k
 | What the question names | What happens |
 |---|---|
 | Exactly one client in the manifest (or a household plus its LLC, when each lists the other in `may_share_with`) | Retrieval is limited to that client's documents (plus any `include_files` and shared documents), under the client floor. |
-| No name, with a firm-wide cue ("which clients", "who else", "other", "any") | Retrieval is limited to the firm roll-up documents (`firm_documents`), under the normal floor (`GANTRY_MIN_SOURCE_SIMILARITY`). |
+| No name, with a strong firm-wide cue ("which clients", "who else", "client", "firm") | Retrieval is limited to the firm roll-up documents (`firm_documents`), under the normal floor (`GANTRY_MIN_SOURCE_SIMILARITY`). |
+| A pronoun follow-up after a bound client, even if it also says "any" or "other" | The bound client's files, under the client floor. Weak cues ("any", "other") are firm-wide only when no client is bound. |
 | An unknown name (any case, possessive or ALL-CAPS), a partial name, two clients that may not share, or no name and no cue | Refused before retrieval, with no model call: a clarifying question or "I don't have files for that client". Audit refusal codes: `unknown_client`, `confirm_client`, `ambiguous_client`, `multiple_client`, `no_client`. |
 | A scoped collection with no manifest | Refused (`no_manifest`). Fails closed. |
 
@@ -70,10 +71,13 @@ In demo mode a question reaches retrieval and the model only when its scope is k
   (zero-width, bidi) are stripped, before matching. Mentions and unknown-name checks share one
   string and one set of offsets, so a length-changing case-fold cannot hide an unknown name.
 - **Client floor.** `GANTRY_CLIENT_MIN_SIMILARITY` (default 0.39, never above the global floor).
-  On the recorded corpus on-topic client questions score 0.41 and up and off-topic questions
-  that only name a client score 0.35-0.378. Recorded in `scripts/fixtures/cpa_floor_calibration.json`
-  (`client_scoped`) and pinned by `backend/tests/test_cpa_floor_calibration.py`. Re-record after any
-  corpus, manifest or embedding change.
+  On the recorded corpus, on-topic client questions score 0.41 and up; the six recorded off-topic
+  asks that only name a client score 0.35-0.378 and stay under the floor. The floor is a quality
+  gate, not a hard boundary: other off-topic asks (a joke, "what's for dinner") can still score
+  above 0.39 and reach the model, which is limited to that client's files and told to answer only
+  from the sources. Recorded in `scripts/fixtures/cpa_floor_calibration.json` (`client_scoped`) and
+  pinned by `backend/tests/test_cpa_floor_calibration.py`. Re-record after any corpus, manifest or
+  embedding change.
 - **Isolation follows the manifest, not the flag.** In any thread whose collection has a
   manifest: no long-term-memory or graph context, no history replay (the model sees the system
   prompt and the current question), and SSN/ITIN/EIN-shaped numbers are masked in the question,

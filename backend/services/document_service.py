@@ -39,8 +39,11 @@ DEFAULT_CLIENT_MIN_SIMILARITY = 0.39
 def client_min_similarity() -> float:
     """The floor for retrieval filtered to one resolved client's own files (GANTRY_CLIENT_MIN_SIMILARITY,
     default 0.39). Lower than the firm-wide floor because the client filter is already the main gate, but
-    not zero: an off-topic ask that merely names a client (haiku, France) scores 0.35-0.378 and never
-    reaches the model. Never above the global floor, so turning the global floor off turns this off."""
+    not zero. Off-topic asks that merely name a client (haiku, France) usually score 0.35-0.378 and are
+    refused; the floor is a quality gate, not a hard boundary, and some off-topic asks (a joke, a dinner
+    question) can still score above it and reach the model, which then only has that client's own files
+    and is told to answer from the sources. Never above the global floor, so turning the global floor
+    off turns this off."""
     raw = os.getenv("GANTRY_CLIENT_MIN_SIMILARITY")
     try:
         value = float(raw) if raw not in (None, "") else DEFAULT_CLIENT_MIN_SIMILARITY

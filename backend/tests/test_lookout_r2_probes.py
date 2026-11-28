@@ -53,7 +53,10 @@ def test_R01_firm_cue_paths():
            and got["cue + two names"][0] == "multiple"
            and got["all clients + lowercase name"][0] == "clients"
            and got["cue 'any' in ordinary question about known client"][0] == "clients"
-           and hist["any 1099s for her | hist=Whitfield"][0] == "firm")
+           and got["any 1099s for her (no history)"][0] == "firm"
+           and hist["any 1099s for her | hist=Whitfield"][0] == "clients"
+           and hist["any 1099s for her | hist=Whitfield"][1] == [WHITFIELD]
+           and hist["any 1099s for her | hist=Whitfield"][3] is True)
 
 
 def test_R02_firm_scope_is_vector_where_filter(demo):

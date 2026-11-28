@@ -577,3 +577,46 @@ def test_turkish_i_prefix_does_not_disable_unknown_name_checks():
     got = resolve(prefix + "Dana Smith AGI", MANIFEST)
     assert (got.kind, got.names, got.suggestion) == (ctrl.kind, ctrl.names, ctrl.suggestion) == (
         "confirm", ["Dana Smith"], WHITFIELD)
+
+
+@pytest.mark.parametrize("q,suggestion", [
+    ("what is dana smith's agi?", WHITFIELD),
+    ("what did riley johnson file for 2025", WHITFIELD),
+    ("what is samuel adams's refund", OKAFOR),
+])
+def test_lowercase_partial_name_next_to_a_given_name_alias_is_confirmed(q, suggestion):
+    got = resolve(q, MANIFEST)
+    assert got.kind == "confirm" and got.suggestion == suggestion
+    assert "smith" in got.names[0].lower() or "johnson" in got.names[0].lower() or "adams" in got.names[0].lower()
+
+
+def test_the_yoy_card_still_resolves_to_whitfield():
+    q = "How did Dana Whitfield's 2025 Form 1040 change from her 2024 return in AGI?"
+    got = resolve(q, MANIFEST)
+    assert (got.kind, got.clients) == ("clients", [WHITFIELD])
+
+
+def test_a_pronoun_plus_any_or_other_keeps_the_bound_client():
+    hist = [W1]
+    for q in ("Do you have any 1099s for her?", "Does she have any other notices?"):
+        got = resolve(q, MANIFEST, hist)
+        assert (got.kind, got.clients, got.bound) == ("clients", [WHITFIELD], True), q
+    # unbound weak cue is still firm-wide
+    assert resolve("any 1099s for her", MANIFEST).kind == "firm"
+    # a strong cue still ends the binding
+    assert resolve("Which client got an IRS notice?", MANIFEST, hist).kind == "firm"
+
+
+@pytest.mark.parametrize("q,word", [
+    ("Compare Whitfield's AGI with Gross", "Gross"),
+    ("Compare Whitfield with Roth", "Roth"),
+    ("Compare Whitfield and May", "May"),
+])
+def test_a_tax_or_month_word_joined_to_a_client_is_not_dropped(q, word):
+    got = resolve(q, MANIFEST)
+    assert got.kind == "unknown" and word in got.names
+
+
+def test_a_tax_phrase_next_to_a_named_client_is_not_treated_as_an_unknown_client():
+    got = resolve("What Standard Deduction did Whitfield have in 2025?", MANIFEST)
+    assert (got.kind, got.clients) == ("clients", [WHITFIELD])

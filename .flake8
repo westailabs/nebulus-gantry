@@ -28,3 +28,4 @@ per-file-ignores =
     backend/tests/test_lookout_probes.py: F811
     backend/tests/test_plumb_probes.py: F811
     backend/tests/test_lookout_r2_probes.py: F811
+    backend/tests/test_plumb_r7_probes.py: F811

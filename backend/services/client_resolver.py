@@ -48,7 +48,9 @@ _NOT_NAMES = frozenset(
 _PLURAL_ACRONYM = re.compile(r"^[A-Z0-9][A-Z0-9&-]*[A-Z]s$")  # AGIs, EINs, ITINs
 # Cues that a question is about the firm as a whole, not one client. They end any binding to an
 # earlier client and (with no client named) select the firm-wide roll-up only.
-_FIRM_CUES = frozenset({"clients", "client", "firm", "everyone", "anyone", "everybody", "other", "others", "any"})
+_FIRM_CUES = frozenset({"clients", "client", "firm", "everyone", "anyone", "everybody"})
+_WEAK_FIRM_CUES = frozenset({"other", "others", "any"})
+_PRONOUNS = frozenset({"he", "she", "her", "hers", "his", "him", "they", "them", "their", "theirs", "it", "its"})
 _WHO_ELSE = re.compile(r"\bwho else\b", re.IGNORECASE)
 _YES = frozenset({"yes", "yeah", "yep", "correct", "right", "sure", "y"})
 _AFFIRM = _YES | {"please", "thanks"}
@@ -82,7 +84,7 @@ _CHAT_WORDS = frozenset(
     "describe review check confirm update draft prepare calculate estimate report include provide "
     "follow create make take get find look need want try help keep put set run see consider given "
     "based after before during without regarding per please can could would should will our each "
-    "profit profits loss losses owner owners accountant accountants partners signature sign else got gets getting gone yet ever never already always something anything nothing everything someone anyone everyone somehow anyway however therefore".split()
+    "profit profits loss losses owner owners accountant accountants partners signature sign else got gets getting gone yet ever never already always something anything nothing everything someone anyone everyone somehow anyway however therefore paperwork paper papers exist exists existed".split()
 )
 TYPO_CUTOFF = 0.8
 MAX_HISTORY = 10
@@ -152,7 +154,7 @@ def _normalize_manifest(manifest: dict) -> dict:
 
 
 def _chat_vocab(terms: set[str]) -> set[str]:
-    return _CHAT_WORDS | _STOPWORDS | _NOT_NAMES | _FIRM_CUES | _COMPANY_WORDS | _YES | _AFFIRM | _CONNECTORS | terms
+    return (_CHAT_WORDS | _STOPWORDS | _NOT_NAMES | _FIRM_CUES | _WEAK_FIRM_CUES | _COMPANY_WORDS | _YES | _AFFIRM | _CONNECTORS | terms)
 
 
 def _is_short_acronym(word: str) -> bool:
@@ -209,6 +211,33 @@ def _undetected_name_likes(text: str, spans: list[tuple[int, int]], terms: set[s
         prev_end = m.end()
     flush()
     return runs
+
+
+def _surname_words(client: dict) -> set[str]:
+    words = [_strip_possessive(w).lower() for w in _WORD.findall(client.get("name") or "")
+             if w.lower() not in _COMPANY_WORDS]
+    return {words[-1]} if words else set()
+
+
+def _is_given_name_alias(token: str, client: dict) -> bool:
+    """A single-token alias that is not the client's surname, e.g. 'Dana' or 'Samuel'."""
+    parts = [_strip_possessive(w).lower() for w in _WORD.findall(token)]
+    return len(parts) == 1 and parts[0] not in _surname_words(client)
+
+
+def _adjacent_word(text: str, span: tuple[int, int], side: str) -> tuple[str, int, int] | None:
+    """The word immediately before or after `span`, or None if a gap of other text sits between."""
+    if side == "after":
+        m = _WORD.search(text[span[1]:])
+        if not m or text[span[1]: span[1] + m.start()].strip():
+            return None
+        return m.group(), span[1] + m.start(), span[1] + m.end()
+    last = None
+    for m in _WORD.finditer(text[: span[0]]):
+        last = m
+    if not last or text[last.end(): span[0]].strip():
+        return None
+    return last.group(), last.start(), last.end()
 
 
 def _aliases(client: dict) -> list[str]:
@@ -297,10 +326,11 @@ def _relation(text: str, run: tuple[str, int, int], spans: list[tuple[int, int]]
 
 
 def _client_like(run: tuple[str, int, int], relation: str | None) -> bool:
-    """A leftover capitalized run that looks like a client name: several words, a company word, or
-    placed right next to / joined to a known client. A lone place name ("Missouri") is not."""
+    """A leftover run next to a named client: adjacent, joined by a connector, or a company word.
+    A capitalized tax phrase ("Standard Deduction") that is not next to the name is not a client.
+    The two-word rule still applies on the no-client path in `_resolve_one`."""
     words = run[0].split()
-    return relation is not None or len(words) >= 2 or words[-1].lower() in _COMPANY_WORDS
+    return relation is not None or words[-1].lower() in _COMPANY_WORDS
 
 
 def _documents(clients: list[dict]) -> list[str]:
@@ -322,6 +352,47 @@ def _chosen(clients: list[dict]) -> Resolution:
                       documents=_documents(clients))
 
 
+def _given_name_partials(text, mentions, spans, vocab, seen):
+    """Leftover tokens adjacent to a given-name-only alias ('dana smith')."""
+    extra = []
+    for span, fits in mentions:
+        if len(fits) != 1 or not _is_given_name_alias(text[span[0]:span[1]], fits[0]):
+            continue
+        for tok in (_adjacent_word(text, span, "after"), _adjacent_word(text, span, "before")):
+            if not tok:
+                continue
+            raw, s, e = tok
+            word = _strip_possessive(raw)
+            if (s, s + len(word)) in seen or any(a <= s < b for a, b in spans):
+                continue
+            low = word.lower()
+            if any(ch.isdigit() for ch in word) or low in vocab or _is_short_acronym(word):
+                continue
+            run = (word, s, s + len(word))
+            extra.append((run, "adjacent"))
+            seen.add((run[1], run[2]))
+    return extra
+
+
+def _joined_taxword_runs(text, spans, seen):
+    """A _NOT_NAMES word (Gross, Roth, May) joined to a known client by a connector."""
+    extra = []
+    for m in _WORD.finditer(text):
+        if any(a <= m.start() < b for a, b in spans):
+            continue
+        word = _strip_possessive(m.group())
+        low = word.lower()
+        if low not in _NOT_NAMES or not (word[:1].isupper() and not word.isupper()):
+            continue
+        run = (word, m.start(), m.start() + len(word))
+        if (run[1], run[2]) in seen:
+            continue
+        if _relation(text, run, spans) == "joined":
+            extra.append((run, "joined"))
+            seen.add((run[1], run[2]))
+    return extra
+
+
 def _resolve_mentions(text: str, mentions: list, terms: set[str]) -> Resolution:
     for span, fits in mentions:
         if len(fits) > 1:
@@ -336,9 +407,12 @@ def _resolve_mentions(text: str, mentions: list, terms: set[str]) -> Resolution:
     extra = [(r, rel) for r, rel in extra if _client_like(r, rel)]
     seen = {(r[1], r[2]) for r, _ in extra}
     for r in _undetected_name_likes(text, spans, terms):
-        if (r[1], r[2]) not in seen:
+        if (r[1], r[2]) not in seen and _client_like(r, _relation(text, r, spans)):
             extra.append((r, _relation(text, r, spans)))
             seen.add((r[1], r[2]))
+    vocab = _chat_vocab(terms)
+    extra.extend(_given_name_partials(text, mentions, spans, vocab, seen))
+    extra.extend(_joined_taxword_runs(text, spans, seen))
     if extra:  # a known client plus a name that is not one: never drop it silently
         for r, rel in extra:
             if rel == "adjacent" and len(named) == 1:  # "Dana Smith": a partial name, confirm it
@@ -389,7 +463,12 @@ def _step(text: str, manifest: dict, state: tuple[Resolution, str] | None) -> Re
     if res.kind != "none":
         return res
     words = _words(text)
+    # Precedence: explicit name (already returned) > strong firm cues > pronoun + bound
+    # client > weak cues (any/other) > unbound weak cue.
     if words & _FIRM_CUES or _WHO_ELSE.search(text):
+        return Resolution("firm")
+    bound_client = state is not None and state[0].kind == "clients"
+    if words & _WEAK_FIRM_CUES and not (words & _PRONOUNS and bound_client):
         return Resolution("firm")
     if state is None:
         return res
