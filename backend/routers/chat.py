@@ -1,3 +1,4 @@
+from datetime import date
 import asyncio
 import json
 import logging
@@ -137,6 +138,10 @@ def _resolve_client(db: DBSession, user_id: int, document_scope: list[dict], con
 
 
 _SSN = re.compile(r"\b\d{3}-\d{2}-(\d{4})\b")
+
+
+_DATE_NOTE = ("\n\nToday is {today}. If a source gives a deadline that is already past, say so, and "
+              "mention any source that shows the item was later sent or received.")
 
 
 def _mask_ids(results: list[dict]) -> list[dict]:
@@ -595,6 +600,8 @@ async def send_message(  # noqa: C901
                     results = _mask_ids(results)
                 citations = sources_to_citations(results)
                 rag_context = format_sources_context(results)
+                if settings.demo_mode and rag_context:
+                    rag_context += _DATE_NOTE.format(today=date.today().isoformat())
         except RetrievalError as e:
             logger.error(f"Document retrieval failed: {e}")
             retrieval_error = True

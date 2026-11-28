@@ -341,3 +341,11 @@ def test_manifest_is_removed_with_its_collection(demo, db):
     r = demo["client"].delete(f"/api/documents/collections/{demo['col']}", cookies={"session_token": demo["token"]})
     assert r.status_code == 200
     assert db.query(ClientManifest).count() == 0
+
+
+def test_demo_date_note_names_today_and_asks_for_later_file_activity():
+    from datetime import date
+
+    from backend.routers.chat import _DATE_NOTE
+    note = _DATE_NOTE.format(today=date(2026, 11, 28).isoformat())
+    assert "Today is 2026-11-28" in note and "already past" in note and "received" in note
