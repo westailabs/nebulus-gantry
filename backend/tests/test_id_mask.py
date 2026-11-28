@@ -117,3 +117,15 @@ def test_dates_dollars_and_phones_are_not_masked():
     assert mask_ids("due 2026-11-20, paid $1,234,567, call 555-123-4567") == (
         "due 2026-11-20, paid $1,234,567, call 555-123-4567"
     )
+
+
+@pytest.mark.parametrize("raw,masked", [
+    ("Year 2025 123-45-6789", "Year 2025 ***-**-6789"),
+    ("1099 123-45-6789", "1099 ***-**-6789"),
+    ("Q4 2026 123-45-6789", "Q4 2026 ***-**-6789"),
+    ("2026-11-28 123-45-6789", "2026-11-28 ***-**-6789"),
+    ("11/28/2026 123-45-6789", "11/28/2026 ***-**-6789"),
+])
+def test_a_leading_year_or_date_does_not_shift_the_ssn_mask(raw, masked):
+    """Lookout NEW-1: canonical 3-2-4 must win before the generic 9-digit rule."""
+    assert mask_ids(raw) == masked
