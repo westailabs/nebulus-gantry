@@ -15,10 +15,18 @@ from backend.config import settings
 from backend.dependencies import get_db
 from backend.routers.auth import get_current_user
 from backend.models.audit_event import AuditEvent
+from backend.models.client_manifest import ClientManifest
+from backend.models.document import Document
 from backend.models.conversation import Conversation
 from backend.models.message import Message
 from backend.services.audit_service import AuditService, client_ip, event_to_dict
 from backend.services.chat_service import ChatService
+from backend.services.client_resolver import (
+    confirm_client_message,
+    merge_manifests,
+    resolve,
+    unknown_client_message,
+)
 from backend.services.document_service import (
     RetrievalError,
     cited_citations,
@@ -103,6 +111,38 @@ def _build_token_meta(
 
 def get_chat_service(db: DBSession = Depends(get_db)) -> ChatService:
     return ChatService(db)
+
+
+def _resolve_client(db: DBSession, user_id: int, document_scope: list[dict], content: str,
+                    history: list[str]):
+    """Resolve the client(s) a scoped message is about, from the scoped collections' manifests.
+
+    Returns (resolution, per-client document scopes). Both are None when no scoped collection
+    has a client manifest (plain Gantry: behaviour unchanged). For kind "clients" there is one
+    document scope per resolved client that has documents uploaded (empty list if none).
+    """
+    col_ids = [s["id"] for s in document_scope or [] if s.get("type") == "collection"]
+    if not col_ids:
+        return None, None
+    rows = db.query(ClientManifest).filter(
+        ClientManifest.collection_id.in_(col_ids), ClientManifest.user_id == user_id
+    ).all()
+    if not rows:
+        return None, None
+    manifests = [json.loads(r.manifest) for r in rows]
+    res = resolve(content, merge_manifests(manifests), history)
+    if res.kind != "clients":
+        return res, None
+    rows = db.query(Document.id, Document.filename).filter(
+        Document.user_id == user_id, Document.collection_id.in_(col_ids), Document.filename.in_(res.documents)
+    ).all()
+    by_client = {c["name"]: set(c.get("documents") or []) for m in manifests for c in m.get("clients") or []}
+    scopes = []
+    for name in res.clients:
+        scope = [{"type": "document", "id": r.id} for r in rows if r.filename in by_client.get(name, ())]
+        if scope:
+            scopes.append(scope)
+    return res, scopes
 
 
 def build_ltm_context(similar_messages: list, related_facts: list) -> str:
@@ -488,30 +528,35 @@ async def send_message(  # noqa: C901
     user_msg = chat.add_message(conversation_id, "user", request.content)
 
     # --- LTM: Query long-term memory for context ---
+    # Not on scoped CPA demo threads: past messages and graph facts carry no client scope and
+    # could put another client's figures into the prompt (Plumb S4). Those threads answer
+    # from the resolved client's documents only.
     memory_service = None
     graph_service = None
     similar_messages = []
     related_facts = []
+    use_ltm = not (settings.demo_mode and conversation.document_scope)
 
-    try:
-        memory_service = _create_memory_service(user.id)
-        similar_messages = await memory_service.search_similar(
-            request.content, limit=3
-        )
-    except Exception as e:
-        logger.warning(f"MemoryService query failed: {e}")
-        similar_messages = []
+    if use_ltm:
+        try:
+            memory_service = _create_memory_service(user.id)
+            similar_messages = await memory_service.search_similar(
+                request.content, limit=3
+            )
+        except Exception as e:
+            logger.warning(f"MemoryService query failed: {e}")
+            similar_messages = []
 
-    try:
-        graph_service = _create_graph_service(user.id)
-        entities = graph_service.extract_entities(request.content)
-        related_facts = []
-        for entity_info in entities:
-            facts = graph_service.get_related(entity_info["value"])
-            related_facts.extend(facts)
-    except Exception as e:
-        logger.warning(f"GraphService query failed: {e}")
-        related_facts = []
+        try:
+            graph_service = _create_graph_service(user.id)
+            entities = graph_service.extract_entities(request.content)
+            related_facts = []
+            for entity_info in entities:
+                facts = graph_service.get_related(entity_info["value"])
+                related_facts.extend(facts)
+        except Exception as e:
+            logger.warning(f"GraphService query failed: {e}")
+            related_facts = []
 
     ltm_context = build_ltm_context(similar_messages, related_facts)
 
@@ -520,32 +565,55 @@ async def send_message(  # noqa: C901
     rag_scoped = bool(conversation.document_scope)
     citations: list[dict] = []
     retrieval_error = False
+    resolution = None
+    client_refusal = None  # (message, outcome): answered before retrieval, no LLM call
     if rag_scoped:
         try:
-            document_service = _create_document_service(db)
             document_scope = json.loads(conversation.document_scope)
-            results = document_service.retrieve_sources(
-                user_id=user.id,
-                query=request.content,
-                document_scope=document_scope,
-                top_k=3,
-            )
-            citations = sources_to_citations(results)
-            rag_context = format_sources_context(results)
+            history = [m.content for m in chat.get_messages(conversation_id)
+                       if m.role == "user" and m.id != user_msg.id][::-1]
+            resolution, client_scopes = _resolve_client(db, user.id, document_scope, request.content, history)
+            if resolution is not None and resolution.kind == "unknown":
+                client_refusal = (unknown_client_message(resolution.names), "unknown_client")
+            elif resolution is not None and resolution.kind == "confirm":
+                client_refusal = (confirm_client_message(resolution.names[0], resolution.suggestion),
+                                  "confirm_client")
+            elif resolution is not None and resolution.kind == "clients" and not client_scopes:
+                client_refusal = (unknown_client_message(resolution.clients), "no_client_files")
+            if client_refusal is None:
+                document_service = _create_document_service(db)
+                # One search per resolved client (two clients: top 2 of each), else the thread scope.
+                results = []
+                for scope in client_scopes or [document_scope]:
+                    results += document_service.retrieve_sources(
+                        user_id=user.id,
+                        query=request.content,
+                        document_scope=scope,
+                        top_k=3 if len(client_scopes or [None]) == 1 else 2,
+                    )
+                citations = sources_to_citations(results)
+                rag_context = format_sources_context(results)
         except RetrievalError as e:
             logger.error(f"Document retrieval failed: {e}")
             retrieval_error = True
         except Exception as e:
             logger.error(f"RAG context build failed: {e}")
             retrieval_error = True
-    refused = rag_scoped and (retrieval_error or (not citations and _refuse_without_sources()))
+    refused = rag_scoped and (
+        client_refusal is not None or retrieval_error or (not citations and _refuse_without_sources())
+    )
+    client_meta = resolution.as_dict() if resolution is not None else None
     audit = AuditService(db)
     ip = client_ip(http_request)
     correlation_id = uuid.uuid4().hex[:12]
 
     if refused:
-        message = RETRIEVAL_ERROR_MESSAGE if retrieval_error else NO_SOURCE_MESSAGE
-        outcome = "retrieval_error" if retrieval_error else "no_match"
+        if retrieval_error:
+            message, outcome = RETRIEVAL_ERROR_MESSAGE, "retrieval_error"
+        elif client_refusal is not None:
+            message, outcome = client_refusal
+        else:
+            message, outcome = NO_SOURCE_MESSAGE, "no_match"
 
         async def refuse():
             nonlocal outcome
@@ -554,7 +622,9 @@ async def send_message(  # noqa: C901
             try:
                 yield f"data: {json.dumps({'content': message})}\n\n"
                 meta = {"generation_time_ms": int((time.monotonic() - start_time) * 1000),
-                        "sources": [], "refused": True, "correlation_id": correlation_id}
+                        "sources": [], "refused": True, "refusal": outcome, "correlation_id": correlation_id}
+                if client_meta is not None:
+                    meta["client_resolution"] = client_meta
                 yield f"event: done\ndata: {json.dumps(meta)}\n\n"
                 refusal_message_id = chat.add_message(conversation_id, "assistant", message).id
             except (GeneratorExit, asyncio.CancelledError):
@@ -566,7 +636,7 @@ async def send_message(  # noqa: C901
                     doc_ids=[], query_text=request.content, ip_address=ip,
                     detail={"outcome": outcome, "refused": True, "retrieval_error": retrieval_error,
                             "scoped": True, "model": None, "correlation_id": correlation_id,
-                            "message_id": refusal_message_id},
+                            "message_id": refusal_message_id, "client_resolution": client_meta},
                 )
 
         return StreamingResponse(refuse(), media_type="text/event-stream")
@@ -677,6 +747,8 @@ async def send_message(  # noqa: C901
             meta["correlation_id"] = correlation_id
             if rag_scoped:
                 meta["sources"] = shown
+            if client_meta is not None:
+                meta["client_resolution"] = client_meta
             yield f"event: done\ndata: {json.dumps(meta)}\n\n"
 
             # Save assistant response after streaming completes
@@ -703,7 +775,7 @@ async def send_message(  # noqa: C901
                 doc_ids=[c["document_id"] for c in citations], query_text=request.content, ip_address=ip,
                 detail={"outcome": outcome, "error_type": error_type, "refused": False,
                         "scoped": rag_scoped, "model": llm_model, "correlation_id": correlation_id,
-                        "message_id": message_id,
+                        "message_id": message_id, "client_resolution": client_meta,
                         "retrieved_n": [c["n"] for c in citations], "cited_n": [c["n"] for c in shown],
                         "generation_time_ms": int((time.monotonic() - start_time) * 1000),
                         "completion_tokens": meta.get("completion_tokens")},

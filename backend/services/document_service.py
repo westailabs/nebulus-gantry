@@ -301,6 +301,9 @@ class DocumentService:
                 except Exception as e:
                     logger.warning(f"Failed to delete document chunks from ChromaDB: {e}")
 
+        from backend.models.client_manifest import ClientManifest
+
+        self.db.query(ClientManifest).filter(ClientManifest.collection_id == collection_id).delete()
         self.db.delete(collection)
         self.db.commit()
         return True

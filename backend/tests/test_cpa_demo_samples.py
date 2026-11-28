@@ -20,8 +20,21 @@ FICTIONAL_PAYERS = ("Sample Catering Co. (fictional)", "Example Card Payments Co
                     "Sample Credit Union (fictional)")
 
 
-def test_there_are_seven_sample_files():
-    assert len(FILES) == 7
+def test_there_are_ten_sample_files():
+    # 7 originals plus one open-requests file per client (Plumb S2: a client-filtered answer
+    # must not read the firm-wide roll-up that names every client).
+    assert len(FILES) == 10
+
+
+def test_each_per_client_request_file_names_exactly_one_client_and_matches_the_roll_up():
+    rollup = (SAMPLES / "SAMPLE_document_requests_2026-11.txt").read_text()
+    for name, client in (("whitfield", "Whitfield"), ("okafor", "Okafor"), ("vega", "Vega")):
+        text = (SAMPLES / f"SAMPLE_requests_{name}_2026-11.txt").read_text()
+        headers = [ln for ln in text.splitlines() if ln.startswith("Client:")]
+        assert len(headers) == 1 and client in headers[0]
+        for line in text.splitlines():
+            if line.strip().startswith(("Outstanding:", "Received:")):
+                assert line in rollup, line
 
 
 @pytest.mark.parametrize("path", FILES, ids=lambda p: p.name)

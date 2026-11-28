@@ -1,0 +1,9 @@
+{
+ "_comment": "Clients of the synthetic SAMPLE corpus, for scripts/cpa_demo_seed.py. 'match' is the word the seed looks for in each SAMPLE file's Client:/Taxpayers: header to assign the file to a client; a file whose header names more than one client is firm-wide. Documents, tax years and outstanding requests are derived from the files, not listed here. Fictional names only.",
+ "clients": [
+  {"name": "Dana and Riley Whitfield", "match": "Whitfield",
+   "aliases": ["Whitfield", "Whitfields", "Dana Whitfield", "Riley Whitfield", "Dana", "Riley", "Harbor Lane Bakery LLC", "Harbor Lane Bakery"]},
+  {"name": "Samuel Okafor", "match": "Okafor", "aliases": ["Okafor", "Samuel Okafor", "Samuel"]},
+  {"name": "Marisol Vega", "match": "Vega", "aliases": ["Vega", "Marisol Vega", "Marisol"]}
+ ]
+}

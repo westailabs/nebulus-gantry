@@ -2,6 +2,7 @@
 against the real app (TestClient), with document upload stubbed (no Chroma)."""
 import importlib.util
 import json
+import urllib.error
 import os
 import sys
 from pathlib import Path
@@ -175,6 +176,7 @@ class FakeClient(seed.Client):
     uploads: list = []
     deletes: list = []
     collections: dict = {}
+    manifests: dict = {}
 
     def __init__(self, base):
         super().__init__(base)
@@ -200,6 +202,14 @@ class FakeClient(seed.Client):
             cid = int(path.split("=")[1])
             return [{"id": u["id"], "filename": u["filename"], "file_size": u["file_size"]}
                     for u in FakeClient.uploads if u["collection_id"] == cid and not u.get("deleted")]
+        if path.endswith("/clients"):
+            cid = int(path.split("/")[4])
+            if method == "PUT":
+                FakeClient.manifests[cid] = body
+                return body
+            if cid not in FakeClient.manifests:
+                raise urllib.error.HTTPError(path, 404, "nf", {}, None)
+            return FakeClient.manifests[cid]
         if method == "DELETE" and path.startswith("/api/documents/"):
             doc_id = int(path.rsplit("/", 1)[1])
             next(u for u in FakeClient.uploads if u["id"] == doc_id)["deleted"] = True
@@ -230,6 +240,7 @@ def instance(db_session, monkeypatch, tmp_path):
     FakeClient.uploads = []
     FakeClient.deletes = []
     FakeClient.collections = {}
+    FakeClient.manifests = {}
     return tmp_path
 
 
@@ -260,6 +271,8 @@ def test_apply_seeds_and_is_idempotent(instance, db_session, capsys):
     names = sorted(u["filename"] for u in FakeClient.uploads)
     assert names == sorted(f.name for f in seed.sample_files(seed.DEFAULT_SAMPLES))
     assert [c["name"] for c in FakeClient.collections.values()] == [seed.SAMPLE_COLLECTION]
+    assert list(FakeClient.manifests.values()) == [
+        seed.build_manifest(seed.sample_files(seed.DEFAULT_SAMPLES), seed.load_clients())]
     db.close()
 
     # second run: nothing left to do
@@ -397,3 +410,35 @@ def test_apply_only_touches_admin_and_sarah_threads(instance, db_session):
                       ("admin@gantry-demo.example.com", "Contest notes"),
                       ("admin@gantry-demo.example.com", "Setup notes"),
                       ("bob@example.com", "Moto test")]
+
+
+# -- client list (Plumb architecture review: registry derived from the indexed SAMPLE files) --
+
+
+def test_build_manifest_assigns_every_sample_file_from_its_header():
+    m = seed.build_manifest(seed.sample_files(seed.DEFAULT_SAMPLES), seed.load_clients())
+    by = {c["name"]: c for c in m["clients"]}
+    assert set(by) == {"Dana and Riley Whitfield", "Samuel Okafor", "Marisol Vega"}
+    assert m["firm_documents"] == ["SAMPLE_document_requests_2026-11.txt"]
+    assert "SAMPLE_requests_vega_2026-11.txt" in by["Marisol Vega"]["documents"]
+    assert by["Samuel Okafor"]["documents"] == ["SAMPLE_okafor_2025_form1040_summary.txt",
+                                                "SAMPLE_requests_okafor_2026-11.txt"]
+    assert all("okafor" not in d and "vega" not in d for d in by["Dana and Riley Whitfield"]["documents"])
+    assert by["Dana and Riley Whitfield"]["tax_years"] == [2024, 2025]
+    assert by["Marisol Vega"]["tax_years"] == []  # her 2025 1040 is requested, not on file
+    assert any("W-4" in o for o in by["Samuel Okafor"]["outstanding"])
+    every = {d for c in m["clients"] for d in c["documents"]} | set(m["firm_documents"])
+    assert every == {f.name for f in seed.sample_files(seed.DEFAULT_SAMPLES)}
+    assert "whitfield" in m["terms"] and "form" in m["terms"] and "acme" not in m["terms"]
+
+
+def test_build_manifest_rejects_a_file_with_no_known_client(tmp_path):
+    (tmp_path / "SAMPLE_x.txt").write_text("SYNTHETIC SAMPLE\nClient: Zed Quinn\n")
+    with pytest.raises(ValueError, match="names no known client"):
+        seed.build_manifest([tmp_path / "SAMPLE_x.txt"], seed.load_clients())
+
+
+def test_build_manifest_rejects_a_client_with_no_file(tmp_path):
+    (tmp_path / "SAMPLE_x.txt").write_text("SYNTHETIC SAMPLE\nClient: Samuel Okafor\n")
+    with pytest.raises(ValueError, match="has no SAMPLE file"):
+        seed.build_manifest([tmp_path / "SAMPLE_x.txt"], seed.load_clients())

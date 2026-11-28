@@ -19,6 +19,11 @@ What it does on a GANTRY_DEMO_MODE=true instance:
      (compared by the server's content hash when it reports one, else by byte size).
   5. Logs a warning for any collection (admin's or walkthrough user's) whose name is not
      obviously synthetic. It never deletes collections.
+  6. Sets the SAMPLE collection's client list (PUT /api/documents/collections/{id}/clients),
+     built from the SAMPLE files by build_manifest(): which file belongs to which client
+     (from each file's Client:/Taxpayers: header and scripts/fixtures/cpa_demo_clients.json),
+     the firm-wide files, tax years, outstanding requests, and the capitalized words in the
+     files. The chat path uses it to refuse an unknown client before retrieval.
 
 All changes go through the instance's own API, so they are audited like any admin action.
 It refuses to write unless GET /api/config reports demo_mode=true on the target, and
@@ -55,6 +60,7 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_SAMPLES = REPO_ROOT / "scripts" / "fixtures" / "cpa_demo_samples"
+DEFAULT_CLIENTS = REPO_ROOT / "scripts" / "fixtures" / "cpa_demo_clients.json"
 DEFAULT_ADMIN_EMAIL = "admin@gantry-demo.example.com"
 DEFAULT_USER_EMAIL = "sarah.chen@gantry-demo.example.com"
 DEFAULT_USER_DISPLAY = "Sarah Chen, CPA"
@@ -202,6 +208,53 @@ def sample_files(samples_dir: Path) -> list[Path]:
     return files
 
 
+_HEADER = re.compile(r"^\s*(?:Client|Taxpayers):\s*(.+)$", re.MULTILINE)
+_TAX_YEAR = re.compile(r"\b(?:tax year (20\d\d)|(20\d\d) form 1040)\b", re.IGNORECASE)
+_OUTSTANDING = re.compile(r"^\s*Outstanding:\s*(.+?)\s*$", re.MULTILINE)
+_CAPITALIZED = re.compile(r"\b[A-Z][a-z][A-Za-z]*\b")
+
+
+def load_clients(path: Path = DEFAULT_CLIENTS) -> list[dict]:
+    return json.loads(path.read_text())["clients"]
+
+
+def build_manifest(files: list[Path], clients: list[dict]) -> dict:
+    """The collection's client list, derived from the SAMPLE files themselves.
+
+    A file belongs to the one client whose 'match' word appears in its Client:/Taxpayers:
+    header; a header naming several clients makes it firm-wide (the requests roll-up). Every
+    file must name a known client and every client must own a file, so the list cannot drift
+    from the corpus. Names come from the fixture and the files, never from product code.
+    """
+    rows = [{"name": c["name"], "aliases": list(c.get("aliases") or []), "documents": [],
+             "tax_years": [], "outstanding": []} for c in clients]
+    firm: list[str] = []
+    terms: set[str] = set()
+    for f in files:
+        text = f.read_text()
+        terms.update(w.lower() for w in _CAPITALIZED.findall(text))
+        header = " ".join(_HEADER.findall(text))
+        owners = [i for i, c in enumerate(clients) if re.search(rf"\b{re.escape(c['match'])}\b", header)]
+        if not owners:
+            raise ValueError(f"{f.name}: its Client:/Taxpayers: header names no known client")
+        if len(owners) > 1:
+            firm.append(f.name)
+            continue
+        row = rows[owners[0]]
+        row["documents"].append(f.name)
+        outstanding = _OUTSTANDING.findall(text)
+        row["outstanding"] += outstanding
+        for a, b in ([] if outstanding else _TAX_YEAR.findall(text)):  # a request list names years it lacks
+            year = int(a or b)
+            if year not in row["tax_years"]:
+                row["tax_years"].append(year)
+    for row in rows:
+        if not row["documents"]:
+            raise ValueError(f"client {row['name']!r} has no SAMPLE file of its own")
+        row["tax_years"].sort()
+    return {"clients": rows, "firm_documents": firm, "terms": sorted(terms)}
+
+
 def is_loopback(url: str) -> bool:
     return (urllib.parse.urlparse(url).hostname or "") in ("localhost", "127.0.0.1", "::1")
 
@@ -314,6 +367,7 @@ def parse_args(argv=None):
     p.add_argument("--firm-name", default=DEFAULT_FIRM_NAME,
                    help="firm name GANTRY_DEMO_FIRM_NAME should show on the instance (checked, never set)")
     p.add_argument("--samples", type=Path, default=DEFAULT_SAMPLES)
+    p.add_argument("--clients", type=Path, default=DEFAULT_CLIENTS)
     p.add_argument("--log", type=Path, default=Path(os.getenv("GANTRY_DEMO_SEED_LOG", "cpa_demo_seed.log")))
     p.add_argument("--apply", action="store_true", help="make the changes (default: dry run)")
     p.add_argument("--yes", action="store_true", help="allow a non-loopback target")
@@ -341,6 +395,9 @@ def run(args) -> int:  # noqa: C901 -- linear script flow
     check_path_allowed(args.samples)
     samples = sample_files(args.samples)
     log(f"samples: {len(samples)} SAMPLE_*.txt in {args.samples}")
+    check_path_allowed(args.clients)
+    manifest = build_manifest(samples, load_clients(args.clients))
+    log(f"client list: {[c['name'] for c in manifest['clients']]} firm-wide={manifest['firm_documents']}")
 
     admin = Client(args.url)
     cfg = admin.req("GET", "/api/config")
@@ -389,9 +446,19 @@ def run(args) -> int:  # noqa: C901 -- linear script flow
         if col is None:
             plan.add("create_collection", owner="user", name=SAMPLE_COLLECTION)
         plan.actions += plan_samples(have, samples).actions
+        current = None
+        if col is not None:
+            try:
+                current = walk.req("GET", f"/api/documents/collections/{col['id']}/clients")
+            except urllib.error.HTTPError as e:
+                if e.code != 404:
+                    raise
+        if current != manifest:
+            plan.add("set_client_manifest", clients=len(manifest["clients"]))
     else:
         plan.add("create_collection", owner="user", name=SAMPLE_COLLECTION)
         plan.actions += plan_samples([], samples).actions
+        plan.add("set_client_manifest", clients=len(manifest["clients"]))
 
     for a in plan.actions:
         log("plan: " + json.dumps(a, sort_keys=True))
@@ -426,6 +493,10 @@ def run(args) -> int:  # noqa: C901 -- linear script flow
                 walk.req("DELETE", f"/api/documents/{int(old_id)}")
             d = walk.upload(args.samples / a["filename"], col["id"])
             a["status"] = d.get("status")
+        elif kind == "set_client_manifest":
+            if col is None:
+                raise SystemExit("no SAMPLE collection to set the client list on")
+            walk.req("PUT", f"/api/documents/collections/{col['id']}/clients", manifest)
         log("done: " + json.dumps(a, sort_keys=True))
     log(f"applied {len(plan.actions)} change(s)")
     return 0

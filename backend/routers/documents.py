@@ -3,15 +3,18 @@ Documents Router for Knowledge Vault.
 
 Endpoints for managing collections and documents.
 """
+import json
 import logging
 from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, Form, Request
 from sqlalchemy.orm import Session as DBSession
 
 from backend.dependencies import get_db
 from backend.routers.auth import get_current_user
+from backend.models.client_manifest import ClientManifest
 from backend.services.audit_service import AuditService, client_ip
 from backend.services.document_service import DocumentService
 from backend.schemas.document import (
+    ClientManifestBody,
     CollectionCreate,
     CollectionUpdate,
     CollectionResponse,
@@ -100,6 +103,49 @@ def delete_collection(
     if not service.delete_collection(collection_id, user.id):
         raise HTTPException(status_code=404, detail="Collection not found")
     return {"message": "Collection deleted"}
+
+
+@router.put("/collections/{collection_id}/clients")
+def set_client_manifest(
+    collection_id: int,
+    body: ClientManifestBody,
+    request: Request,
+    user=Depends(get_current_user),
+    service: DocumentService = Depends(get_document_service),
+    db: DBSession = Depends(get_db),
+):
+    """Set the client list for one of your collections (used by the chat client resolver)."""
+    if not service.get_collection(collection_id, user.id):
+        raise HTTPException(status_code=404, detail="Collection not found")
+    data = body.model_dump()
+    row = db.get(ClientManifest, collection_id)
+    if row is None:
+        row = ClientManifest(collection_id=collection_id, user_id=user.id, manifest="")
+        db.add(row)
+    row.manifest = json.dumps(data, sort_keys=True)
+    db.commit()
+    AuditService(db).record(
+        "collection.clients_set", user=user, resource_type="collection", resource_id=collection_id,
+        ip_address=client_ip(request),
+        detail={"clients": len(data["clients"]), "firm_documents": len(data["firm_documents"])},
+    )
+    return data
+
+
+@router.get("/collections/{collection_id}/clients")
+def get_client_manifest(
+    collection_id: int,
+    user=Depends(get_current_user),
+    service: DocumentService = Depends(get_document_service),
+    db: DBSession = Depends(get_db),
+):
+    """The client list of one of your collections; 404 if it has none."""
+    if not service.get_collection(collection_id, user.id):
+        raise HTTPException(status_code=404, detail="Collection not found")
+    row = db.get(ClientManifest, collection_id)
+    if row is None or row.user_id != user.id:
+        raise HTTPException(status_code=404, detail="No client list for this collection")
+    return json.loads(row.manifest)
 
 
 # ========== Documents ==========

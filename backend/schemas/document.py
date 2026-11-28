@@ -1,5 +1,7 @@
 from datetime import datetime
-from pydantic import BaseModel
+from typing import Annotated
+
+from pydantic import BaseModel, Field
 
 
 class CollectionCreate(BaseModel):
@@ -35,6 +37,23 @@ class DocumentResponse(BaseModel):
     created_at: datetime
 
     model_config = {"from_attributes": True}
+
+
+class ManifestClient(BaseModel):
+    """One client in a collection's client manifest (see backend/services/client_resolver.py)."""
+
+    name: str = Field(min_length=1, max_length=200)
+    aliases: list[Annotated[str, Field(min_length=1, max_length=200)]] = Field(default_factory=list, max_length=50)
+    documents: list[Annotated[str, Field(min_length=1, max_length=255)]] = Field(default_factory=list, max_length=500)
+    tax_years: list[int] = Field(default_factory=list, max_length=50)
+    outstanding: list[Annotated[str, Field(max_length=500)]] = Field(default_factory=list, max_length=50)
+
+
+class ClientManifestBody(BaseModel):
+    clients: list[ManifestClient] = Field(max_length=500)
+    firm_documents: list[Annotated[str, Field(min_length=1, max_length=255)]] = Field(
+        default_factory=list, max_length=500)
+    terms: list[Annotated[str, Field(min_length=1, max_length=100)]] = Field(default_factory=list, max_length=20000)
 
 
 class DocumentSearchResult(BaseModel):

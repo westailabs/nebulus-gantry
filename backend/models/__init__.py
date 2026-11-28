@@ -6,6 +6,7 @@ from backend.models.collection import Collection
 from backend.models.document import Document
 from backend.models.persona import Persona
 from backend.models.audit_event import AuditEvent
+from backend.models.client_manifest import ClientManifest
 
 __all__ = [
     "User",
@@ -16,4 +17,5 @@ __all__ = [
     "Document",
     "Persona",
     "AuditEvent",
+    "ClientManifest",
 ]

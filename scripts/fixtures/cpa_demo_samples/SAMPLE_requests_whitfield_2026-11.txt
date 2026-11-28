@@ -1,0 +1,7 @@
+SYNTHETIC SAMPLE - FICTIONAL CLIENTS AND FIRM - NOT REAL CLIENTS - FOR DEMO ONLY
+Sample & Co. CPAs - Open document requests for one client, as of 2026-11-20
+Client: Dana and Riley Whitfield (Harbor Lane Bakery LLC, fictional)
+  Outstanding: Q3 2026 bookkeeping export for Harbor Lane Bakery LLC (requested 2026-10-06).
+  Outstanding: confirmations of the Q2 and Q3 2026 estimated tax payments (requested 2026-10-06).
+  Received: CP2000 response package with the Sample Catering Co. (fictional) Form 1099-NEC, 2026-09-24.
+END OF SYNTHETIC SAMPLE - FICTIONAL - FOR DEMO ONLY
