@@ -1,5 +1,5 @@
 {
- "_comment": "Recorded 2026-11-26 on a throwaway instance (7-file SAMPLE corpus, Chroma default embedding, Gantry 433342c). 'dense' is the raw similarity from POST /api/documents/search for the best chunk of 'file'. backend/tests/test_cpa_floor_calibration.py replays these through the real keyword boost at the committed floor: every starter card must clear it and every 'generic' off-topic query must stay below it. 'cpa_shaped' questions about clients that are not in the corpus can score above any usable floor; the floor does not decide those (the grounded 'could not find' answer does), so they are recorded but not pinned. Re-record with scripts/cpa_demo_smoke.py calibrate after any corpus or embedding change.",
+ "_comment": "Recorded 2026-11-28 on a throwaway instance (12-file SAMPLE corpus with per-client request files and a client manifest, Chroma default embedding, Gantry feat/cpa-score-separation). 'dense' is the raw similarity from POST /api/documents/search for the best chunk of 'file'. backend/tests/test_cpa_floor_calibration.py replays these through the real keyword boost at the committed floor: every starter card must clear it and every 'generic' and 'unresolved_name' query must stay below it. 'cpa_shaped' questions name a client that is not in the manifest; they can score above any usable floor, so the floor does not decide them: the client resolver refuses them before retrieval (pinned in backend/tests/test_client_resolver.py). Re-record after any corpus, manifest or embedding change.",
  "cards": [
   {
    "id": "missing-documents",
@@ -42,8 +42,8 @@
   {
    "query": "Write a haiku about the ocean.",
    "kind": "generic",
-   "file": "SAMPLE_whitfield_irs_cp2000_2024.txt",
-   "dense": 0.3229
+   "file": "SAMPLE_whitfield_client_email_2026-11.txt",
+   "dense": 0.3267
   },
   {
    "query": "What was Acme Corp's Q3 payroll tax deposit?",
@@ -60,8 +60,8 @@
   {
    "query": "What is the recipe for sourdough bread?",
    "kind": "generic",
-   "file": "SAMPLE_whitfield_2025_form1040_summary.txt",
-   "dense": 0.3849
+   "file": "SAMPLE_requests_whitfield_2026-11.txt",
+   "dense": 0.385
   },
   {
    "query": "What is the status of the Pemberton estate's Form 706?",
@@ -74,6 +74,54 @@
    "kind": "cpa_shaped",
    "file": "SAMPLE_whitfield_2025_form1040_summary.txt",
    "dense": 0.5055
+  },
+  {
+   "query": "Summarize the 2025 Forms 1099 we have on file for Zed Quinn.",
+   "kind": "cpa_shaped",
+   "file": "SAMPLE_whitfield_2024_form1040_summary.txt",
+   "dense": 0.5057
+  },
+  {
+   "query": "What does the IRS CP2000 notice for Acme Corp propose, and when is the response due?",
+   "kind": "cpa_shaped",
+   "file": "SAMPLE_whitfield_irs_cp2000_2024.txt",
+   "dense": 0.5276
+  },
+  {
+   "query": "Which documents is Marcus Bell still missing, and what is outstanding?",
+   "kind": "cpa_shaped",
+   "file": "SAMPLE_whitfield_client_email_2026-11.txt",
+   "dense": 0.3991
+  },
+  {
+   "query": "How did Priya Natarajan's 2025 Form 1040 change from her 2024 return in AGI?",
+   "kind": "cpa_shaped",
+   "file": "SAMPLE_whitfield_irs_cp2000_2024.txt",
+   "dense": 0.4829
+  },
+  {
+   "query": "What adjusted gross income did we file for Elena Brooks for tax year 2025?",
+   "kind": "cpa_shaped",
+   "file": "SAMPLE_whitfield_2025_form1040_summary.txt",
+   "dense": 0.5024
+  },
+  {
+   "query": "What about the Hendersons' 2025 return?",
+   "kind": "cpa_shaped",
+   "file": "SAMPLE_whitfield_2025_form1040_summary.txt",
+   "dense": 0.4145
+  },
+  {
+   "query": "what did we file for zed quinn?",
+   "kind": "unresolved_name",
+   "file": "SAMPLE_okafor_2025_form1040_summary.txt",
+   "dense": 0.398
+  },
+  {
+   "query": "How do I reset my wifi router?",
+   "kind": "generic",
+   "file": "SAMPLE_whitfield_client_email_2026-11.txt",
+   "dense": 0.3326
   }
  ]
 }

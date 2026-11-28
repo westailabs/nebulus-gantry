@@ -61,6 +61,18 @@ def test_generic_off_topic_questions_stay_below_the_floor(rec):
     assert final < FLOOR, f"{rec['query']!r} would no longer be refused: {final:.4f}"
 
 
+def test_the_off_topic_set_is_larger_than_eight():
+    assert len(FIXTURE["off_topic"]) > 8
+
+
+@pytest.mark.parametrize("rec", [r for r in FIXTURE["off_topic"] if r["kind"] == "unresolved_name"],
+                         ids=lambda r: r["query"][:30])
+def test_names_the_resolver_cannot_see_still_fall_below_the_floor(rec):
+    # A lowercase unknown name is not detected as a name, so the floor is the backstop for it.
+    final, _ = _final(rec["query"], rec["file"], rec["dense"])
+    assert final < FLOOR, f"{rec['query']!r} would no longer be refused: {final:.4f}"
+
+
 def test_margin_on_both_sides_is_at_least_two_hundredths():
     low = min(_final(r["prompt"], r["file"], r["dense"])[0] for r in FIXTURE["cards"])
     high = max(_final(r["query"], r["file"], r["dense"])[0] for r in GENERIC)
