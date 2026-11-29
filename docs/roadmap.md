@@ -226,8 +226,10 @@ re-checked on that tree:
   in the tree today. When this is built, the key lives in a secrets
   store, not in git, the app database, or the preview store; rotation
   is a named procedure (historical tags remain verifiable or are
-  re-wrapped); after the preview is purged, the index tag is not used
-  as a way to recover the values. The frozen preview itself — the
+  re-wrapped, and the old key is not destroyed until re-wrap or dual
+  verification is complete); after the preview is purged, the index tag
+  is not used as a way to recover the values. The frozen preview itself
+  — the
   exact before and after — is retained in a separate, access-controlled
   store, referenced by confirmation id, for a stated retention window,
   so a reviewer with that access can reconstruct what changed. It is
@@ -247,7 +249,17 @@ re-checked on that tree:
   is encrypted at rest, or the default stored form is `mask_ids`-redacted
   and an unmasked reconstruct of the exact before and after is derived
   only in a break-glass path; the encryption or HMAC key is not in this
-  store either. The retention window starts at apply time; its default
+  store either. Neither option may store unmasked client values in
+  plaintext at rest when real client data is held. If a break-glass
+  path is used to reconstruct the exact before and after, it is limited
+  to the write-path audit role or a narrower role, every use is audited
+  as a privileged unmasked read (who, when, which confirmation id), and
+  any unmasked material it holds is encrypted at rest with a key that
+  is not stored in the preview store, the audit database, or git. The
+  break-glass reconstruct is not an override that skips those gates.
+  Its output is encrypted at rest or never persisted, so there is no
+  plaintext unmasked sidecar. The retention window starts at apply
+  time; its default
   duration is TBD-by-policy. At expiry the preview is deleted, verified
   by a count of 0 for that confirmation id, and the purge is audited.
   A failed purge is retried and does not leave a silent copy. The
@@ -257,7 +269,9 @@ re-checked on that tree:
   0 unkeyed field-level digests of that SSN. Tests on the preview
   store itself: a non-privileged read of a preview that contains an
   SSN returns 0 unmasked 9-digit runs; a privileged read is logged;
-  after purge, 0 preview bytes remain for that confirmation id.
+  after purge, 0 preview bytes remain for that confirmation id. A
+  reconstruct attempt without the write-path audit role is denied and
+  logged.
 - Preparing or saving a return in tax software is still a tax-form write
   and needs at least preview-and-confirm in the first slice. E-file, and
   any filing with a tax authority, stays out of that first slice. If it is
