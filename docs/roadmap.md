@@ -57,7 +57,8 @@ exception.
   open which client) is not claimed; the manifest is not an access-control
   system (`docs/cpa-demo-mode.md:85-87`).
 - In client mode, long-term memory and graph context are off
-  (`use_ltm = not client_mode` at `backend/routers/chat.py:567,574`) and no
+  (`client_mode` at `backend/routers/chat.py:567`;
+  `use_ltm = not client_mode` at `backend/routers/chat.py:574`) and no
   history is replayed; the model sees the system prompt and the current
   question with ids masked (`backend/routers/chat.py:742-746`).
 - No-source refusal: `NO_SOURCE_MESSAGE` at
@@ -212,15 +213,27 @@ re-checked on that tree:
   written, the SoR write is not applied or is rolled back. Previews,
   confirms, rejects, cancels, expiries, replays, and failed applies are
   logged. An applied-write record stores who confirmed, confirmation id,
-  client, session, the field names changed, a hash or reference of the
-  before and after values, the payload hash, and the SoR outcome. It does
-  not store raw values or SSNs. Ids are masked with `mask_ids` (the same
-  rules as chat, not the older dashed-only audit redactor); `detail` is in
-  scope; redaction cannot be disabled for these records when real client
-  data is held. The full preview is shown to the person but is not logged.
-  The write-path audit is append-only (no update/delete API; preferably a
-  hash chain or append-only store). A test: an audit row for a write that
-  touches an SSN field contains 0 unmasked 9-digit runs.
+  client, session, the field names changed, a keyed integrity tag of the
+  frozen payload, and the SoR outcome. It does not store raw values or
+  SSNs. It does not store an unkeyed hash of a single low-entropy field
+  (an SSN, EIN, or small amount): a plain digest of those can be
+  brute-forced from the audit export. The integrity tag is a keyed HMAC
+  (or equivalent) over the whole frozen preview, including the preview
+  id; the key is not stored in the audit database. The frozen preview
+  itself — the exact before and after — is retained in a separate,
+  access-controlled store, referenced by confirmation id, for a stated
+  retention window, so a reviewer with that access can reconstruct what
+  changed. It is not written into the ordinary audit CSV or the
+  per-answer chat audit link. After the retention window, the index row
+  remains; reconstruction may then depend on the SoR. Ids in any
+  retained preview are masked with `mask_ids` (the same rules as chat,
+  not the older dashed-only audit redactor) for anyone who is not in
+  the write-path audit role; `detail` is in scope; redaction cannot be
+  disabled for these records when real client data is held. The
+  write-path audit is append-only (no update/delete API; preferably a
+  hash chain or append-only store). A test: an audit index row for a
+  write that touches an SSN field contains 0 unmasked 9-digit runs and
+  0 unkeyed field-level digests of that SSN.
 - Preparing or saving a return in tax software is still a tax-form write
   and needs at least preview-and-confirm in the first slice. E-file, and
   any filing with a tax authority, stays out of that first slice. If it is
@@ -249,9 +262,11 @@ re-checked on that tree:
   and money movement.
 - Confirmation expiry should be short (minutes, not days). Apply trusts
   the server clock, not the client.
-- Write-path audit access and retention are a deliberate policy; these
-  rows are not shown through the ordinary per-answer chat audit link by
-  default, and they are not "keep forever in SQLite" by default.
+- Write-path audit access and retention are a deliberate policy. The
+  audit index rows are not shown through the ordinary per-answer chat
+  audit link by default. The frozen preview is kept in a separate
+  access-controlled store for a stated retention window, not "keep
+  forever in SQLite" by default.
 - When per-client agents are built, a write is proposed and applied only
   for that client; the firm-wide layer cannot mint or confirm a preview
   for a client it does not hold.
