@@ -141,12 +141,14 @@ app. Any later write-path work must fix these first rather than build on
 them. The following is factual, from Lookout's review of `c6bf34d` and
 re-checked on that tree:
 
-- Chat writes LTM embeddings and graph facts from model replies through a
-  shared Chroma client (`chroma_pool.get_vector_client`).
+- Chat writes LTM embeddings from model replies through a shared Chroma
+  client (`chroma_pool.get_vector_client`; `backend/routers/chat.py:839`).
   `get_chroma_settings()` is host and port only, with no auth, and the same
-  client is used for vault retrieval and these memory writes. On
-  `78302ca`, client mode skips this path (`use_ltm = not client_mode` at
-  `backend/routers/chat.py:574`).
+  client is used for vault retrieval and those memory writes. Graph facts
+  are written to a per-user NetworkX JSON file
+  (`backend/services/graph_service.py:71`; `backend/routers/chat.py:867`),
+  not through Chroma. On `78302ca`, client mode skips both paths
+  (`use_ltm = not client_mode` at `backend/routers/chat.py:574`).
 - `POST /api/chat/dispatch` is open to any logged-in user
   (`get_current_user`) with no preview.
   `OVERLORD_ROUTING_ENABLED` defaults to true and is not in `.env.example`.
@@ -193,11 +195,12 @@ re-checked on that tree:
 - A preview and its applied write are bound to one resolved client and to
   the session that created the preview. A write for client A cannot be
   confirmed or applied as client B. `may_share_with` is not a write share
-  by default. Who can confirm is named: while Gantry is a single-login
-  tool, that person is the signed-in user; this is not per-client
-  authorization and must not be described as such until real per-client
-  ACLs exist. A cross-client write is a kill criterion under the same
-  zero-leak, no-waiver gate as the two-layer item.
+  by default. Who can confirm is named: the authenticated user who
+  created the preview. Gantry already has multiple users and roles;
+  this is still not per-client authorization and must not be described
+  as such until real per-client ACLs exist. A cross-client write is a
+  kill criterion under the same zero-leak, no-waiver gate as the
+  two-layer item.
 - Read paths never use write credentials or write endpoints. Read
   credentials are issued with read-only scopes, and that is checked. Write
   credentials are held by the apply service only; the LLM, retrieval, and
@@ -219,21 +222,42 @@ re-checked on that tree:
   (an SSN, EIN, or small amount): a plain digest of those can be
   brute-forced from the audit export. The integrity tag is a keyed HMAC
   (or equivalent) over the whole frozen preview, including the preview
-  id; the key is not stored in the audit database. The frozen preview
-  itself — the exact before and after — is retained in a separate,
-  access-controlled store, referenced by confirmation id, for a stated
-  retention window, so a reviewer with that access can reconstruct what
-  changed. It is not written into the ordinary audit CSV or the
-  per-answer chat audit link. After the retention window, the index row
-  remains; reconstruction may then depend on the SoR. Ids in any
-  retained preview are masked with `mask_ids` (the same rules as chat,
-  not the older dashed-only audit redactor) for anyone who is not in
-  the write-path audit role; `detail` is in scope; redaction cannot be
+  id; the key is not stored in the audit database. No HMAC key exists
+  in the tree today. When this is built, the key lives in a secrets
+  store, not in git, the app database, or the preview store; rotation
+  is a named procedure (historical tags remain verifiable or are
+  re-wrapped); after the preview is purged, the index tag is not used
+  as a way to recover the values. The frozen preview itself — the
+  exact before and after — is retained in a separate, access-controlled
+  store, referenced by confirmation id, for a stated retention window,
+  so a reviewer with that access can reconstruct what changed. It is
+  not written into the ordinary audit CSV or the per-answer chat audit
+  link. After the retention window, the index row remains;
+  reconstruction may then depend on the SoR. Ids in any retained
+  preview are masked with `mask_ids` (the same rules as chat, not the
+  older dashed-only audit redactor) for anyone who is not in the
+  write-path audit role; `detail` is in scope; redaction cannot be
   disabled for these records when real client data is held. The
+  following are future design criteria for that preview store, not
+  existing behavior. The write-path audit role is a distinct role, not
+  simply any signed-in user or the confirming user. Every privileged
+  unmasked read is audited (who, when, which confirmation id). The
+  store is not readable through the ordinary audit CSV, the chat audit
+  link, or a list or export API without that role. The stored preview
+  is encrypted at rest, or the default stored form is `mask_ids`-redacted
+  and an unmasked reconstruct of the exact before and after is derived
+  only in a break-glass path; the encryption or HMAC key is not in this
+  store either. The retention window starts at apply time; its default
+  duration is TBD-by-policy. At expiry the preview is deleted, verified
+  by a count of 0 for that confirmation id, and the purge is audited.
+  A failed purge is retried and does not leave a silent copy. The
   write-path audit is append-only (no update/delete API; preferably a
   hash chain or append-only store). A test: an audit index row for a
   write that touches an SSN field contains 0 unmasked 9-digit runs and
-  0 unkeyed field-level digests of that SSN.
+  0 unkeyed field-level digests of that SSN. Tests on the preview
+  store itself: a non-privileged read of a preview that contains an
+  SSN returns 0 unmasked 9-digit runs; a privileged read is logged;
+  after purge, 0 preview bytes remain for that confirmation id.
 - Preparing or saving a return in tax software is still a tax-form write
   and needs at least preview-and-confirm in the first slice. E-file, and
   any filing with a tax authority, stays out of that first slice. If it is
@@ -265,8 +289,9 @@ re-checked on that tree:
 - Write-path audit access and retention are a deliberate policy. The
   audit index rows are not shown through the ordinary per-answer chat
   audit link by default. The frozen preview is kept in a separate
-  access-controlled store for a stated retention window, not "keep
-  forever in SQLite" by default.
+  access-controlled store for a stated retention window that starts at
+  apply time (duration TBD-by-policy) and is purged at expiry, not
+  "keep forever in SQLite" by default.
 - When per-client agents are built, a write is proposed and applied only
   for that client; the firm-wide layer cannot mint or confirm a preview
   for a client it does not hold.
