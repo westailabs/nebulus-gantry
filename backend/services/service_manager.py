@@ -1,14 +1,21 @@
 """Platform-agnostic service management for Nebulus Gantry.
 
-Uses Docker API when available (Prime/Linux). Falls back to nebulus-core
-adapter for platform-specific service management (PM2 on Edge/macOS).
-Returns empty results when neither is available.
+Uses the explicit Docker client for admin list, restart and logs. Those
+routes never fall back to the nebulus-core platform adapter (Prime's
+docker compose CLI or Edge's pm2), which would bypass the allowlist. If
+Docker is not configured, they raise DockerNotConfigured (HTTP 503).
 """
 
 import logging
 from typing import Generator, Optional
 
-from backend.services.docker_service import DockerService
+from backend.services.docker_service import (
+    DOCKER_NOT_CONFIGURED_MESSAGE,
+    DockerNotConfigured,
+    DockerService,
+    ServiceAccessDenied,
+    is_protected_name,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -35,72 +42,64 @@ class ServiceManager:
 
     @property
     def available(self) -> bool:
-        """True if any service management backend is available."""
-        if self._docker.available:
-            return True
-        if self._adapter is not None:
-            try:
-                return hasattr(self._adapter, "services") or hasattr(
-                    self._adapter, "restart_services"
-                )
-            except Exception:
-                pass
-        return False
+        """True only when the explicit Docker client is available.
+
+        A loaded platform adapter does not make service management available:
+        list, restart and logs never use the adapter.
+        """
+        return self._docker.available
+
+    @property
+    def unavailable_reason(self) -> Optional[str]:
+        """Why Docker management is off (for example, no explicit Docker host), if it is."""
+        return self._docker.unavailable_reason
+
+    def _require_docker(self) -> None:
+        """List, restart and logs need the explicit Docker client; never the adapter."""
+        if not self._docker.available:
+            raise DockerNotConfigured(
+                self.unavailable_reason or DOCKER_NOT_CONFIGURED_MESSAGE
+            )
+
+    def authorize(self, name: str) -> None:
+        """Raise ServiceAccessDenied unless ``name`` is one of Gantry's own services.
+
+        Call before any restart or log request so denials surface as a clean 403.
+        Raises DockerNotConfigured when Docker is not available, even if an
+        adapter is loaded.
+        """
+        if is_protected_name(name):
+            raise ServiceAccessDenied("Service is not permitted")
+        self._require_docker()
+        self._docker.authorize(name)
 
     @property
     def backend_type(self) -> str:
-        """Return 'docker', 'adapter', or 'none'."""
+        """Return 'docker' or 'none'. The adapter is not a service backend."""
         if self._docker.available:
             return "docker"
-        if self._adapter is not None:
-            try:
-                if hasattr(self._adapter, "services") or hasattr(
-                    self._adapter, "restart_services"
-                ):
-                    return "adapter"
-            except Exception:
-                pass
         return "none"
 
     def list_services(self) -> list[dict]:
-        """List platform services."""
-        if self._docker.available:
-            return self._docker.list_services()
-        if self._adapter is not None:
-            try:
-                services = self._adapter.services  # type: ignore[union-attr]
-                return [
-                    {
-                        "name": s.get("name", "unknown"),
-                        "status": s.get("status", "unknown"),
-                        "container_id": s.get("id", ""),
-                    }
-                    for s in services
-                ]
-            except Exception as e:
-                logger.warning(f"Adapter list_services failed: {e}")
-        return []
+        """List Gantry's own containers. Never falls back to the adapter."""
+        self._require_docker()
+        return self._docker.list_services()
 
     def restart_service(self, name: str) -> bool:
-        """Restart a service by name."""
-        if self._docker.available:
-            return self._docker.restart_service(name)
-        if self._adapter is not None:
-            try:
-                return self._adapter.restart_services(name)  # type: ignore[union-attr]
-            except Exception as e:
-                logger.warning(f"Adapter restart_service failed: {e}")
-        return False
+        """Restart a Gantry container. Never falls back to the adapter."""
+        if is_protected_name(name):
+            raise ServiceAccessDenied("Service is not permitted")
+        self._require_docker()
+        return self._docker.restart_service(name)
 
     def stream_logs(
         self, name: str, tail: int = 100
     ) -> Generator[str, None, None]:
-        """Stream log lines from a service."""
-        if self._docker.available:
-            yield from self._docker.stream_logs(name, tail=tail)
-            return
-        # Adapter-based log streaming not yet supported
-        logger.debug("Log streaming not available without Docker")
+        """Stream log lines from a Gantry container. Never falls back to the adapter."""
+        if is_protected_name(name):
+            raise ServiceAccessDenied("Service is not permitted")
+        self._require_docker()
+        yield from self._docker.stream_logs(name, tail=tail)
 
     def close(self) -> None:
         """Close underlying service clients."""

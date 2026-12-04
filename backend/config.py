@@ -56,6 +56,33 @@ def _get_https_enabled() -> bool:
     return os.getenv("HTTPS_ENABLED", "false").lower() in ("true", "1", "yes")
 
 
+def _csv_env(name: str) -> list[str]:
+    return [v.strip() for v in (os.getenv(name) or "").split(",") if v.strip()]
+
+
+def _get_docker_host() -> str:
+    """Explicit Docker connection URL from GANTRY_DOCKER_HOST only.
+
+    Empty means "not configured": Docker management stays disabled and logs an
+    error. Gantry does not read DOCKER_HOST or the Docker CLI context.
+    """
+    return (os.getenv("GANTRY_DOCKER_HOST") or "").strip()
+
+
+def _get_docker_allowed_containers() -> list[str]:
+    """Exact container names the admin routes may list, restart, or read logs from."""
+    return _csv_env("GANTRY_DOCKER_ALLOWED_CONTAINERS")
+
+
+def _get_docker_allowed_projects() -> list[str]:
+    """Compose project names whose containers are treated as Gantry's own.
+
+    Default is empty: exact names in GANTRY_DOCKER_ALLOWED_CONTAINERS are the
+    default allowlist. Set this only to opt into label-based matching.
+    """
+    return _csv_env("GANTRY_DOCKER_ALLOWED_PROJECTS")
+
+
 def _get_atom_base_url() -> str:
     return os.getenv("ATOM_BASE_URL", "http://localhost:8010")
 
@@ -79,6 +106,9 @@ class Settings:
     cors_origins: list[str] = field(default_factory=_get_cors_origins)
     bind_host: str = field(default_factory=_get_bind_host)
     https_enabled: bool = field(default_factory=_get_https_enabled)
+    docker_host: str = field(default_factory=_get_docker_host)
+    docker_allowed_containers: list[str] = field(default_factory=_get_docker_allowed_containers)
+    docker_allowed_projects: list[str] = field(default_factory=_get_docker_allowed_projects)
     atom_base_url: str = field(default_factory=_get_atom_base_url)
     demo_mode: bool = field(default_factory=_get_demo_mode)
     demo_firm_name: str = field(default_factory=_get_demo_firm_name)

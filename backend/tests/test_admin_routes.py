@@ -1,6 +1,6 @@
 """Tests for admin routes and role-based access control."""
 import os
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 # Set test database URL before any backend imports to avoid the module-level
 # create_all in dependencies.py trying to open the default sqlite file.
@@ -236,10 +236,12 @@ class TestAdminAccess:
             "/api/admin/services",
             cookies={"session_token": token},
         )
-        assert response.status_code == 200
-        data = response.json()
-        assert "services" in data
-        assert isinstance(data["services"], list)
+        # 200 if Docker is configured and mocked; 503 when it is not (the test default).
+        assert response.status_code in (200, 503)
+        if response.status_code == 200:
+            data = response.json()
+            assert "services" in data
+            assert isinstance(data["services"], list)
 
     def test_restart_service_admin_responds(self, client, admin_user):
         _, token = admin_user
@@ -247,9 +249,9 @@ class TestAdminAccess:
             "/api/admin/services/web/restart",
             cookies={"session_token": token},
         )
-        # Depending on Docker availability and container existence:
-        # 200 = restarted, 404 = not found, 503 = Docker unavailable
-        assert response.status_code in (200, 404, 503)
+        # Depending on Docker availability, allowlist and container existence:
+        # 200 = restarted, 403 = not permitted, 404 = not found, 503 = Docker unavailable
+        assert response.status_code in (200, 403, 404, 503)
 
     def test_list_models_admin(self, client, admin_user):
         _, token = admin_user
@@ -323,6 +325,227 @@ class TestAdminAccess:
                 cookies={"session_token": token},
             )
             assert response.status_code == 503
+
+
+# ── Gantry-only container access (Docker client fully mocked) ───────────────
+
+
+def _manager_with_containers(*containers, allowed_containers=None):
+    """Real ServiceManager over a mocked Docker client; no daemon is contacted."""
+    from unittest.mock import MagicMock
+
+    from backend.services.service_manager import ServiceManager
+
+    by_name = {c.name: c for c in containers}
+    client = MagicMock()
+
+    def _get(name):
+        if name not in by_name:
+            from docker.errors import NotFound
+
+            raise NotFound("no such container")
+        return by_name[name]
+
+    client.containers.get.side_effect = _get
+    client.containers.list.return_value = list(containers)
+    names = list(allowed_containers) if allowed_containers is not None else [c.name for c in containers]
+    with (
+        patch("backend.services.docker_service.create_docker_client", return_value=client),
+        patch("backend.services.service_manager._load_adapter", return_value=None),
+        patch("backend.services.docker_service.settings.docker_allowed_containers", names),
+        patch("backend.services.docker_service.settings.docker_allowed_projects", []),
+    ):
+        return ServiceManager(), client
+
+
+def _container(name, project="nebulus-gantry"):
+    from unittest.mock import MagicMock
+
+    c = MagicMock()
+    c.name = name
+    c.status = "running"
+    c.short_id = "abc123"
+    c.labels = {"com.docker.compose.project": project}
+    return c
+
+
+class TestAdminContainerAllowlist:
+    """Restart and log routes only reach Gantry's own containers."""
+
+    def test_restart_allowed_container(self, client, admin_user):
+        _, token = admin_user
+        own = _container("nebulus-gantry-backend-1")
+        manager, _ = _manager_with_containers(own)
+        with patch("backend.routers.admin._service_manager", manager):
+            response = client.post(
+                "/api/admin/services/nebulus-gantry-backend-1/restart",
+                cookies={"session_token": token},
+            )
+        assert response.status_code == 200
+        own.restart.assert_called_once()
+
+    @pytest.mark.parametrize("name", ["shared-neo4j", "shared-rag"])
+    def test_restart_shared_container_is_403(self, client, admin_user, name):
+        _, token = admin_user
+        shared = _container(name)
+        manager, mock_client = _manager_with_containers(shared)
+        with patch("backend.routers.admin._service_manager", manager):
+            response = client.post(
+                f"/api/admin/services/{name}/restart",
+                cookies={"session_token": token},
+            )
+        assert response.status_code == 403
+        shared.restart.assert_not_called()
+        mock_client.containers.get.assert_not_called()
+
+    def test_restart_unknown_container_is_403(self, client, admin_user):
+        _, token = admin_user
+        other = _container("postgres-db", project="other")
+        manager, _ = _manager_with_containers(other, allowed_containers=[])
+        with patch("backend.routers.admin._service_manager", manager):
+            response = client.post(
+                "/api/admin/services/postgres-db/restart",
+                cookies={"session_token": token},
+            )
+        assert response.status_code == 403
+        other.restart.assert_not_called()
+
+    @pytest.mark.parametrize("name", ["shared-neo4j", "shared-rag"])
+    def test_logs_shared_container_is_403(self, client, admin_user, name):
+        _, token = admin_user
+        shared = _container(name)
+        manager, _ = _manager_with_containers(shared)
+        with patch("backend.routers.admin._service_manager", manager):
+            response = client.get(
+                f"/api/admin/logs/{name}", cookies={"session_token": token}
+            )
+        assert response.status_code == 403
+        shared.logs.assert_not_called()
+
+    def test_logs_unknown_container_is_403(self, client, admin_user):
+        _, token = admin_user
+        other = _container("postgres-db", project="other")
+        manager, _ = _manager_with_containers(other, allowed_containers=[])
+        with patch("backend.routers.admin._service_manager", manager):
+            response = client.get(
+                "/api/admin/logs/postgres-db", cookies={"session_token": token}
+            )
+        assert response.status_code == 403
+        other.logs.assert_not_called()
+
+    def test_logs_allowed_container_streams(self, client, admin_user):
+        _, token = admin_user
+        own = _container("nebulus-gantry-backend-1")
+        own.logs.return_value = [b"hello\n"]
+        manager, _ = _manager_with_containers(own)
+        with patch("backend.routers.admin._service_manager", manager):
+            response = client.get(
+                "/api/admin/logs/nebulus-gantry-backend-1",
+                cookies={"session_token": token},
+            )
+        assert response.status_code == 200
+        assert "hello" in response.text
+
+    def test_services_list_hides_shared_containers(self, client, admin_user):
+        _, token = admin_user
+        manager, _ = _manager_with_containers(
+            _container("nebulus-gantry-backend-1"), _container("shared-neo4j")
+        )
+        with patch("backend.routers.admin._service_manager", manager):
+            response = client.get(
+                "/api/admin/services", cookies={"session_token": token}
+            )
+        assert response.status_code == 200
+        names = [s["name"] for s in response.json()["services"]]
+        assert names == ["nebulus-gantry-backend-1"]
+
+    def test_inspect_error_is_503(self, client, admin_user):
+        _, token = admin_user
+        own = _container("nebulus-gantry-backend-1")
+        manager, mock_client = _manager_with_containers(own)
+        mock_client.containers.get.side_effect = Exception("daemon error")
+        with patch("backend.routers.admin._service_manager", manager):
+            response = client.post(
+                "/api/admin/services/nebulus-gantry-backend-1/restart",
+                cookies={"session_token": token},
+            )
+        assert response.status_code == 503
+        own.restart.assert_not_called()
+
+    def _manager_with_adapter_only(self):
+        """ServiceManager with a present adapter and Docker not configured."""
+        from backend.services.docker_service import DockerNotConfigured
+        from backend.services.service_manager import ServiceManager
+
+        adapter = MagicMock()
+        adapter.services = [{"name": "all", "status": "online", "id": "pm2-1"}]
+        adapter.restart_services.return_value = True
+        adapter.get_logs = MagicMock()
+        with patch(
+            "backend.services.docker_service.create_docker_client",
+            side_effect=DockerNotConfigured("set GANTRY_DOCKER_HOST"),
+        ), patch("backend.services.service_manager._load_adapter", return_value=adapter):
+            manager = ServiceManager()
+        return manager, adapter
+
+    @pytest.mark.parametrize("name", ["all", "neo4j", "unknown-service"])
+    def test_restart_skips_adapter_when_docker_unconfigured(
+        self, client, admin_user, name
+    ):
+        _, token = admin_user
+        manager, adapter = self._manager_with_adapter_only()
+        assert manager.available is False
+        with patch("backend.routers.admin._service_manager", manager):
+            response = client.post(
+                f"/api/admin/services/{name}/restart",
+                cookies={"session_token": token},
+            )
+        assert response.status_code in (403, 503)
+        adapter.restart_services.assert_not_called()
+        adapter.get_logs.assert_not_called()
+
+    @pytest.mark.parametrize("name", ["all", "neo4j", "unknown-service"])
+    def test_logs_skip_adapter_when_docker_unconfigured(
+        self, client, admin_user, name
+    ):
+        _, token = admin_user
+        manager, adapter = self._manager_with_adapter_only()
+        with patch("backend.routers.admin._service_manager", manager):
+            response = client.get(
+                f"/api/admin/logs/{name}", cookies={"session_token": token}
+            )
+        assert response.status_code in (403, 503)
+        adapter.restart_services.assert_not_called()
+        adapter.get_logs.assert_not_called()
+
+    def test_list_skips_adapter_when_docker_unconfigured(self, client, admin_user):
+        _, token = admin_user
+        manager, adapter = self._manager_with_adapter_only()
+        with patch("backend.routers.admin._service_manager", manager):
+            response = client.get(
+                "/api/admin/services", cookies={"session_token": token}
+            )
+        assert response.status_code == 503
+        adapter.restart_services.assert_not_called()
+        adapter.get_logs.assert_not_called()
+
+    def test_docker_not_configured_is_503_with_reason(self, client, admin_user):
+        from backend.services.docker_service import DockerNotConfigured
+        from backend.services.service_manager import ServiceManager
+
+        _, token = admin_user
+        with patch(
+            "backend.services.docker_service.create_docker_client",
+            side_effect=DockerNotConfigured("set GANTRY_DOCKER_HOST"),
+        ), patch("backend.services.service_manager._load_adapter", return_value=None):
+            manager = ServiceManager()
+        with patch("backend.routers.admin._service_manager", manager):
+            response = client.post(
+                "/api/admin/services/nebulus-gantry-backend-1/restart",
+                cookies={"session_token": token},
+            )
+        assert response.status_code == 503
+        assert "GANTRY_DOCKER_HOST" in response.json()["detail"]
 
 
 # ── Invalid session tests ────────────────────────────────────────────────────
