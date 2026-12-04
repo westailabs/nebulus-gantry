@@ -46,22 +46,54 @@ class TestValidateCorsConfig:
         [
             [HTTPS_ORIGIN],
             [HTTPS_ORIGIN, "https://other.example.com"],
-            ["http://localhost:5173", "http://localhost:3000"],
+            [HTTPS_ORIGIN, "http://localhost:5173"],
             [],
         ],
     )
-    def test_explicit_origins_are_accepted(self, origins):
-        validate_cors_config(origins, allow_credentials=True)
+    def test_explicit_origins_are_accepted_with_https_enabled(self, origins):
+        validate_cors_config(origins, allow_credentials=True, https_enabled=True)
+
+    @pytest.mark.parametrize(
+        "origins",
+        [["http://localhost:5173", "http://localhost:3000"], ["http://127.0.0.1:3000"], ["http://[::1]:3000"], []],
+    )
+    def test_loopback_http_origins_are_accepted_without_https(self, origins):
+        validate_cors_config(origins, allow_credentials=True, https_enabled=False)
+
+    @pytest.mark.parametrize("origin", ["null", "NULL", " null "])
+    @pytest.mark.parametrize("https_enabled", [False, True])
+    def test_null_origin_is_refused(self, origin, https_enabled):
+        with pytest.raises(InsecureConfigError, match="null"):
+            validate_cors_config([HTTPS_ORIGIN, origin], allow_credentials=True, https_enabled=https_enabled)
+
+    def test_https_origin_without_https_enabled_is_refused(self):
+        # S1: proxy + CORS say https, but the Secure flag env was forgotten.
+        with pytest.raises(InsecureConfigError, match="HTTPS_ENABLED"):
+            validate_cors_config([HTTPS_ORIGIN], allow_credentials=True, https_enabled=False)
+
+    def test_https_loopback_origin_without_https_enabled_is_accepted(self):
+        validate_cors_config(["https://localhost:3000"], allow_credentials=True, https_enabled=False)
+
+    @pytest.mark.parametrize("origin", ["http://gantry.example.com", "http://10.0.0.5:3000"])
+    def test_plaintext_remote_origin_with_https_enabled_is_refused(self, origin):
+        with pytest.raises(InsecureConfigError, match="http://"):
+            validate_cors_config([HTTPS_ORIGIN, origin], allow_credentials=True, https_enabled=True)
+
+    def test_error_messages_do_not_echo_origin_values(self):
+        with pytest.raises(InsecureConfigError) as exc:
+            validate_cors_config(["http://secret-host.internal"], allow_credentials=True, https_enabled=True)
+        assert "secret-host" not in str(exc.value)
 
     def test_wildcard_without_credentials_is_not_this_checks_business(self):
         validate_cors_config(["*"], allow_credentials=False)
 
 
-def _import_main(tmp_path, cors_origins):
+def _import_main(tmp_path, cors_origins, https_enabled="false"):
     env = {k: v for k, v in os.environ.items() if k not in ("CORS_ORIGINS", "BIND_HOST", "HTTPS_ENABLED")}
     env.update(
         {
             "CORS_ORIGINS": cors_origins,
+            "HTTPS_ENABLED": https_enabled,
             "DATABASE_URL": "sqlite:///:memory:",
             "GANTRY_DATA_DIR": str(tmp_path),
             "PYTHONPATH": str(REPO_ROOT),
@@ -90,7 +122,31 @@ class TestStartupRefusal:
         assert "InsecureConfigError" in result.stderr
 
     def test_app_imports_with_explicit_https_origin(self, tmp_path):
-        result = _import_main(tmp_path, HTTPS_ORIGIN)
+        result = _import_main(tmp_path, HTTPS_ORIGIN, https_enabled="true")
+        assert result.returncode == 0, result.stderr
+
+    def test_app_import_fails_fast_on_https_origin_without_https_enabled(self, tmp_path):
+        result = _import_main(tmp_path, HTTPS_ORIGIN, https_enabled="false")
+        assert result.returncode != 0
+        assert "HTTPS_ENABLED" in result.stderr
+
+    def test_app_import_fails_fast_on_null_origin(self, tmp_path):
+        result = _import_main(tmp_path, f"{HTTPS_ORIGIN},null", https_enabled="true")
+        assert result.returncode != 0
+        assert "InsecureConfigError" in result.stderr
+
+    def test_app_import_with_no_env_uses_safe_defaults(self, tmp_path):
+        env = {k: v for k, v in os.environ.items() if k not in ("CORS_ORIGINS", "BIND_HOST", "HTTPS_ENABLED")}
+        env.update({"DATABASE_URL": "sqlite:///:memory:", "GANTRY_DATA_DIR": str(tmp_path), "PYTHONPATH": str(REPO_ROOT)})
+        code = (
+            "from backend.config import settings;"
+            "assert settings.bind_host == '127.0.0.1', settings.bind_host;"
+            "assert '*' not in settings.cors_origins;"
+            "assert settings.https_enabled is False"
+        )
+        result = subprocess.run(
+            [sys.executable, "-c", code], cwd=REPO_ROOT, env=env, capture_output=True, text=True, timeout=120
+        )
         assert result.returncode == 0, result.stderr
 
 
@@ -112,7 +168,7 @@ class TestAllowedOrigins:
     def test_only_configured_https_origin_is_allowed(self, monkeypatch):
         monkeypatch.setenv("CORS_ORIGINS", HTTPS_ORIGIN)
         origins = config_module._get_cors_origins()
-        validate_cors_config(origins)
+        validate_cors_config(origins, https_enabled=True)
         mini = FastAPI()
         mini.add_middleware(
             CORSMiddleware,
@@ -174,6 +230,30 @@ class TestBindHost:
         assert calls["kwargs"]["port"] == 8003
 
 
+class TestTransportWarnings:
+    def _settings(self, bind_host, https_enabled):
+        return config_module.Settings(bind_host=bind_host, https_enabled=https_enabled)
+
+    def test_no_warning_on_loopback(self, caplog):
+        with caplog.at_level("WARNING", logger="backend.config"):
+            config_module.log_transport_warnings(self._settings("127.0.0.1", False))
+        assert caplog.records == []
+
+    def test_warns_when_not_loopback_and_https_disabled(self, caplog):
+        with caplog.at_level("WARNING", logger="backend.config"):
+            config_module.log_transport_warnings(self._settings("0.0.0.0", False))
+        text = " ".join(r.getMessage() for r in caplog.records)
+        assert "not loopback" in text
+        assert "HTTPS_ENABLED is false" in text
+
+    def test_warns_only_about_bind_when_https_enabled(self, caplog):
+        with caplog.at_level("WARNING", logger="backend.config"):
+            config_module.log_transport_warnings(self._settings("0.0.0.0", True))
+        text = " ".join(r.getMessage() for r in caplog.records)
+        assert "not loopback" in text
+        assert "HTTPS_ENABLED is false" not in text
+
+
 # ── Session cookie Secure flag ───────────────────────────────────────────────
 
 
@@ -233,6 +313,18 @@ class TestSecureCookie:
         assert "HttpOnly" in cookie
         assert "SameSite=strict" in cookie
         assert "Path=/api" in cookie
+
+    def test_login_cookie_is_secure_when_request_scheme_is_https(self, monkeypatch):
+        # S1: HTTPS_ENABLED forgotten, but the browser really used https (via a trusted proxy).
+        monkeypatch.setattr(config_module.settings, "https_enabled", False)
+        response = _login(TestClient(app, base_url="https://testserver"))
+        assert response.status_code == 200
+        assert "Secure" in _set_cookie_header(response)[0]
+
+    def test_logout_cookie_is_secure_when_request_scheme_is_https(self, monkeypatch):
+        monkeypatch.setattr(config_module.settings, "https_enabled", False)
+        response = TestClient(app, base_url="https://testserver").post("/api/auth/logout")
+        assert "Secure" in _set_cookie_header(response)[0]
 
     def test_login_cookie_not_secure_when_https_disabled(self, monkeypatch):
         monkeypatch.setattr(config_module.settings, "https_enabled", False)

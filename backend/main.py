@@ -3,7 +3,7 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
-from backend.config import CORS_ALLOW_CREDENTIALS, settings, validate_cors_config
+from backend.config import CORS_ALLOW_CREDENTIALS, log_transport_warnings, settings, validate_cors_config
 from backend.routers import (
     admin, auth, chat, config, csv, documents, health, models, orchestrator, overlord, personas, suggestions,
 )
@@ -20,7 +20,8 @@ async def lifespan(app: FastAPI):
 app = FastAPI(title="Nebulus Gantry", version="2.3.1", lifespan=lifespan)
 
 # CORS. Fails fast (import time, so uvicorn exits) if '*' is combined with credentials.
-validate_cors_config(settings.cors_origins, CORS_ALLOW_CREDENTIALS)
+validate_cors_config(settings.cors_origins, CORS_ALLOW_CREDENTIALS, settings.https_enabled)
+log_transport_warnings(settings)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=settings.cors_origins,
