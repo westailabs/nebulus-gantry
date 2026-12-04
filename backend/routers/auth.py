@@ -1,10 +1,18 @@
 from fastapi import APIRouter, Depends, HTTPException, Response, Request
 from sqlalchemy.orm import Session as DBSession
 
+from backend.config import settings
 from backend.dependencies import get_db
 from backend.services.audit_service import AuditService, client_ip
 from backend.services.auth_service import AuthService, hash_password, verify_password
 from backend.schemas.auth import ChangePasswordRequest, LoginRequest, UserResponse
+from backend.utils.rate_limit import (
+    check_rate_limit_for_email,
+    check_rate_limit_for_ip,
+    record_attempt,
+    record_ip_attempt,
+    reset_attempts,
+)
 
 router = APIRouter(prefix="/api/auth", tags=["auth"])
 
@@ -31,10 +39,22 @@ def login(
     auth: AuthService = Depends(get_auth_service),
     db: DBSession = Depends(get_db),
 ):
+    ip = client_ip(request)
+    limited = settings.login_rate_limit_enabled
+    if limited:
+        # Raises 429 (with Retry-After) before any password check.
+        check_rate_limit_for_ip(ip)
+        check_rate_limit_for_email(data.email)
     user = auth.authenticate(data.email, data.password)
     if not user:
-        AuditService(db).record("auth.login_failed", user_email=data.email, ip_address=client_ip(request))
+        if limited:
+            # Count every failure, including unknown emails (no enumeration).
+            record_attempt(data.email)
+            record_ip_attempt(ip)
+        AuditService(db).record("auth.login_failed", user_email=data.email, ip_address=ip)
         raise HTTPException(status_code=401, detail="Invalid credentials")
+    if limited:
+        reset_attempts(data.email)
     token = auth.create_session(user.id)
     AuditService(db).record("auth.login", user=user, ip_address=client_ip(request))
     response.set_cookie(

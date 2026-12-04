@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+
+- Login now throttles failed attempts: after 5 failures per email in 5 minutes, or 20 per client IP, POST /api/auth/login returns 429 with Retry-After and escalating lockouts. Previously check_rate_limit_for_email existed but login() never called it. Tunable with LOGIN_RATE_LIMIT_ENABLED, LOGIN_MAX_ATTEMPTS, LOGIN_WINDOW_SECONDS, LOGIN_LOCKOUT_SECONDS and LOGIN_IP_MAX_ATTEMPTS (0 disables the IP bucket). Only failures count; a success clears the email bucket but not the IP bucket.
+
 ## [2.3.1] - 2026-11-21
 
 ### Fixed

@@ -37,6 +37,21 @@ def _get_session_expire_hours() -> int:
     return int(os.getenv("SESSION_EXPIRE_HOURS", "24"))
 
 
+def _get_bool_env(name: str, default: bool) -> bool:
+    raw = os.getenv(name)
+    if raw is None:
+        return default
+    return raw.strip().lower() in ("true", "1", "yes")
+
+
+def _get_int_env(name: str, default: int) -> int:
+    try:
+        return int(os.getenv(name, str(default)))
+    except ValueError:
+        logger.warning("%s is not an integer; using default %s.", name, default)
+        return default
+
+
 def _get_overlord_routing_enabled() -> bool:
     return os.getenv("OVERLORD_ROUTING_ENABLED", "true").lower() in ("true", "1", "yes")
 
@@ -82,6 +97,23 @@ class Settings:
     atom_base_url: str = field(default_factory=_get_atom_base_url)
     demo_mode: bool = field(default_factory=_get_demo_mode)
     demo_firm_name: str = field(default_factory=_get_demo_firm_name)
+    # Failed-login rate limiting (see backend/utils/rate_limit.py).
+    login_rate_limit_enabled: bool = field(
+        default_factory=lambda: _get_bool_env("LOGIN_RATE_LIMIT_ENABLED", True)
+    )
+    login_max_attempts: int = field(
+        default_factory=lambda: max(1, _get_int_env("LOGIN_MAX_ATTEMPTS", 5))
+    )
+    login_window_seconds: int = field(
+        default_factory=lambda: max(1, _get_int_env("LOGIN_WINDOW_SECONDS", 300))
+    )
+    login_lockout_seconds: int = field(
+        default_factory=lambda: max(1, _get_int_env("LOGIN_LOCKOUT_SECONDS", 900))
+    )
+    # Per client IP; 0 disables the IP bucket (the email bucket still applies).
+    login_ip_max_attempts: int = field(
+        default_factory=lambda: max(0, _get_int_env("LOGIN_IP_MAX_ATTEMPTS", 20))
+    )
 
 
 settings = Settings()

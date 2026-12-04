@@ -240,3 +240,85 @@ def test_old_attempts_expire_outside_window():
         record_attempt(email)
         # Only 1 recent attempt — should pass
         check_rate_limit_for_email(email)
+
+
+# ── Per-IP bucket and settings-driven limits ────────────────────────
+
+from backend.config import settings  # noqa: E402
+from backend.utils.rate_limit import (  # noqa: E402
+    IP_MAX_ATTEMPTS,
+    _ip_store,
+    check_rate_limit_for_ip,
+    record_ip_attempt,
+)
+
+
+def test_defaults_match_constants():
+    """Module constants document the default settings."""
+    assert settings.login_max_attempts == MAX_ATTEMPTS
+    assert settings.login_window_seconds == WINDOW_SECONDS
+    assert settings.login_lockout_seconds == LOCKOUT_SECONDS
+    assert settings.login_ip_max_attempts == IP_MAX_ATTEMPTS
+
+
+def test_ip_allow_under_limit_and_block_at_limit():
+    for _ in range(IP_MAX_ATTEMPTS - 1):
+        record_ip_attempt("192.0.2.1")
+    check_rate_limit_for_ip("192.0.2.1")  # should not raise
+    record_ip_attempt("192.0.2.1")
+    with pytest.raises(HTTPException) as exc_info:
+        check_rate_limit_for_ip("192.0.2.1")
+    assert exc_info.value.status_code == 429
+    assert "Retry-After" in exc_info.value.headers
+
+
+def test_ip_buckets_are_independent():
+    for _ in range(IP_MAX_ATTEMPTS):
+        record_ip_attempt("192.0.2.1")
+    check_rate_limit_for_ip("192.0.2.2")  # different IP, should not raise
+
+
+def test_ip_unknown_is_ignored():
+    record_ip_attempt(None)
+    check_rate_limit_for_ip(None)
+    assert not _ip_store
+
+
+def test_ip_zero_disables_ip_bucket(monkeypatch):
+    monkeypatch.setattr(settings, "login_ip_max_attempts", 0)
+    for _ in range(IP_MAX_ATTEMPTS * 2):
+        record_ip_attempt("192.0.2.1")
+    check_rate_limit_for_ip("192.0.2.1")  # should not raise
+
+
+def test_reset_attempts_leaves_ip_bucket():
+    for _ in range(IP_MAX_ATTEMPTS):
+        record_ip_attempt("192.0.2.1")
+    reset_attempts("user@example.com")
+    with pytest.raises(HTTPException):
+        check_rate_limit_for_ip("192.0.2.1")
+
+
+def test_reset_store_clears_ip_bucket():
+    record_ip_attempt("192.0.2.1")
+    _reset_store()
+    assert not _ip_store
+
+
+def test_email_limit_follows_settings(monkeypatch):
+    monkeypatch.setattr(settings, "login_max_attempts", 2)
+    record_attempt("cfg@example.com")
+    check_rate_limit_for_email("cfg@example.com")  # 1 < 2, should not raise
+    record_attempt("cfg@example.com")
+    with pytest.raises(HTTPException):
+        check_rate_limit_for_email("cfg@example.com")
+
+
+def test_ip_attempts_age_out_of_window():
+    base = 1000.0
+    with patch("backend.utils.rate_limit.time.monotonic", return_value=base):
+        for _ in range(IP_MAX_ATTEMPTS - 1):
+            record_ip_attempt("192.0.2.1")
+    with patch("backend.utils.rate_limit.time.monotonic", return_value=base + WINDOW_SECONDS + 1):
+        record_ip_attempt("192.0.2.1")
+        check_rate_limit_for_ip("192.0.2.1")  # old attempts expired, should not raise
