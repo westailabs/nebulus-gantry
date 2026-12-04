@@ -33,6 +33,7 @@ from backend.services.model_service import ModelService
 from backend.services.persona_service import PersonaService
 from backend.services.service_manager import ServiceManager
 from backend.schemas.persona import PersonaCreate, PersonaUpdate, PersonaResponse
+from backend.utils.rate_limit import reset_attempts
 
 logger = logging.getLogger(__name__)
 
@@ -119,6 +120,7 @@ def update_user(
         user.role = request.role
     if request.password is not None:
         user.password_hash = hash_password(request.password)
+        reset_attempts(user.email)  # a password reset also clears any login lockout
     db.commit()
     db.refresh(user)
     AuditService(db).record(

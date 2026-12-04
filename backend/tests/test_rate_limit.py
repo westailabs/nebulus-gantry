@@ -242,15 +242,28 @@ def test_old_attempts_expire_outside_window():
         check_rate_limit_for_email(email)
 
 
-# ── Per-IP bucket and settings-driven limits ────────────────────────
+# -- Atomic reservation, per-IP bucket and settings-driven limits ----
+
+import time  # noqa: E402
 
 from backend.config import settings  # noqa: E402
 from backend.utils.rate_limit import (  # noqa: E402
+    ESCALATION_DECAY_SECONDS,
     IP_MAX_ATTEMPTS,
     _ip_store,
-    check_rate_limit_for_ip,
-    record_ip_attempt,
+    release_ip_slot,
+    reserve_login_attempt,
 )
+
+
+class _Clock:
+    """Mutable monotonic clock for tests."""
+
+    def __init__(self, now: float = 1000.0):
+        self.now = now
+
+    def __call__(self) -> float:
+        return self.now
 
 
 def test_defaults_match_constants():
@@ -259,66 +272,262 @@ def test_defaults_match_constants():
     assert settings.login_window_seconds == WINDOW_SECONDS
     assert settings.login_lockout_seconds == LOCKOUT_SECONDS
     assert settings.login_ip_max_attempts == IP_MAX_ATTEMPTS
+    assert settings.login_escalation_decay_seconds == ESCALATION_DECAY_SECONDS
 
 
-def test_ip_allow_under_limit_and_block_at_limit():
-    for _ in range(IP_MAX_ATTEMPTS - 1):
-        record_ip_attempt("192.0.2.1")
-    check_rate_limit_for_ip("192.0.2.1")  # should not raise
-    record_ip_attempt("192.0.2.1")
+def test_reserve_allows_up_to_limit_then_429():
+    for _ in range(MAX_ATTEMPTS):
+        reserve_login_attempt("user@example.com", "192.0.2.1")
     with pytest.raises(HTTPException) as exc_info:
-        check_rate_limit_for_ip("192.0.2.1")
+        reserve_login_attempt("user@example.com", "192.0.2.1")
     assert exc_info.value.status_code == 429
-    assert "Retry-After" in exc_info.value.headers
+    assert int(exc_info.value.headers["Retry-After"]) > 0
 
 
-def test_ip_buckets_are_independent():
-    for _ in range(IP_MAX_ATTEMPTS):
-        record_ip_attempt("192.0.2.1")
-    check_rate_limit_for_ip("192.0.2.2")  # different IP, should not raise
+def test_reserve_is_case_insensitive():
+    for i in range(MAX_ATTEMPTS):
+        reserve_login_attempt(["A@x.com", "a@X.com"][i % 2], None)
+    with pytest.raises(HTTPException):
+        reserve_login_attempt(" a@x.com ", None)
 
 
-def test_ip_unknown_is_ignored():
-    record_ip_attempt(None)
-    check_rate_limit_for_ip(None)
+def test_reserve_ip_bucket_spans_emails(monkeypatch):
+    monkeypatch.setattr(settings, "login_ip_max_attempts", 3)
+    for i in range(3):
+        reserve_login_attempt(f"u{i}@example.com", "192.0.2.1")
+    with pytest.raises(HTTPException):
+        reserve_login_attempt("u99@example.com", "192.0.2.1")
+    reserve_login_attempt("u99@example.com", "192.0.2.2")  # other IP is fine
+
+
+def test_reserve_email_limit_does_not_consume_ip_slot():
+    for _ in range(MAX_ATTEMPTS):
+        reserve_login_attempt("user@example.com", "192.0.2.1")
+    with pytest.raises(HTTPException):
+        reserve_login_attempt("user@example.com", "192.0.2.1")
+    assert len(_ip_store["192.0.2.1"].timestamps) == MAX_ATTEMPTS
+
+
+def test_reserve_unknown_ip_skips_ip_bucket():
+    reserve_login_attempt("user@example.com", None)
     assert not _ip_store
 
 
 def test_ip_zero_disables_ip_bucket(monkeypatch):
     monkeypatch.setattr(settings, "login_ip_max_attempts", 0)
-    for _ in range(IP_MAX_ATTEMPTS * 2):
-        record_ip_attempt("192.0.2.1")
-    check_rate_limit_for_ip("192.0.2.1")  # should not raise
+    for i in range(IP_MAX_ATTEMPTS * 2):
+        reserve_login_attempt(f"u{i}@example.com", "192.0.2.1")
+    assert not _ip_store
+
+
+def test_release_ip_slot_gives_back_exactly_one(monkeypatch):
+    monkeypatch.setattr(settings, "login_ip_max_attempts", 3)
+    for i in range(3):
+        reserve_login_attempt(f"u{i}@example.com", "192.0.2.1")
+    release_ip_slot("192.0.2.1")
+    reserve_login_attempt("again@example.com", "192.0.2.1")  # the freed slot
+    with pytest.raises(HTTPException):
+        reserve_login_attempt("more@example.com", "192.0.2.1")
+
+
+def test_release_ip_slot_ignores_unknown():
+    release_ip_slot(None)
+    release_ip_slot("192.0.2.9")
+    assert not _ip_store
 
 
 def test_reset_attempts_leaves_ip_bucket():
-    for _ in range(IP_MAX_ATTEMPTS):
-        record_ip_attempt("192.0.2.1")
+    reserve_login_attempt("user@example.com", "192.0.2.1")
     reset_attempts("user@example.com")
-    with pytest.raises(HTTPException):
-        check_rate_limit_for_ip("192.0.2.1")
+    assert "user@example.com" not in _store
+    assert len(_ip_store["192.0.2.1"].timestamps) == 1
 
 
 def test_reset_store_clears_ip_bucket():
-    record_ip_attempt("192.0.2.1")
+    reserve_login_attempt("user@example.com", "192.0.2.1")
     _reset_store()
-    assert not _ip_store
+    assert not _ip_store and not _store
 
 
 def test_email_limit_follows_settings(monkeypatch):
     monkeypatch.setattr(settings, "login_max_attempts", 2)
-    record_attempt("cfg@example.com")
-    check_rate_limit_for_email("cfg@example.com")  # 1 < 2, should not raise
-    record_attempt("cfg@example.com")
+    reserve_login_attempt("cfg@example.com", None)
+    reserve_login_attempt("cfg@example.com", None)
     with pytest.raises(HTTPException):
-        check_rate_limit_for_email("cfg@example.com")
+        reserve_login_attempt("cfg@example.com", None)
 
 
-def test_ip_attempts_age_out_of_window():
-    base = 1000.0
-    with patch("backend.utils.rate_limit.time.monotonic", return_value=base):
-        for _ in range(IP_MAX_ATTEMPTS - 1):
-            record_ip_attempt("192.0.2.1")
-    with patch("backend.utils.rate_limit.time.monotonic", return_value=base + WINDOW_SECONDS + 1):
-        record_ip_attempt("192.0.2.1")
-        check_rate_limit_for_ip("192.0.2.1")  # old attempts expired, should not raise
+def test_reserved_attempts_age_out_of_window():
+    clock = _Clock()
+    with patch("backend.utils.rate_limit.time.monotonic", clock):
+        for _ in range(MAX_ATTEMPTS - 1):
+            reserve_login_attempt("user@example.com", None)
+        clock.now += WINDOW_SECONDS + 1
+        for _ in range(MAX_ATTEMPTS):
+            reserve_login_attempt("user@example.com", None)  # old ones expired
+
+
+# -- Concurrency (B1) -------------------------------------------------
+
+def _hammer(n_threads, make_email, ip="192.0.2.1"):
+    """Run n_threads concurrent logins with a slow fake authenticate.
+
+    Returns (reached_authenticate, rejected_with_429).
+    """
+    barrier = threading.Barrier(n_threads)
+    guard = threading.Lock()
+    counts = {"auth": 0, "429": 0}
+
+    def worker(i):
+        barrier.wait()
+        try:
+            reserve_login_attempt(make_email(i), ip)
+        except HTTPException as exc:
+            assert exc.status_code == 429
+            with guard:
+                counts["429"] += 1
+            return
+        with guard:
+            counts["auth"] += 1
+        time.sleep(0.05)  # slow bcrypt; the GIL is released here
+
+    threads = [threading.Thread(target=worker, args=(i,)) for i in range(n_threads)]
+    for th in threads:
+        th.start()
+    for th in threads:
+        th.join()
+    return counts["auth"], counts["429"]
+
+
+def test_concurrent_guesses_same_email_capped():
+    reached, rejected = _hammer(40, lambda i: "victim@example.com")
+    assert reached == MAX_ATTEMPTS
+    assert rejected == 40 - MAX_ATTEMPTS
+
+
+def test_concurrent_guesses_across_emails_capped_by_ip(monkeypatch):
+    monkeypatch.setattr(settings, "login_ip_max_attempts", 3)
+    reached, rejected = _hammer(40, lambda i: f"user{i}@example.com")
+    assert reached == 3
+    assert rejected == 37
+
+
+# -- Escalation memory (S1) -------------------------------------------
+
+def _lock_out(email, clock, expected_retry_after):
+    for _ in range(MAX_ATTEMPTS):
+        reserve_login_attempt(email, None)
+    with pytest.raises(HTTPException) as exc_info:
+        reserve_login_attempt(email, None)
+    assert exc_info.value.headers["Retry-After"] == str(expected_retry_after)
+
+
+def test_escalation_survives_cleanup_between_lockouts():
+    clock = _Clock(1000.0)
+    with patch("backend.utils.rate_limit.time.monotonic", clock):
+        _lock_out("user@example.com", clock, LOCKOUT_SECONDS + 1)
+        clock.now += LOCKOUT_SECONDS + 100  # lockout over, cleanup is due
+        reserve_login_attempt("someone-else@example.com", None)  # runs cleanup
+        rec = _store["user@example.com"]
+        assert rec.escalation_count == 1  # kept, not dropped
+        _lock_out("user@example.com", clock, LOCKOUT_SECONDS * 2 + 1)
+
+
+def test_escalation_decays_after_decay_period():
+    clock = _Clock(1000.0)
+    with patch("backend.utils.rate_limit.time.monotonic", clock):
+        _lock_out("user@example.com", clock, LOCKOUT_SECONDS + 1)
+        clock.now += LOCKOUT_SECONDS + ESCALATION_DECAY_SECONDS + 10
+        reserve_login_attempt("someone-else@example.com", None)  # runs cleanup
+        assert "user@example.com" not in _store
+        _lock_out("user@example.com", clock, LOCKOUT_SECONDS + 1)  # back to base
+
+
+def test_escalation_decay_is_configurable(monkeypatch):
+    monkeypatch.setattr(settings, "login_escalation_decay_seconds", 60)
+    clock = _Clock(1000.0)
+    with patch("backend.utils.rate_limit.time.monotonic", clock):
+        _lock_out("user@example.com", clock, LOCKOUT_SECONDS + 1)
+        clock.now += LOCKOUT_SECONDS + 100
+        reserve_login_attempt("someone-else@example.com", None)
+        assert "user@example.com" not in _store
+
+
+# -- Fail-closed flag, escalation cap, lockout signal -----------------
+
+import logging  # noqa: E402
+
+from backend.config import _get_flag_default_on  # noqa: E402
+from backend.utils.rate_limit import MAX_ESCALATION as DEFAULT_MAX_ESCALATION  # noqa: E402
+from backend.utils.rate_limit import LoginRateLimited  # noqa: E402
+
+
+@pytest.mark.parametrize("value", ["on", "enabled", "True!", "yes", "1", "true", "TRUE", "", "garbage"])
+def test_flag_fails_closed_to_enabled(monkeypatch, value):
+    monkeypatch.setenv("LOGIN_RATE_LIMIT_ENABLED", value)
+    assert _get_flag_default_on("LOGIN_RATE_LIMIT_ENABLED") is True
+
+
+@pytest.mark.parametrize("value", ["false", "0", "no", "off", "OFF", " False "])
+def test_flag_only_explicit_off_disables(monkeypatch, value):
+    monkeypatch.setenv("LOGIN_RATE_LIMIT_ENABLED", value)
+    assert _get_flag_default_on("LOGIN_RATE_LIMIT_ENABLED") is False
+
+
+def test_flag_unset_is_enabled(monkeypatch):
+    monkeypatch.delenv("LOGIN_RATE_LIMIT_ENABLED", raising=False)
+    assert _get_flag_default_on("LOGIN_RATE_LIMIT_ENABLED") is True
+
+
+def test_flag_unrecognized_value_warns(monkeypatch, caplog):
+    monkeypatch.setenv("LOGIN_RATE_LIMIT_ENABLED", "dissabled")
+    with caplog.at_level(logging.WARNING):
+        assert _get_flag_default_on("LOGIN_RATE_LIMIT_ENABLED") is True
+    assert "LOGIN_RATE_LIMIT_ENABLED" in caplog.text
+
+
+def test_max_escalation_default_and_cap():
+    """Default cap: 15, 30, 60 minutes, then it stays at 60 (not 4 hours)."""
+    assert settings.login_max_escalation == DEFAULT_MAX_ESCALATION == 2
+    clock = _Clock(1000.0)
+    with patch("backend.utils.rate_limit.time.monotonic", clock):
+        for expected in (900, 1800, 3600, 3600, 3600):
+            _lock_out("user@example.com", clock, expected + 1)
+            clock.now += expected + 1
+
+
+def test_max_escalation_zero_means_flat(monkeypatch):
+    monkeypatch.setattr(settings, "login_max_escalation", 0)
+    clock = _Clock(1000.0)
+    with patch("backend.utils.rate_limit.time.monotonic", clock):
+        for _ in range(3):
+            _lock_out("user@example.com", clock, LOCKOUT_SECONDS + 1)
+            clock.now += LOCKOUT_SECONDS + 1
+
+
+def test_lockout_exception_marks_only_the_first_request_as_new():
+    for _ in range(MAX_ATTEMPTS):
+        reserve_login_attempt("user@example.com", "192.0.2.1")
+    with pytest.raises(LoginRateLimited) as first:
+        reserve_login_attempt("user@example.com", "192.0.2.1")
+    with pytest.raises(LoginRateLimited) as again:
+        reserve_login_attempt("user@example.com", "192.0.2.1")
+    assert first.value.new_lockout is True and first.value.bucket == "email"
+    assert again.value.new_lockout is False
+    assert first.value.status_code == 429
+
+
+def test_ip_lockout_exception_reports_ip_bucket(monkeypatch):
+    monkeypatch.setattr(settings, "login_ip_max_attempts", 2)
+    for i in range(2):
+        reserve_login_attempt(f"u{i}@example.com", "192.0.2.1")
+    with pytest.raises(LoginRateLimited) as exc_info:
+        reserve_login_attempt("u9@example.com", "192.0.2.1")
+    assert exc_info.value.bucket == "ip" and exc_info.value.new_lockout is True
+
+
+def test_concurrent_burst_of_150_cannot_exceed_ip_limit():
+    """Lookout's burst: 150 parallel guesses across emails, default IP limit 20."""
+    reached, rejected = _hammer(150, lambda i: f"user{i}@example.com")
+    assert reached == IP_MAX_ATTEMPTS == 20
+    assert rejected == 130

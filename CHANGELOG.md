@@ -9,7 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
-- Login now throttles failed attempts: after 5 failures per email in 5 minutes, or 20 per client IP, POST /api/auth/login returns 429 with Retry-After and escalating lockouts. Previously check_rate_limit_for_email existed but login() never called it. Tunable with LOGIN_RATE_LIMIT_ENABLED, LOGIN_MAX_ATTEMPTS, LOGIN_WINDOW_SECONDS, LOGIN_LOCKOUT_SECONDS and LOGIN_IP_MAX_ATTEMPTS (0 disables the IP bucket). Only failures count; a success clears the email bucket but not the IP bucket.
+- Login now throttles failed attempts: after 5 failures per email in 5 minutes, or 20 per client IP, POST /api/auth/login returns 429 with Retry-After. Lockouts last 15 minutes and double on repeat, capped by LOGIN_MAX_ESCALATION (default 2: 15, 30, 60 minutes), and repeat lockouts are remembered for 24 hours (LOGIN_ESCALATION_DECAY_SECONDS). Attempts are reserved atomically before the password check, so parallel guesses cannot exceed the limit. A success clears the email bucket and gives back its one IP slot but does not clear the IP bucket. Each lockout is written to the audit log (auth.login_locked) and logged without the email or password, and an admin password reset clears that user's lockout. LOGIN_RATE_LIMIT_ENABLED fails closed: only false, 0, no or off disable it. Also tunable with LOGIN_MAX_ATTEMPTS, LOGIN_WINDOW_SECONDS, LOGIN_LOCKOUT_SECONDS and LOGIN_IP_MAX_ATTEMPTS (0 disables the IP bucket). The run config pins --forwarded-allow-ips 127.0.0.1. See docs/login-rate-limiting.md.
+
+### Fixed
+
+- Login for an unknown email now does the same bcrypt work as a known one (no timing oracle), and a password over 72 bytes is a counted failed login instead of a 500 with bcrypt 5.
 
 ## [2.3.1] - 2026-11-21
 
