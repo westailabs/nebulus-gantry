@@ -290,6 +290,46 @@ class TestContainerBinds:
         assert "GANTRY_API_PROXY" in text
 
 
+# ── Sample proxy configs ─────────────────────────────────────────────────────
+
+
+class TestTlsSamples:
+    nginx = (REPO_ROOT / "deploy" / "tls" / "nginx-gantry.conf.sample").read_text()
+    caddy = (REPO_ROOT / "deploy" / "tls" / "Caddyfile.sample").read_text()
+
+    def test_nginx_body_limit_covers_uploads(self):
+        assert "client_max_body_size 12m;" in self.nginx
+
+    def test_nginx_routes_api_straight_to_backend_port(self):
+        assert "location /api/" in self.nginx
+        assert "proxy_pass http://127.0.0.1:8003;" in self.nginx
+        assert "location = /health" not in self.nginx
+
+    def test_nginx_overwrites_forwarded_for(self):
+        assert "proxy_set_header X-Forwarded-For $remote_addr;" in self.nginx
+        assert "$proxy_add_x_forwarded_for" not in self.nginx
+        assert "proxy_set_header X-Real-IP $remote_addr;" in self.nginx
+
+    def test_nginx_tls_settings(self):
+        assert "ssl_session_tickets off;" in self.nginx
+        assert "ssl_session_cache   shared:SSL:10m;" in self.nginx
+        assert "ssl_ciphers" in self.nginx and "GCM" in self.nginx and "CHACHA20-POLY1305" in self.nginx
+        assert "HIGH:!aNULL" not in self.nginx and "CBC" not in self.nginx
+        assert "server_tokens off;" in self.nginx
+
+    def test_samples_start_hsts_low_and_add_headers(self):
+        for text in (self.nginx, self.caddy):
+            assert "max-age=300" in text
+            assert "31536000" not in text.split("ramp")[0]
+            assert "Referrer-Policy" in text
+            assert "frame-ancestors 'self'" in text
+
+    def test_caddy_health_route_is_not_stale(self):
+        assert "handle /health" not in self.caddy
+        assert "127.0.0.1:8003" in self.caddy
+        assert "trusted_proxies" not in self.caddy.replace("Do not add trusted_proxies", "")
+
+
 # ── Session cookie Secure flag ───────────────────────────────────────────────
 
 

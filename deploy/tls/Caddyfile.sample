@@ -1,39 +1,46 @@
 # SAMPLE ONLY. Not applied by anything in this repo. See docs/tls-front.md.
 #
-# Caddy terminates TLS and proxies to Gantry, which listens on loopback only
-# (BIND_HOST=127.0.0.1). Replace the site name with the real origin.
+# Caddy terminates TLS and proxies to Gantry, which listens on loopback only.
+# Replace the site name and (if different) the upstream ports.
+#   - Backend: 127.0.0.1:8003 is the port the Nebulus service uses; a dev checkout uses 8000.
+#   - Frontend: 127.0.0.1:3000 is the Vite dev server. In production use `root` + `file_server` for a static build.
 #   - Public DNS name: Caddy gets a certificate automatically.
 #   - LAN-only name: uncomment `tls internal` (Caddy's local CA) and trust that CA on the clients.
+#   - On a LAN host, add `bind <lan address>` so it does not listen on every interface.
+#
+# /api/* goes straight to the backend, never through Vite (the backend must see the real client address).
+# Caddy's reverse_proxy sets X-Forwarded-For/Proto itself and ignores client-sent X-Forwarded-* by default.
+# Do not add trusted_proxies.
 #
 # Matching Gantry settings:
+#   BIND_HOST=127.0.0.1   (uvicorn started with --host 127.0.0.1; BIND_HOST only applies to python -m backend)
 #   HTTPS_ENABLED=true
 #   CORS_ORIGINS=https://gantry.example.com
+#   uvicorn flags: --proxy-headers --forwarded-allow-ips 127.0.0.1 (never '*'), one worker
 
 gantry.example.com {
 	# tls internal
 
-	encode zstd gzip
-
 	header {
-		Strict-Transport-Security "max-age=31536000"
+		# HSTS: start at 300 seconds and ramp (1 day, 1 week, then 1 year) once traffic is clean.
+		Strict-Transport-Security "max-age=300"
 		X-Content-Type-Options "nosniff"
 		X-Frame-Options "SAMEORIGIN"
+		Referrer-Policy "strict-origin-when-cross-origin"
+		Content-Security-Policy "frame-ancestors 'self'"
 	}
 
-	# API (path is preserved: backend routes start with /api). flush_interval -1 keeps SSE streaming.
+	# API (path is preserved: backend routes start with /api, including /api/health).
+	# No `encode` here: compression can buffer SSE. flush_interval -1 keeps streaming.
 	handle /api/* {
-		reverse_proxy 127.0.0.1:8000 {
+		reverse_proxy 127.0.0.1:8003 {
 			flush_interval -1
 		}
 	}
 
-	# /health for monitors.
-	handle /health {
-		reverse_proxy 127.0.0.1:8000
-	}
-
 	# Frontend.
 	handle {
+		encode zstd gzip
 		reverse_proxy 127.0.0.1:3000
 	}
 }

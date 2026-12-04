@@ -1,11 +1,29 @@
 # SAMPLE ONLY. Not applied by anything in this repo. See docs/tls-front.md.
 #
-# nginx terminates TLS and proxies to Gantry, which listens on loopback only
-# (BIND_HOST=127.0.0.1). Replace the server name and certificate paths.
+# nginx terminates TLS and proxies to Gantry, which listens on loopback only.
+# Replace the server name, certificate paths and (if different) the upstream ports.
+#   - Backend: 127.0.0.1:8003 is the port the Nebulus service uses; a dev checkout uses 8000.
+#   - Frontend: 127.0.0.1:3000 is the Vite dev server. In production serve a static build instead
+#     (root + try_files) and drop the frontend proxy.
+# /api/ goes straight to the backend. Never route the API through Vite: the backend would then see
+# Vite's address instead of the client's, and the per-IP login limiter would share one bucket.
 #
 # Matching Gantry settings:
+#   BIND_HOST=127.0.0.1   (uvicorn started with --host 127.0.0.1; BIND_HOST only applies to python -m backend)
 #   HTTPS_ENABLED=true
 #   CORS_ORIGINS=https://gantry.example.com
+#   uvicorn flags: --proxy-headers --forwarded-allow-ips 127.0.0.1 (never '*'), one worker
+#
+# Certificate key: owner root (or the proxy user), mode 0600, directory 0750, never in the repo or a
+# world-readable path.
+
+server_tokens off;
+
+# Proper upgrade handling for the frontend (Vite HMR) without disabling keep-alive on every request.
+map $http_upgrade $connection_upgrade {
+    default upgrade;
+    ''      close;
+}
 
 server {
     listen 80;
@@ -15,6 +33,8 @@ server {
 }
 
 server {
+    # On a LAN host prefer binding to the LAN address (listen 192.0.2.10:443 ssl;) and drop the IPv6 line
+    # unless the firewall covers it.
     listen 443 ssl;
     listen [::]:443 ssl;
     http2 on;
@@ -22,20 +42,35 @@ server {
 
     ssl_certificate     /etc/ssl/gantry/fullchain.pem;
     ssl_certificate_key /etc/ssl/gantry/privkey.pem;
-    ssl_protocols       TLSv1.2 TLSv1.3;
-    ssl_prefer_server_ciphers off;
 
-    add_header Strict-Transport-Security "max-age=31536000" always;
+    # Mozilla "intermediate" (AEAD only; no DHE so no dhparam file is needed).
+    ssl_protocols       TLSv1.2 TLSv1.3;
+    ssl_ciphers         ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305;
+    ssl_prefer_server_ciphers off;
+    ssl_session_timeout 1d;
+    ssl_session_cache   shared:SSL:10m;
+    ssl_session_tickets off;
+    # OCSP stapling only applies to a public-CA certificate. Not for mkcert, an internal CA or Tailscale certs.
+
+    # HSTS: start at 300 seconds and ramp (1 day, 1 week, then 1 year) once traffic is clean.
+    # Browsers ignore HSTS for IP-literal hosts, so use a name.
+    add_header Strict-Transport-Security "max-age=300" always;
     add_header X-Content-Type-Options "nosniff" always;
     add_header X-Frame-Options "SAMEORIGIN" always;
+    add_header Referrer-Policy "strict-origin-when-cross-origin" always;
+    add_header Content-Security-Policy "frame-ancestors 'self'" always;
 
-    # API. No URI part on proxy_pass, so the /api prefix is preserved.
+    # API. No URI part on proxy_pass, so the /api prefix is preserved. This also covers /api/health.
     location /api/ {
-        proxy_pass http://127.0.0.1:8000;
+        # Gantry's document limit is 10 MB; nginx's default is 1 MB.
+        client_max_body_size 12m;
+
+        proxy_pass http://127.0.0.1:8003;
         proxy_http_version 1.1;
         proxy_set_header Host $host;
         proxy_set_header X-Real-IP $remote_addr;
-        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        # Overwrite, never append: nginx is the only hop, so a client-sent value must not pass through.
+        proxy_set_header X-Forwarded-For $remote_addr;
         proxy_set_header X-Forwarded-Proto $scheme;
 
         # SSE streaming.
@@ -44,17 +79,15 @@ server {
         proxy_read_timeout 300s;
     }
 
-    location = /health {
-        proxy_pass http://127.0.0.1:8000;
-    }
-
-    # Frontend (Vite dev server or a static build behind it).
+    # Frontend (Vite dev server, or replace with a static root).
     location / {
         proxy_pass http://127.0.0.1:3000;
         proxy_http_version 1.1;
         proxy_set_header Host $host;
         proxy_set_header Upgrade $http_upgrade;
-        proxy_set_header Connection "upgrade";
+        proxy_set_header Connection $connection_upgrade;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $remote_addr;
         proxy_set_header X-Forwarded-Proto $scheme;
     }
 }
