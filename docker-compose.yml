@@ -35,8 +35,9 @@ services:
       - ../nebulus-core/src:/core:ro
       - ../nebulus-atom:/atom:ro
       - ${HOME}/.atom:/root/.atom:ro
-    command: uvicorn backend.main:app --host ${BIND_HOST:-127.0.0.1} --port 8000 --reload
+    command: uvicorn backend.main:app --host ${BIND_HOST:-127.0.0.1} --port 8000 --proxy-headers --forwarded-allow-ips 127.0.0.1 --reload
 
+  # Dev only (Vite + --reload). Production: serve a static frontend build behind the TLS proxy.
   frontend:
     build: ./frontend
     restart: unless-stopped
@@ -44,6 +45,10 @@ services:
       - "127.0.0.1:3002:3000"
     environment:
       - VITE_API_URL=
+      # The backend is network_mode: host and binds BIND_HOST. A bridge-network container cannot reach a
+      # backend bound to 127.0.0.1. Either run Vite on the host with GANTRY_API_PROXY=http://127.0.0.1:8000,
+      # or set BIND_HOST to the docker bridge gateway address (default below) for this dev stack only.
+      - GANTRY_API_PROXY=${GANTRY_API_PROXY:-http://172.17.0.1:8000}
     volumes:
       - ./frontend:/app
       - /app/node_modules

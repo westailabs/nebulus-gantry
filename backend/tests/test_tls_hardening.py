@@ -217,7 +217,22 @@ class TestBindHost:
         monkeypatch.delenv("GANTRY_PORT", raising=False)
         entry.main()
         assert calls["args"] == ("backend.main:app",)
-        assert calls["kwargs"] == {"host": "127.0.0.1", "port": 8000}
+        assert calls["kwargs"] == {
+            "host": "127.0.0.1",
+            "port": 8000,
+            "proxy_headers": True,
+            "forwarded_allow_ips": "127.0.0.1,::1",
+        }
+
+    def test_module_entrypoint_ignores_forwarded_allow_ips_env(self, monkeypatch):
+        from backend import __main__ as entry
+
+        calls = {}
+        monkeypatch.setattr(entry.uvicorn, "run", lambda *a, **kw: calls.update(kwargs=kw))
+        monkeypatch.setenv("FORWARDED_ALLOW_IPS", "*")
+        entry.main()
+        assert calls["kwargs"]["forwarded_allow_ips"] == "127.0.0.1,::1"
+        assert "*" not in calls["kwargs"]["forwarded_allow_ips"]
 
     def test_module_entrypoint_port_is_configurable(self, monkeypatch):
         from backend import __main__ as entry
@@ -252,6 +267,27 @@ class TestTransportWarnings:
         text = " ".join(r.getMessage() for r in caplog.records)
         assert "not loopback" in text
         assert "HTTPS_ENABLED is false" not in text
+
+
+# ── Dockerfile / compose do not bind wide by default ─────────────────────────
+
+
+class TestContainerBinds:
+    def test_backend_dockerfile_does_not_hardcode_all_interfaces(self):
+        text = (REPO_ROOT / "backend" / "Dockerfile").read_text()
+        cmd = [line for line in text.splitlines() if line.startswith("CMD")][0]
+        assert "0.0.0.0" not in cmd
+        assert "BIND_HOST:-127.0.0.1" in cmd
+        assert "--forwarded-allow-ips 127.0.0.1" in cmd
+        assert "forwarded-allow-ips *" not in cmd
+
+    def test_compose_backend_and_frontend_stay_on_loopback(self):
+        text = (REPO_ROOT / "docker-compose.yml").read_text()
+        assert "--host 0.0.0.0 --port 8000" not in text
+        assert "--host ${BIND_HOST:-127.0.0.1} --port 8000" in text
+        assert "--forwarded-allow-ips 127.0.0.1" in text
+        assert '"127.0.0.1:3002:3000"' in text
+        assert "GANTRY_API_PROXY" in text
 
 
 # ── Session cookie Secure flag ───────────────────────────────────────────────
