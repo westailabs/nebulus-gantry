@@ -8,7 +8,11 @@ Returns empty results when neither is available.
 import logging
 from typing import Generator, Optional
 
-from backend.services.docker_service import DockerService
+from backend.services.docker_service import (
+    DockerService,
+    ServiceAccessDenied,
+    is_protected_name,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -48,6 +52,21 @@ class ServiceManager:
         return False
 
     @property
+    def unavailable_reason(self) -> Optional[str]:
+        """Why Docker management is off (for example, no explicit Docker host), if it is."""
+        return self._docker.unavailable_reason
+
+    def authorize(self, name: str) -> None:
+        """Raise ServiceAccessDenied unless ``name`` is one of Gantry's own services.
+
+        Call before any restart or log request so denials surface as a clean 403.
+        """
+        if is_protected_name(name):
+            raise ServiceAccessDenied("Service is not permitted")
+        if self._docker.available:
+            self._docker.authorize(name)
+
+    @property
     def backend_type(self) -> str:
         """Return 'docker', 'adapter', or 'none'."""
         if self._docker.available:
@@ -82,7 +101,9 @@ class ServiceManager:
         return []
 
     def restart_service(self, name: str) -> bool:
-        """Restart a service by name."""
+        """Restart a service by name (raises ServiceAccessDenied for non-Gantry services)."""
+        if is_protected_name(name):
+            raise ServiceAccessDenied("Service is not permitted")
         if self._docker.available:
             return self._docker.restart_service(name)
         if self._adapter is not None:
@@ -95,7 +116,9 @@ class ServiceManager:
     def stream_logs(
         self, name: str, tail: int = 100
     ) -> Generator[str, None, None]:
-        """Stream log lines from a service."""
+        """Stream log lines from a service (raises ServiceAccessDenied for non-Gantry services)."""
+        if is_protected_name(name):
+            raise ServiceAccessDenied("Service is not permitted")
         if self._docker.available:
             yield from self._docker.stream_logs(name, tail=tail)
             return

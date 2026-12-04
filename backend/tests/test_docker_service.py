@@ -1,256 +1,361 @@
-"""Tests for DockerService with mocked Docker client."""
+"""Tests for DockerService: explicit connection and Gantry-only container access.
+
+The Docker client is mocked everywhere. Nothing here talks to a real Docker daemon.
+"""
 
 from unittest.mock import MagicMock, patch
 
-from backend.services.docker_service import DockerService
+import docker
+import pytest
+
+from backend.services.docker_service import (
+    COMPOSE_PROJECT_LABEL,
+    DockerNotConfigured,
+    DockerService,
+    ServiceAccessDenied,
+    create_docker_client,
+    is_protected_name,
+)
+
+OWN = "nebulus-gantry-backend-1"
+HOST = "unix:///tmp/test-docker.sock"
+CREATE = "backend.services.docker_service.create_docker_client"
 
 
 # ── Helpers ──────────────────────────────────────────────────────────────────
 
 
-def _make_container(name: str, status: str = "running", short_id: str = "abc123"):
-    """Create a mock container object."""
+def _make_container(
+    name: str,
+    status: str = "running",
+    short_id: str = "abc123",
+    project: str | None = "nebulus-gantry",
+):
+    """Create a mock container object with a compose project label."""
     c = MagicMock()
     c.name = name
     c.status = status
     c.short_id = short_id
+    c.labels = {COMPOSE_PROJECT_LABEL: project} if project else {}
     return c
 
 
-# ── DockerService.__init__ ───────────────────────────────────────────────────
+def _service(client=None, **kwargs):
+    """DockerService wired to a mock client and an explicit policy."""
+    kwargs.setdefault("allowed_containers", [])
+    kwargs.setdefault("allowed_projects", ["nebulus-gantry"])
+    with patch(CREATE, return_value=client or MagicMock()):
+        return DockerService(**kwargs)
 
 
-class TestDockerServiceInit:
-    """Test DockerService initialization and availability."""
+# ── Explicit client configuration ────────────────────────────────────────────
+
+
+class TestExplicitClient:
+    """The Docker connection is explicit: no from_env(), no CLI-context fallback."""
+
+    @patch("backend.services.docker_service.docker.DockerClient")
+    def test_uses_explicit_base_url(self, mock_client_cls):
+        create_docker_client(HOST)
+        mock_client_cls.assert_called_once_with(base_url=HOST)
 
     @patch("backend.services.docker_service.docker.from_env")
-    def test_available_when_docker_running(self, mock_from_env):
-        """DockerService.available should be True when docker.from_env succeeds."""
-        mock_from_env.return_value = MagicMock()
-        svc = DockerService()
+    @patch("backend.services.docker_service.docker.DockerClient")
+    def test_never_calls_from_env(self, mock_client_cls, mock_from_env):
+        create_docker_client(HOST)
+        mock_from_env.assert_not_called()
+
+    @patch("backend.services.docker_service.docker.from_env")
+    @patch("backend.services.docker_service.docker.DockerClient")
+    def test_unset_host_fails_clearly_without_connecting(self, mock_client_cls, mock_from_env):
+        with pytest.raises(DockerNotConfigured) as exc:
+            create_docker_client("")
+        assert "GANTRY_DOCKER_HOST" in str(exc.value)
+        mock_client_cls.assert_not_called()
+        mock_from_env.assert_not_called()
+
+    @patch("backend.services.docker_service.docker.DockerClient")
+    def test_host_without_scheme_is_rejected(self, mock_client_cls):
+        with pytest.raises(DockerNotConfigured):
+            create_docker_client("/var/run/docker.sock")
+        mock_client_cls.assert_not_called()
+
+    @patch("backend.services.docker_service.settings")
+    @patch("backend.services.docker_service.docker.DockerClient")
+    def test_default_host_comes_from_settings(self, mock_client_cls, mock_settings):
+        mock_settings.docker_host = HOST
+        create_docker_client()
+        mock_client_cls.assert_called_once_with(base_url=HOST)
+
+    @patch("backend.services.docker_service.docker.DockerClient")
+    def test_service_available_with_explicit_host(self, mock_client_cls):
+        svc = DockerService(docker_host=HOST, allowed_containers=[], allowed_projects=[])
         assert svc.available is True
-        assert svc.client is not None
+        mock_client_cls.assert_called_once_with(base_url=HOST)
 
-    @patch("backend.services.docker_service.docker.from_env")
-    def test_unavailable_when_docker_not_running(self, mock_from_env):
-        """DockerService.available should be False when docker.from_env raises."""
-        mock_from_env.side_effect = Exception("Docker not found")
+    @patch("backend.services.docker_service.docker.DockerClient")
+    def test_service_disabled_with_reason_when_host_unset(self, mock_client_cls):
+        svc = DockerService(docker_host="", allowed_containers=[], allowed_projects=[])
+        assert svc.available is False
+        assert svc.client is None
+        assert "GANTRY_DOCKER_HOST" in svc.unavailable_reason
+        mock_client_cls.assert_not_called()
+
+    @patch(CREATE)
+    def test_unavailable_when_docker_not_running(self, mock_create):
+        mock_create.side_effect = Exception("Docker not found")
         svc = DockerService()
         assert svc.available is False
         assert svc.client is None
+
+
+# ── Access policy ────────────────────────────────────────────────────────────
+
+
+class TestProtectedNames:
+    @pytest.mark.parametrize(
+        "name", ["shared-neo4j", "shared-rag", "SHARED-neo4j", "/shared-rag", "shared-anything"]
+    )
+    def test_shared_names_are_protected(self, name):
+        assert is_protected_name(name) is True
+
+    @pytest.mark.parametrize("name", [OWN, "gantry-backend", "nebulus-shared", "unshared-x"])
+    def test_other_names_are_not_protected(self, name):
+        assert is_protected_name(name) is False
+
+
+class TestAuthorize:
+    def test_allowed_by_compose_project_label(self):
+        client = MagicMock()
+        container = _make_container(OWN)
+        client.containers.get.return_value = container
+        assert _service(client).authorize(OWN) is container
+
+    def test_allowed_by_explicit_name(self):
+        client = MagicMock()
+        container = _make_container("gantry-extra", project=None)
+        client.containers.get.return_value = container
+        svc = _service(client, allowed_containers=["gantry-extra"], allowed_projects=[])
+        assert svc.authorize("gantry-extra") is container
+
+    @pytest.mark.parametrize("name", ["shared-neo4j", "shared-rag"])
+    def test_shared_containers_are_denied_without_touching_docker(self, name):
+        client = MagicMock()
+        with pytest.raises(ServiceAccessDenied):
+            _service(client).authorize(name)
+        client.containers.get.assert_not_called()
+        client.containers.list.assert_not_called()
+
+    def test_shared_is_denied_even_when_allowlisted(self):
+        client = MagicMock()
+        svc = _service(client, allowed_containers=["shared-neo4j"])
+        with pytest.raises(ServiceAccessDenied):
+            svc.authorize("shared-neo4j")
+        client.containers.get.assert_not_called()
+
+    def test_shared_is_denied_even_with_gantry_project_label(self):
+        client = MagicMock()
+        client.containers.get.return_value = _make_container("shared-neo4j")
+        # A name check that only trusted the label would let this through.
+        with pytest.raises(ServiceAccessDenied):
+            _service(client).authorize("shared-neo4j")
+
+    def test_unknown_name_is_denied(self):
+        client = MagicMock()
+        client.containers.get.return_value = _make_container("postgres-db", project="other")
+        with pytest.raises(ServiceAccessDenied):
+            _service(client).authorize("postgres-db")
+
+    def test_unknown_name_not_found_is_denied(self):
+        client = MagicMock()
+        client.containers.get.side_effect = docker.errors.NotFound("nope")
+        with pytest.raises(ServiceAccessDenied):
+            _service(client).authorize("whatever")
+
+    def test_denied_with_no_policy_configured(self):
+        client = MagicMock()
+        svc = _service(client, allowed_containers=[], allowed_projects=[])
+        with pytest.raises(ServiceAccessDenied):
+            svc.authorize(OWN)
+        client.containers.get.assert_not_called()
+
+    def test_id_lookup_is_denied(self):
+        """containers.get() accepts IDs; a hex ID that resolves to a shared container is denied."""
+        client = MagicMock()
+        client.containers.get.return_value = _make_container("shared-neo4j", short_id="deadbeef")
+        with pytest.raises(ServiceAccessDenied):
+            _service(client).authorize("deadbeef")
+
+    @pytest.mark.parametrize(
+        "name", ["", "../etc", "a b", "name;rm", ".*", "shared-neo4j\n", "x" * 200, None, 123]
+    )
+    def test_malformed_names_are_denied(self, name):
+        client = MagicMock()
+        with pytest.raises(ServiceAccessDenied):
+            _service(client).authorize(name)
+        client.containers.get.assert_not_called()
+
+    def test_explicit_name_not_found_returns_none(self):
+        client = MagicMock()
+        client.containers.get.side_effect = docker.errors.NotFound("gone")
+        svc = _service(client, allowed_containers=["gantry-extra"], allowed_projects=[])
+        assert svc.authorize("gantry-extra") is None
+
+    def test_inspect_error_fails_closed(self):
+        client = MagicMock()
+        client.containers.get.side_effect = Exception("daemon error")
+        assert _service(client).authorize(OWN) is None
 
 
 # ── list_services ────────────────────────────────────────────────────────────
 
 
 class TestListServices:
-    """Test DockerService.list_services with mocked Docker client."""
+    def test_returns_only_gantry_containers(self):
+        client = MagicMock()
+        client.containers.list.return_value = [
+            _make_container(OWN, "running", "abc123"),
+            _make_container("nebulus-gantry-frontend-1", "exited", "def456"),
+            _make_container("shared-neo4j", "running", "ghi789", project="nebulus-gantry"),
+            _make_container("shared-rag", "running", "jkl012", project=None),
+            _make_container("nebulus-chroma", "running", "mno345", project="other"),
+            _make_container("postgres-db", "running", "pqr678", project=None),
+        ]
+        services = _service(client).list_services()
+        assert {s["name"] for s in services} == {OWN, "nebulus-gantry-frontend-1"}
 
-    @patch("backend.services.docker_service.docker.from_env")
-    def test_returns_filtered_containers(self, mock_from_env):
-        """Only containers with nebulus-related names should be returned."""
-        mock_client = MagicMock()
-        mock_from_env.return_value = mock_client
-        mock_client.containers.list.return_value = [
-            _make_container("nebulus-web", "running", "abc123"),
-            _make_container("tabby-server", "running", "def456"),
-            _make_container("chroma-db", "exited", "ghi789"),
-            _make_container("gantry-backend", "running", "jkl012"),
-            _make_container("postgres-db", "running", "mno345"),  # not nebulus-related
-            _make_container("redis-cache", "running", "pqr678"),  # not nebulus-related
+    def test_explicit_names_are_listed(self):
+        client = MagicMock()
+        client.containers.list.return_value = [
+            _make_container("gantry-extra", project=None),
+            _make_container("other", project=None),
+        ]
+        svc = _service(client, allowed_containers=["gantry-extra"], allowed_projects=[])
+        assert [s["name"] for s in svc.list_services()] == ["gantry-extra"]
+
+    def test_returns_correct_fields(self):
+        client = MagicMock()
+        client.containers.list.return_value = [_make_container(OWN, "running", "abc123")]
+        assert _service(client).list_services() == [
+            {"name": OWN, "status": "running", "container_id": "abc123"}
         ]
 
-        svc = DockerService()
-        services = svc.list_services()
+    def test_returns_empty_when_docker_unavailable(self):
+        with patch(CREATE, side_effect=Exception("Docker not found")):
+            assert DockerService().list_services() == []
 
-        assert len(services) == 4
-        names = {s["name"] for s in services}
-        assert names == {"nebulus-web", "tabby-server", "chroma-db", "gantry-backend"}
+    def test_returns_empty_on_list_exception(self):
+        client = MagicMock()
+        client.containers.list.side_effect = Exception("Connection refused")
+        assert _service(client).list_services() == []
 
-    @patch("backend.services.docker_service.docker.from_env")
-    def test_returns_correct_fields(self, mock_from_env):
-        """Each service dict should have name, status, and container_id."""
-        mock_client = MagicMock()
-        mock_from_env.return_value = mock_client
-        mock_client.containers.list.return_value = [
-            _make_container("nebulus-web", "running", "abc123"),
-        ]
-
-        svc = DockerService()
-        services = svc.list_services()
-
-        assert len(services) == 1
-        assert services[0] == {
-            "name": "nebulus-web",
-            "status": "running",
-            "container_id": "abc123",
-        }
-
-    @patch("backend.services.docker_service.docker.from_env")
-    def test_returns_empty_when_docker_unavailable(self, mock_from_env):
-        """list_services should return [] when Docker is unavailable."""
-        mock_from_env.side_effect = Exception("Docker not found")
-        svc = DockerService()
-        services = svc.list_services()
-        assert services == []
-
-    @patch("backend.services.docker_service.docker.from_env")
-    def test_returns_empty_on_list_exception(self, mock_from_env):
-        """list_services should return [] when containers.list raises."""
-        mock_client = MagicMock()
-        mock_from_env.return_value = mock_client
-        mock_client.containers.list.side_effect = Exception("Connection refused")
-
-        svc = DockerService()
-        services = svc.list_services()
-        assert services == []
-
-    @patch("backend.services.docker_service.docker.from_env")
-    def test_returns_empty_when_no_matching_containers(self, mock_from_env):
-        """list_services should return [] when no containers match filter."""
-        mock_client = MagicMock()
-        mock_from_env.return_value = mock_client
-        mock_client.containers.list.return_value = [
-            _make_container("postgres-db", "running", "abc123"),
-            _make_container("redis-cache", "running", "def456"),
-        ]
-
-        svc = DockerService()
-        services = svc.list_services()
-        assert services == []
+    def test_returns_empty_when_nothing_is_allowed(self):
+        client = MagicMock()
+        client.containers.list.return_value = [_make_container("postgres-db", project=None)]
+        assert _service(client).list_services() == []
 
 
 # ── restart_service ──────────────────────────────────────────────────────────
 
 
 class TestRestartService:
-    """Test DockerService.restart_service with mocked Docker client."""
-
-    @patch("backend.services.docker_service.docker.from_env")
-    def test_restart_success(self, mock_from_env):
-        """restart_service should return True and call container.restart()."""
-        mock_client = MagicMock()
-        mock_from_env.return_value = mock_client
-        container = _make_container("nebulus-web")
-        mock_client.containers.list.return_value = [container]
-
-        svc = DockerService()
-        result = svc.restart_service("nebulus-web")
-
-        assert result is True
+    def test_restart_allowed_container(self):
+        client = MagicMock()
+        container = _make_container(OWN)
+        client.containers.get.return_value = container
+        assert _service(client).restart_service(OWN) is True
         container.restart.assert_called_once()
-        mock_client.containers.list.assert_called_once_with(
-            all=True, filters={"name": "nebulus-web"}
-        )
+        client.containers.get.assert_called_once_with(OWN)
 
-    @patch("backend.services.docker_service.docker.from_env")
-    def test_restart_service_not_found(self, mock_from_env):
-        """restart_service should return False when container not found."""
-        mock_client = MagicMock()
-        mock_from_env.return_value = mock_client
-        mock_client.containers.list.return_value = []
+    def test_restart_shared_container_is_denied_and_never_restarted(self):
+        client = MagicMock()
+        container = _make_container("shared-neo4j")
+        client.containers.get.return_value = container
+        with pytest.raises(ServiceAccessDenied):
+            _service(client).restart_service("shared-neo4j")
+        container.restart.assert_not_called()
+        client.containers.list.assert_not_called()
 
-        svc = DockerService()
-        result = svc.restart_service("nonexistent-service")
+    def test_restart_unknown_container_is_denied_and_never_restarted(self):
+        client = MagicMock()
+        container = _make_container("postgres-db", project="other")
+        client.containers.get.return_value = container
+        with pytest.raises(ServiceAccessDenied):
+            _service(client).restart_service("postgres-db")
+        container.restart.assert_not_called()
 
-        assert result is False
+    def test_restart_allowed_but_missing_returns_false(self):
+        client = MagicMock()
+        client.containers.get.side_effect = docker.errors.NotFound("gone")
+        svc = _service(client, allowed_containers=["gantry-extra"])
+        assert svc.restart_service("gantry-extra") is False
 
-    @patch("backend.services.docker_service.docker.from_env")
-    def test_restart_returns_false_when_docker_unavailable(self, mock_from_env):
-        """restart_service should return False when Docker is unavailable."""
-        mock_from_env.side_effect = Exception("Docker not found")
-        svc = DockerService()
-        result = svc.restart_service("nebulus-web")
-        assert result is False
+    def test_restart_returns_false_when_docker_unavailable(self):
+        with patch(CREATE, side_effect=Exception("Docker not found")):
+            assert DockerService().restart_service(OWN) is False
 
-    @patch("backend.services.docker_service.docker.from_env")
-    def test_restart_returns_false_on_exception(self, mock_from_env):
-        """restart_service should return False when restart raises."""
-        mock_client = MagicMock()
-        mock_from_env.return_value = mock_client
-        container = _make_container("nebulus-web")
+    def test_restart_returns_false_on_exception(self):
+        client = MagicMock()
+        container = _make_container(OWN)
         container.restart.side_effect = Exception("Restart failed")
-        mock_client.containers.list.return_value = [container]
-
-        svc = DockerService()
-        result = svc.restart_service("nebulus-web")
-
-        assert result is False
+        client.containers.get.return_value = container
+        assert _service(client).restart_service(OWN) is False
 
 
 # ── stream_logs ─────────────────────────────────────────────────────────────
 
 
 class TestStreamLogs:
-    """Test log streaming from Docker containers."""
-
-    @patch("backend.services.docker_service.docker.from_env")
-    def test_stream_logs_returns_lines(self, mock_from_env):
-        """stream_logs yields log lines from a matching container."""
-        mock_client = MagicMock()
-        mock_from_env.return_value = mock_client
-        mock_container = _make_container("nebulus-gantry-api")
-        mock_container.logs.return_value = [
+    def test_stream_logs_returns_lines(self):
+        client = MagicMock()
+        container = _make_container(OWN)
+        container.logs.return_value = [
             b"2026-02-03 INFO Starting server\n",
             b"2026-02-03 INFO Listening on :8000\n",
         ]
-        mock_client.containers.list.return_value = [mock_container]
-
-        service = DockerService()
-        lines = list(service.stream_logs("nebulus-gantry-api"))
-
+        client.containers.get.return_value = container
+        lines = list(_service(client).stream_logs(OWN))
         assert len(lines) == 2
         assert "Starting server" in lines[0]
-        mock_container.logs.assert_called_once_with(
-            stream=True, follow=True, tail=100, timestamps=True
-        )
+        container.logs.assert_called_once_with(stream=True, follow=True, tail=100, timestamps=True)
 
-    @patch("backend.services.docker_service.docker.from_env")
-    def test_stream_logs_not_found_returns_empty(self, mock_from_env):
-        """stream_logs yields nothing when the container doesn't exist."""
-        mock_client = MagicMock()
-        mock_from_env.return_value = mock_client
-        mock_client.containers.list.return_value = []
+    def test_stream_logs_shared_container_is_denied_and_never_read(self):
+        client = MagicMock()
+        container = _make_container("shared-rag")
+        client.containers.get.return_value = container
+        with pytest.raises(ServiceAccessDenied):
+            list(_service(client).stream_logs("shared-rag"))
+        container.logs.assert_not_called()
 
-        service = DockerService()
-        lines = list(service.stream_logs("nonexistent"))
+    def test_stream_logs_unknown_container_is_denied_and_never_read(self):
+        client = MagicMock()
+        container = _make_container("postgres-db", project="other")
+        client.containers.get.return_value = container
+        with pytest.raises(ServiceAccessDenied):
+            list(_service(client).stream_logs("postgres-db"))
+        container.logs.assert_not_called()
 
-        assert lines == []
+    def test_stream_logs_allowed_but_missing_returns_empty(self):
+        client = MagicMock()
+        client.containers.get.side_effect = docker.errors.NotFound("gone")
+        svc = _service(client, allowed_containers=["gantry-extra"])
+        assert list(svc.stream_logs("gantry-extra")) == []
 
     def test_stream_logs_docker_unavailable(self):
-        """stream_logs yields nothing when Docker is unavailable."""
-        with patch("backend.services.docker_service.docker") as mock:
-            mock.from_env.side_effect = Exception("Docker not available")
-            service = DockerService()
-            lines = list(service.stream_logs("any"))
-            assert lines == []
+        with patch(CREATE, side_effect=Exception("Docker not available")):
+            assert list(DockerService().stream_logs("any")) == []
 
-    @patch("backend.services.docker_service.docker.from_env")
-    def test_stream_logs_custom_tail(self, mock_from_env):
-        """stream_logs respects a custom tail parameter."""
-        mock_client = MagicMock()
-        mock_from_env.return_value = mock_client
-        mock_container = _make_container("nebulus-gantry-api")
-        mock_container.logs.return_value = [b"line\n"]
-        mock_client.containers.list.return_value = [mock_container]
+    def test_stream_logs_custom_tail(self):
+        client = MagicMock()
+        container = _make_container(OWN)
+        container.logs.return_value = [b"line\n"]
+        client.containers.get.return_value = container
+        list(_service(client).stream_logs(OWN, tail=50))
+        container.logs.assert_called_once_with(stream=True, follow=True, tail=50, timestamps=True)
 
-        service = DockerService()
-        list(service.stream_logs("nebulus-gantry-api", tail=50))
-
-        mock_container.logs.assert_called_once_with(
-            stream=True, follow=True, tail=50, timestamps=True
-        )
-
-    @patch("backend.services.docker_service.docker.from_env")
-    def test_stream_logs_handles_exception(self, mock_from_env):
-        """stream_logs yields nothing when logs() raises an exception."""
-        mock_client = MagicMock()
-        mock_from_env.return_value = mock_client
-        mock_container = _make_container("nebulus-gantry-api")
-        mock_container.logs.side_effect = Exception("Connection lost")
-        mock_client.containers.list.return_value = [mock_container]
-
-        service = DockerService()
-        lines = list(service.stream_logs("nebulus-gantry-api"))
-
-        assert lines == []
+    def test_stream_logs_handles_exception(self):
+        client = MagicMock()
+        container = _make_container(OWN)
+        container.logs.side_effect = Exception("Connection lost")
+        client.containers.get.return_value = container
+        assert list(_service(client).stream_logs(OWN)) == []

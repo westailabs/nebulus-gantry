@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+
+- Admin service restart and log routes (and the services list) are limited to Gantry's own containers: an exact-name allowlist or a Docker Compose project label, deny by default with `403`. `shared-*` containers (the shared LTM) are always denied. See `docs/admin-docker-access.md`.
+- The Docker connection is now explicit (`GANTRY_DOCKER_HOST` or `DOCKER_HOST`) and no longer falls back to the Docker CLI context. If neither is set, Docker management is disabled with a clear error, so set one before redeploying.
+- `docker` is pinned to `>=7.0.0,<8`.
+
 ## [2.3.1] - 2026-11-21
 
 ### Fixed

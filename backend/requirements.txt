@@ -17,7 +17,10 @@ chromadb>=0.4.0
 networkx>=3.2
 
 # Docker
-docker>=7.0.0
+# Upper bound: from 7.2 docker-py can fall back to the Docker CLI context when no
+# host is set. Gantry always passes an explicit base_url, and the bound stops an
+# unreviewed major release from changing client behavior.
+docker>=7.0.0,<8
 
 # Export
 fpdf2>=2.7.0

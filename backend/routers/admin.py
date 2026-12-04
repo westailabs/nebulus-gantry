@@ -31,6 +31,7 @@ from backend.services.audit_service import AuditService, client_ip, event_to_dic
 from backend.services.auth_service import AuthService, hash_password
 from backend.services.model_service import ModelService
 from backend.services.persona_service import PersonaService
+from backend.services.docker_service import ServiceAccessDenied
 from backend.services.service_manager import ServiceManager
 from backend.schemas.persona import PersonaCreate, PersonaUpdate, PersonaResponse
 
@@ -41,6 +42,14 @@ _service_manager = ServiceManager()
 _model_service = ModelService()
 
 router = APIRouter(prefix="/api/admin", tags=["admin"])
+
+
+def _unavailable_detail() -> str:
+    """503 detail; names the cause when Docker is off (for example, no explicit host)."""
+    reason = getattr(_service_manager, "unavailable_reason", None)
+    if isinstance(reason, str) and reason:
+        return f"Service management is not available: {reason}"
+    return "Service management is not available"
 
 
 def shutdown_docker_service() -> None:
@@ -179,10 +188,11 @@ def list_services(admin=Depends(require_admin)):
 def restart_service(service_name: str, admin=Depends(require_admin)):
     """Restart a service by name."""
     if not _service_manager.available:
-        raise HTTPException(
-            status_code=503, detail="Service management is not available"
-        )
-    success = _service_manager.restart_service(service_name)
+        raise HTTPException(status_code=503, detail=_unavailable_detail())
+    try:
+        success = _service_manager.restart_service(service_name)
+    except ServiceAccessDenied:
+        raise HTTPException(status_code=403, detail="Service is not permitted")
     if not success:
         raise HTTPException(
             status_code=404, detail=f"Service '{service_name}' not found"
@@ -256,9 +266,11 @@ async def stream_logs(
     Returns 503 if service management is not available.
     """
     if not _service_manager.available:
-        raise HTTPException(
-            status_code=503, detail="Service management is not available"
-        )
+        raise HTTPException(status_code=503, detail=_unavailable_detail())
+    try:
+        _service_manager.authorize(service_name)
+    except ServiceAccessDenied:
+        raise HTTPException(status_code=403, detail="Service is not permitted")
 
     def generate() -> Generator[str, None, None]:
         yielded = False
