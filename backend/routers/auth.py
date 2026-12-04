@@ -1,12 +1,22 @@
 from fastapi import APIRouter, Depends, HTTPException, Response, Request
 from sqlalchemy.orm import Session as DBSession
 
+from backend.config import settings
 from backend.dependencies import get_db
 from backend.services.audit_service import AuditService, client_ip
 from backend.services.auth_service import AuthService, hash_password, verify_password
 from backend.schemas.auth import ChangePasswordRequest, LoginRequest, UserResponse
 
 router = APIRouter(prefix="/api/auth", tags=["auth"])
+
+
+def _cookie_secure(request: Request) -> bool:
+    """Secure when HTTPS_ENABLED is set, or when the browser really used https.
+
+    uvicorn rewrites the scheme from X-Forwarded-Proto only for trusted proxies
+    (--forwarded-allow-ips, loopback by default), so request.url.scheme reflects the client's scheme.
+    """
+    return settings.https_enabled or request.url.scheme == "https"
 
 
 def get_auth_service(db: DBSession = Depends(get_db)) -> AuthService:
@@ -42,7 +52,7 @@ def login(
         value=token,
         httponly=True,
         samesite="strict",
-        secure=False,
+        secure=_cookie_secure(request),
         path="/api",
         max_age=86400,  # 24 hours
     )
@@ -66,7 +76,7 @@ def logout(
         "session_token",
         httponly=True,
         samesite="strict",
-        secure=False,
+        secure=_cookie_secure(request),
         path="/api",
     )
     return {"message": "Logout successful"}
