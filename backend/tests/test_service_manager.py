@@ -4,7 +4,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from backend.services.docker_service import ServiceAccessDenied
+from backend.services.docker_service import DockerNotConfigured, ServiceAccessDenied
 from backend.services.service_manager import ServiceManager
 
 
@@ -36,14 +36,20 @@ class TestServiceManagerBackendType:
 
     @patch("backend.services.docker_service.create_docker_client")
     @patch("backend.services.service_manager._load_adapter")
-    def test_adapter_backend(self, mock_adapter, mock_from_env):
+    def test_adapter_does_not_make_service_management_available(
+        self, mock_adapter, mock_from_env
+    ):
         _make_docker_unavailable(mock_from_env)
         adapter = MagicMock()
-        adapter.services = []
+        adapter.services = [{"name": "all"}]
+        adapter.restart_services.return_value = True
+        adapter.get_logs = MagicMock()
         mock_adapter.return_value = adapter
         sm = ServiceManager()
-        assert sm.backend_type == "adapter"
-        assert sm.available is True
+        assert sm.backend_type == "none"
+        assert sm.available is False
+        adapter.restart_services.assert_not_called()
+        adapter.get_logs.assert_not_called()
 
     @patch("backend.services.docker_service.create_docker_client")
     @patch("backend.services.service_manager._load_adapter", return_value=None)
@@ -62,7 +68,15 @@ class TestServiceManagerListServices:
 
     @patch("backend.services.docker_service.create_docker_client")
     @patch("backend.services.service_manager._load_adapter", return_value=None)
-    def test_delegates_to_docker(self, mock_adapter, mock_from_env):
+    def test_delegates_to_docker(self, mock_adapter, mock_from_env, monkeypatch):
+        monkeypatch.setattr(
+            "backend.services.docker_service.settings.docker_allowed_containers",
+            ["nebulus-gantry-backend-1"],
+        )
+        monkeypatch.setattr(
+            "backend.services.docker_service.settings.docker_allowed_projects",
+            [],
+        )
         mock_client = _make_docker_available(mock_from_env)
         mock_client.containers.list.return_value = [
             _make_container("nebulus-gantry-backend-1", "running", "abc123"),
@@ -75,25 +89,28 @@ class TestServiceManagerListServices:
 
     @patch("backend.services.docker_service.create_docker_client")
     @patch("backend.services.service_manager._load_adapter")
-    def test_falls_back_to_adapter(self, mock_adapter, mock_from_env):
+    def test_list_does_not_fall_back_to_adapter(self, mock_adapter, mock_from_env):
         _make_docker_unavailable(mock_from_env)
         adapter = MagicMock()
         adapter.services = [
             {"name": "mlx-server", "status": "online", "id": "pm2-1"},
         ]
+        adapter.restart_services.return_value = True
+        adapter.get_logs = MagicMock()
         mock_adapter.return_value = adapter
         sm = ServiceManager()
-        services = sm.list_services()
-        assert len(services) == 1
-        assert services[0]["name"] == "mlx-server"
-        assert services[0]["status"] == "online"
+        with pytest.raises(DockerNotConfigured):
+            sm.list_services()
+        adapter.restart_services.assert_not_called()
+        adapter.get_logs.assert_not_called()
 
     @patch("backend.services.docker_service.create_docker_client")
     @patch("backend.services.service_manager._load_adapter", return_value=None)
     def test_returns_empty_when_nothing_available(self, mock_adapter, mock_from_env):
         _make_docker_unavailable(mock_from_env)
         sm = ServiceManager()
-        assert sm.list_services() == []
+        with pytest.raises(DockerNotConfigured):
+            sm.list_services()
 
 
 # ── restart_service ─────────────────────────────────────────────────────────
@@ -104,7 +121,15 @@ class TestServiceManagerRestart:
 
     @patch("backend.services.docker_service.create_docker_client")
     @patch("backend.services.service_manager._load_adapter", return_value=None)
-    def test_delegates_restart_to_docker(self, mock_adapter, mock_from_env):
+    def test_delegates_restart_to_docker(self, mock_adapter, mock_from_env, monkeypatch):
+        monkeypatch.setattr(
+            "backend.services.docker_service.settings.docker_allowed_containers",
+            ["nebulus-gantry-backend-1"],
+        )
+        monkeypatch.setattr(
+            "backend.services.docker_service.settings.docker_allowed_projects",
+            [],
+        )
         mock_client = _make_docker_available(mock_from_env)
         container = _make_container("nebulus-gantry-backend-1")
         mock_client.containers.get.return_value = container
@@ -113,21 +138,25 @@ class TestServiceManagerRestart:
 
     @patch("backend.services.docker_service.create_docker_client")
     @patch("backend.services.service_manager._load_adapter")
-    def test_falls_back_restart_to_adapter(self, mock_adapter, mock_from_env):
+    def test_restart_does_not_fall_back_to_adapter(self, mock_adapter, mock_from_env):
         _make_docker_unavailable(mock_from_env)
         adapter = MagicMock()
         adapter.restart_services.return_value = True
+        adapter.get_logs = MagicMock()
         mock_adapter.return_value = adapter
         sm = ServiceManager()
-        assert sm.restart_service("mlx-server") is True
-        adapter.restart_services.assert_called_once_with("mlx-server")
+        with pytest.raises(DockerNotConfigured):
+            sm.restart_service("mlx-server")
+        adapter.restart_services.assert_not_called()
+        adapter.get_logs.assert_not_called()
 
     @patch("backend.services.docker_service.create_docker_client")
     @patch("backend.services.service_manager._load_adapter", return_value=None)
     def test_returns_false_when_nothing_available(self, mock_adapter, mock_from_env):
         _make_docker_unavailable(mock_from_env)
         sm = ServiceManager()
-        assert sm.restart_service("anything") is False
+        with pytest.raises(DockerNotConfigured):
+            sm.restart_service("anything")
 
 
 # ── stream_logs ─────────────────────────────────────────────────────────────
@@ -138,7 +167,15 @@ class TestServiceManagerStreamLogs:
 
     @patch("backend.services.docker_service.create_docker_client")
     @patch("backend.services.service_manager._load_adapter", return_value=None)
-    def test_streams_from_docker(self, mock_adapter, mock_from_env):
+    def test_streams_from_docker(self, mock_adapter, mock_from_env, monkeypatch):
+        monkeypatch.setattr(
+            "backend.services.docker_service.settings.docker_allowed_containers",
+            ["nebulus-gantry-backend-1"],
+        )
+        monkeypatch.setattr(
+            "backend.services.docker_service.settings.docker_allowed_projects",
+            [],
+        )
         mock_client = _make_docker_available(mock_from_env)
         container = _make_container("nebulus-gantry-backend-1")
         container.logs.return_value = [b"log line 1\n", b"log line 2\n"]
@@ -152,8 +189,8 @@ class TestServiceManagerStreamLogs:
     def test_yields_nothing_without_docker(self, mock_adapter, mock_from_env):
         _make_docker_unavailable(mock_from_env)
         sm = ServiceManager()
-        lines = list(sm.stream_logs("anything"))
-        assert lines == []
+        with pytest.raises(DockerNotConfigured):
+            list(sm.stream_logs("anything"))
 
 
 # ── access control ──────────────────────────────────────────────────────────

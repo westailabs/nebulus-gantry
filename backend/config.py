@@ -61,12 +61,12 @@ def _csv_env(name: str) -> list[str]:
 
 
 def _get_docker_host() -> str:
-    """Explicit Docker connection URL (GANTRY_DOCKER_HOST, then DOCKER_HOST).
+    """Explicit Docker connection URL from GANTRY_DOCKER_HOST only.
 
     Empty means "not configured": Docker management stays disabled and logs an
-    error. Gantry never falls back to the Docker CLI context.
+    error. Gantry does not read DOCKER_HOST or the Docker CLI context.
     """
-    return (os.getenv("GANTRY_DOCKER_HOST") or os.getenv("DOCKER_HOST") or "").strip()
+    return (os.getenv("GANTRY_DOCKER_HOST") or "").strip()
 
 
 def _get_docker_allowed_containers() -> list[str]:
@@ -75,9 +75,11 @@ def _get_docker_allowed_containers() -> list[str]:
 
 
 def _get_docker_allowed_projects() -> list[str]:
-    """Docker Compose project names whose containers are Gantry's own (default nebulus-gantry)."""
-    if os.getenv("GANTRY_DOCKER_ALLOWED_PROJECTS") is None:
-        return ["nebulus-gantry"]
+    """Compose project names whose containers are treated as Gantry's own.
+
+    Default is empty: exact names in GANTRY_DOCKER_ALLOWED_CONTAINERS are the
+    default allowlist. Set this only to opt into label-based matching.
+    """
     return _csv_env("GANTRY_DOCKER_ALLOWED_PROJECTS")
 
 

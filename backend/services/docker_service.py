@@ -6,20 +6,28 @@ Gracefully degrades when Docker is not available (e.g., in CI or dev environment
 Security model (deny by default):
 
 * The Docker connection is always explicit. ``create_docker_client`` builds
-  ``docker.DockerClient(base_url=...)`` from ``GANTRY_DOCKER_HOST`` (or the standard
-  ``DOCKER_HOST``). It never calls ``docker.from_env()``, so a Docker CLI context
-  (for example ``colima``) can never be picked up implicitly. If neither variable is
-  set, Docker management is disabled with a clear error instead of guessing.
-* Only Gantry's own containers can be listed, restarted, or have logs read. A container
-  is allowed when its exact name is in ``GANTRY_DOCKER_ALLOWED_CONTAINERS`` or its
-  Docker Compose project label is in ``GANTRY_DOCKER_ALLOWED_PROJECTS``. Anything else
-  raises ``ServiceAccessDenied`` (HTTP 403 at the router). Names that start with
-  ``shared-`` (the shared LTM containers) are always denied, even if configured.
+  ``docker.DockerClient(base_url=...)`` from ``GANTRY_DOCKER_HOST`` only (never
+  ``DOCKER_HOST`` or a CLI context). The URL must be ``unix://``; ``tcp://`` and
+  every other scheme are refused. If the variable is unset, Docker management is
+  disabled with a clear error instead of guessing.
+* Only Gantry's own containers can be listed, restarted, or have logs read. A
+  container is allowed when its exact name is in
+  ``GANTRY_DOCKER_ALLOWED_CONTAINERS``, or (if configured) its Compose project
+  label is in ``GANTRY_DOCKER_ALLOWED_PROJECTS`` (default: empty, so exact names
+  are the default). Anything else raises ``ServiceAccessDenied`` (HTTP 403).
+* Names that start with ``shared-`` (the shared LTM containers) are always
+  denied, even if configured. That deny is name-prefix only: it does not look at
+  labels or IDs, and a rename away from ``shared-*`` would no longer match it.
+* Do not add a route that creates or relabels containers without re-reviewing
+  this allowlist; the project-label rule trusts labels set at create time.
 """
 
 import docker
 import logging
+import os
 import re
+import threading
+import time
 from typing import Generator, Optional
 
 from backend.config import settings
@@ -37,13 +45,24 @@ PROTECTED_PREFIXES = ("shared-",)
 _NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
 
 DOCKER_NOT_CONFIGURED_MESSAGE = (
-    "Docker connection is not configured. Set GANTRY_DOCKER_HOST (or DOCKER_HOST) to the "
-    "Docker socket URL, for example unix:///var/run/docker.sock. Gantry no longer falls "
-    "back to the Docker CLI context."
+    "Docker connection is not configured. Set GANTRY_DOCKER_HOST to a unix:// "
+    "socket URL, for example unix:///var/run/docker.sock. Gantry reads only that "
+    "variable, accepts only unix://, and does not fall back to DOCKER_HOST or a "
+    "Docker CLI context."
 )
 
+# Caps for admin log streaming (follow=True otherwise has no end).
+DEFAULT_LOG_MAX_LINES = 1000
+DEFAULT_LOG_MAX_SECONDS = 60.0
+MAX_CONCURRENT_LOG_STREAMS = 3
+_LOG_STREAM_SLOTS = threading.BoundedSemaphore(MAX_CONCURRENT_LOG_STREAMS)
 
-class DockerNotConfigured(RuntimeError):
+
+class DockerUnavailable(RuntimeError):
+    """Docker management cannot complete this request."""
+
+
+class DockerNotConfigured(DockerUnavailable):
     """No explicit Docker connection setting was provided."""
 
 
@@ -62,9 +81,11 @@ def create_docker_client(docker_host: Optional[str] = None) -> "docker.DockerCli
     host = (host or "").strip()
     if not host:
         raise DockerNotConfigured(DOCKER_NOT_CONFIGURED_MESSAGE)
-    if "://" not in host:
+    if not host.startswith("unix:///") or host == "unix:///":
         raise DockerNotConfigured(
-            "GANTRY_DOCKER_HOST/DOCKER_HOST must be a URL such as unix:///var/run/docker.sock"
+            "GANTRY_DOCKER_HOST must be a unix:// URL with an absolute socket path, "
+            "for example unix:///var/run/docker.sock. Other schemes (including tcp://) "
+            "are not accepted."
         )
     return docker.DockerClient(base_url=host)
 
@@ -144,17 +165,21 @@ class DockerService:
         if not explicit and not self.allowed_projects:
             raise ServiceAccessDenied("Service is not permitted")
         if not self.available:
-            return None
+            raise DockerNotConfigured(
+                self.unavailable_reason or DOCKER_NOT_CONFIGURED_MESSAGE
+            )
         try:
             container = self.client.containers.get(service_name)
         except docker.errors.NotFound:
             if explicit:
                 return None
             raise ServiceAccessDenied("Service is not permitted")
+        except DockerUnavailable:
+            raise
         except Exception as e:
             # Inspect failed (daemon error): fail closed, nothing is restarted or read.
-            logger.warning(f"Could not inspect {service_name}: {e}")
-            return None
+            logger.warning("Could not inspect container")
+            raise DockerUnavailable("Docker could not inspect the container") from e
         # containers.get() also accepts IDs and ID prefixes: require the exact name.
         if str(container.name) != service_name or not self._is_allowed(container):
             raise ServiceAccessDenied("Service is not permitted")
@@ -200,27 +225,52 @@ class DockerService:
             return False
 
     def stream_logs(
-        self, service_name: str, tail: int = 100
+        self,
+        service_name: str,
+        tail: int = 100,
+        max_lines: Optional[int] = None,
+        max_seconds: Optional[float] = None,
     ) -> Generator[str, None, None]:
         """Stream log lines from one of Gantry's own containers by exact name.
 
-        Args:
-            service_name: Container name to stream logs from.
-            tail: Number of historical lines to include before following.
-
-        Yields:
-            Decoded log lines as strings.
+        The stream is capped by line count and duration (defaults
+        DEFAULT_LOG_MAX_LINES and DEFAULT_LOG_MAX_SECONDS, overridable with
+        GANTRY_DOCKER_LOG_MAX_LINES / GANTRY_DOCKER_LOG_MAX_SECONDS). Concurrent
+        streams are limited to MAX_CONCURRENT_LOG_STREAMS.
 
         Raises:
             ServiceAccessDenied: when the container is not one of Gantry's own.
+            DockerUnavailable: when the cap on concurrent streams is reached,
+                or an inspect error occurs.
         """
         container = self.authorize(service_name)
         if container is None or not self.available:
             return
+        if max_lines is None:
+            max_lines = int(
+                os.getenv("GANTRY_DOCKER_LOG_MAX_LINES") or DEFAULT_LOG_MAX_LINES
+            )
+        if max_seconds is None:
+            max_seconds = float(
+                os.getenv("GANTRY_DOCKER_LOG_MAX_SECONDS") or DEFAULT_LOG_MAX_SECONDS
+            )
+        max_lines = max(1, max_lines)
+        max_seconds = max(1.0, float(max_seconds))
+        if not _LOG_STREAM_SLOTS.acquire(blocking=False):
+            raise DockerUnavailable("Too many log streams are already active")
         try:
+            deadline = time.monotonic() + max_seconds
+            yielded = 0
             for chunk in container.logs(
                 stream=True, follow=True, tail=tail, timestamps=True
             ):
+                if yielded >= max_lines or time.monotonic() >= deadline:
+                    return
                 yield chunk.decode("utf-8", errors="replace").rstrip("\n")
-        except Exception as e:
-            logger.warning(f"Failed to stream logs for {service_name}: {e}")
+                yielded += 1
+        except DockerUnavailable:
+            raise
+        except Exception:
+            logger.warning("Failed to stream logs for a container")
+        finally:
+            _LOG_STREAM_SLOTS.release()

@@ -12,9 +12,10 @@ from backend.services.docker_service import (
     COMPOSE_PROJECT_LABEL,
     DockerNotConfigured,
     DockerService,
-    ServiceAccessDenied,
+    DockerUnavailable,
     create_docker_client,
     is_protected_name,
+    ServiceAccessDenied,
 )
 
 OWN = "nebulus-gantry-backend-1"
@@ -79,6 +80,37 @@ class TestExplicitClient:
         with pytest.raises(DockerNotConfigured):
             create_docker_client("/var/run/docker.sock")
         mock_client_cls.assert_not_called()
+
+    @patch("backend.services.docker_service.docker.DockerClient")
+    @pytest.mark.parametrize(
+        "url",
+        [
+            "tcp://docker-host.invalid:2375",
+            "http://docker-host.invalid:2375",
+            "https://docker-host.invalid:2376",
+            "npipe:////./pipe/docker",
+            "unix://relative.sock",
+            "unix://",
+        ],
+    )
+    def test_non_unix_scheme_is_rejected(self, mock_client_cls, url):
+        with pytest.raises(DockerNotConfigured) as exc:
+            create_docker_client(url)
+        assert "unix://" in str(exc.value)
+        mock_client_cls.assert_not_called()
+
+    def test_docker_host_env_is_ignored(self, monkeypatch):
+        monkeypatch.setenv("DOCKER_HOST", "unix:///tmp/other.sock")
+        monkeypatch.delenv("GANTRY_DOCKER_HOST", raising=False)
+        from backend.config import _get_docker_host
+
+        assert _get_docker_host() == ""
+
+    def test_allowed_projects_default_is_empty(self, monkeypatch):
+        monkeypatch.delenv("GANTRY_DOCKER_ALLOWED_PROJECTS", raising=False)
+        from backend.config import _get_docker_allowed_projects
+
+        assert _get_docker_allowed_projects() == []
 
     @patch("backend.services.docker_service.settings")
     @patch("backend.services.docker_service.docker.DockerClient")
@@ -201,10 +233,21 @@ class TestAuthorize:
         svc = _service(client, allowed_containers=["gantry-extra"], allowed_projects=[])
         assert svc.authorize("gantry-extra") is None
 
-    def test_inspect_error_fails_closed(self):
+    def test_inspect_error_raises_unavailable(self):
         client = MagicMock()
         client.containers.get.side_effect = Exception("daemon error")
-        assert _service(client).authorize(OWN) is None
+        with pytest.raises(DockerUnavailable):
+            _service(client).authorize(OWN)
+        client.containers.list.assert_not_called()
+
+    def test_empty_projects_do_not_allow_by_label(self):
+        client = MagicMock()
+        container = _make_container(OWN, project="nebulus-gantry")
+        client.containers.get.return_value = container
+        svc = _service(client, allowed_containers=[], allowed_projects=[])
+        with pytest.raises(ServiceAccessDenied):
+            svc.authorize(OWN)
+        client.containers.get.assert_not_called()
 
 
 # ── list_services ────────────────────────────────────────────────────────────
@@ -290,9 +333,10 @@ class TestRestartService:
         svc = _service(client, allowed_containers=["gantry-extra"])
         assert svc.restart_service("gantry-extra") is False
 
-    def test_restart_returns_false_when_docker_unavailable(self):
+    def test_restart_raises_when_docker_unavailable(self):
         with patch(CREATE, side_effect=Exception("Docker not found")):
-            assert DockerService().restart_service(OWN) is False
+            with pytest.raises(DockerUnavailable):
+                DockerService(allowed_containers=[OWN], allowed_projects=[]).restart_service(OWN)
 
     def test_restart_returns_false_on_exception(self):
         client = MagicMock()
@@ -341,9 +385,18 @@ class TestStreamLogs:
         svc = _service(client, allowed_containers=["gantry-extra"])
         assert list(svc.stream_logs("gantry-extra")) == []
 
-    def test_stream_logs_docker_unavailable(self):
+    def test_stream_logs_raises_when_docker_unavailable(self):
         with patch(CREATE, side_effect=Exception("Docker not available")):
-            assert list(DockerService().stream_logs("any")) == []
+            with pytest.raises(DockerUnavailable):
+                list(DockerService(allowed_containers=[OWN], allowed_projects=[]).stream_logs(OWN))
+
+    def test_stream_logs_respects_line_cap(self):
+        client = MagicMock()
+        container = _make_container(OWN)
+        container.logs.return_value = [b"a\n", b"b\n", b"c\n", b"d\n"]
+        client.containers.get.return_value = container
+        lines = list(_service(client).stream_logs(OWN, max_lines=2, max_seconds=60))
+        assert lines == ["a", "b"]
 
     def test_stream_logs_custom_tail(self):
         client = MagicMock()
