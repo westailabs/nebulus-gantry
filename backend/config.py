@@ -49,10 +49,12 @@ def _get_cors_origins() -> list[str]:
 
 
 def _get_bind_host() -> str:
+    """Interface the server binds to. Loopback by default; put a TLS proxy in front (docs/tls-front.md)."""
     return os.getenv("BIND_HOST", "127.0.0.1")
 
 
 def _get_https_enabled() -> bool:
+    """True when users reach Gantry over https (TLS proxy). Makes the session cookie Secure."""
     return os.getenv("HTTPS_ENABLED", "false").lower() in ("true", "1", "yes")
 
 
@@ -85,3 +87,24 @@ class Settings:
 
 
 settings = Settings()
+
+# The CORS middleware is configured with credentials (the session cookie is cookie-only auth).
+CORS_ALLOW_CREDENTIALS = True
+
+
+class InsecureConfigError(RuntimeError):
+    """Raised at startup when the configuration would weaken the security posture."""
+
+
+def validate_cors_config(origins: list[str], allow_credentials: bool = CORS_ALLOW_CREDENTIALS) -> None:
+    """Refuse to start when CORS allows every origin while credentials are on.
+
+    Starlette answers a wildcard-with-credentials setup by reflecting the caller's Origin and
+    sending Access-Control-Allow-Credentials: true, so any origin could make credentialed
+    requests and read the responses. Fail fast instead of serving that.
+    """
+    if allow_credentials and any(origin.strip() == "*" for origin in origins):
+        raise InsecureConfigError(
+            "CORS_ORIGINS contains '*' while allow_credentials is enabled. "
+            "Set CORS_ORIGINS to the exact https origin(s) users browse to, e.g. https://gantry.example.com."
+        )

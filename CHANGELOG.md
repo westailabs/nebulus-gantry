@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+
+- Startup now refuses to run when `CORS_ORIGINS` contains `*` while credentials are enabled
+  (`InsecureConfigError`). Set `CORS_ORIGINS` to the exact https origin(s).
+- The session cookie is `Secure` when `HTTPS_ENABLED=true` (it was hard-coded off).
+- Bind to loopback by default: `python -m backend` honors `BIND_HOST` (default `127.0.0.1`) and
+  `GANTRY_PORT`; `docker-compose.yml` uses `BIND_HOST` and publishes the frontend on loopback only.
+- Added `docs/tls-front.md` and sample (not applied) Caddy and nginx TLS front configs in `deploy/tls/`.
+
 ## [2.3.1] - 2026-11-21
 
 ### Fixed

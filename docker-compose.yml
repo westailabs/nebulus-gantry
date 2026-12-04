@@ -19,6 +19,9 @@ services:
       - GANTRY_DEMO_MODE=${GANTRY_DEMO_MODE:-false}
       - GANTRY_DEMO_FIRM_NAME=${GANTRY_DEMO_FIRM_NAME:-}
       - CORS_ORIGINS=${CORS_ORIGINS:-http://localhost:5173,http://localhost:3000,http://localhost:3001}
+      # Loopback by default (network_mode: host). Put a TLS proxy in front: docs/tls-front.md
+      - BIND_HOST=${BIND_HOST:-127.0.0.1}
+      - HTTPS_ENABLED=${HTTPS_ENABLED:-false}
       # Reserved signing key (sessions are DB tokens). No key in this file.
       # Unset/blank: the backend generates a random per-install key in
       # ./data/.secret_key (0600, persisted by the volume). Set SECRET_KEY in the environment
@@ -32,13 +35,13 @@ services:
       - ../nebulus-core/src:/core:ro
       - ../nebulus-atom:/atom:ro
       - ${HOME}/.atom:/root/.atom:ro
-    command: uvicorn backend.main:app --host 0.0.0.0 --port 8000 --reload
+    command: uvicorn backend.main:app --host ${BIND_HOST:-127.0.0.1} --port 8000 --reload
 
   frontend:
     build: ./frontend
     restart: unless-stopped
     ports:
-      - "3002:3000"
+      - "127.0.0.1:3002:3000"
     environment:
       - VITE_API_URL=
     volumes:

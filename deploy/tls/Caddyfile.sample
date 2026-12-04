@@ -1,0 +1,39 @@
+# SAMPLE ONLY. Not applied by anything in this repo. See docs/tls-front.md.
+#
+# Caddy terminates TLS and proxies to Gantry, which listens on loopback only
+# (BIND_HOST=127.0.0.1). Replace the site name with the real origin.
+#   - Public DNS name: Caddy gets a certificate automatically.
+#   - LAN-only name: uncomment `tls internal` (Caddy's local CA) and trust that CA on the clients.
+#
+# Matching Gantry settings:
+#   HTTPS_ENABLED=true
+#   CORS_ORIGINS=https://gantry.example.com
+
+gantry.example.com {
+	# tls internal
+
+	encode zstd gzip
+
+	header {
+		Strict-Transport-Security "max-age=31536000"
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "SAMEORIGIN"
+	}
+
+	# API (path is preserved: backend routes start with /api). flush_interval -1 keeps SSE streaming.
+	handle /api/* {
+		reverse_proxy 127.0.0.1:8000 {
+			flush_interval -1
+		}
+	}
+
+	# /health for monitors.
+	handle /health {
+		reverse_proxy 127.0.0.1:8000
+	}
+
+	# Frontend.
+	handle {
+		reverse_proxy 127.0.0.1:3000
+	}
+}

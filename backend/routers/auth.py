@@ -1,6 +1,7 @@
 from fastapi import APIRouter, Depends, HTTPException, Response, Request
 from sqlalchemy.orm import Session as DBSession
 
+from backend.config import settings
 from backend.dependencies import get_db
 from backend.services.audit_service import AuditService, client_ip
 from backend.services.auth_service import AuthService, hash_password, verify_password
@@ -42,7 +43,7 @@ def login(
         value=token,
         httponly=True,
         samesite="strict",
-        secure=False,
+        secure=settings.https_enabled,
         path="/api",
         max_age=86400,  # 24 hours
     )
@@ -66,7 +67,7 @@ def logout(
         "session_token",
         httponly=True,
         samesite="strict",
-        secure=False,
+        secure=settings.https_enabled,
         path="/api",
     )
     return {"message": "Logout successful"}
