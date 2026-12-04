@@ -32,7 +32,7 @@ services:
       - ../nebulus-core/src:/core:ro
       - ../nebulus-atom:/atom:ro
       - ${HOME}/.atom:/root/.atom:ro
-    command: uvicorn backend.main:app --host 0.0.0.0 --port 8000 --reload
+    command: uvicorn backend.main:app --host 0.0.0.0 --port 8000 --reload --forwarded-allow-ips 127.0.0.1
 
   frontend:
     build: ./frontend

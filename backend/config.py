@@ -37,6 +37,32 @@ def _get_session_expire_hours() -> int:
     return int(os.getenv("SESSION_EXPIRE_HOURS", "24"))
 
 
+def _get_flag_default_on(name: str) -> bool:
+    """Read a safety-control flag that fails closed.
+
+    Only an explicit false/0/no/off turns it off. Unset, empty, or any other
+    value (including typos such as "disabled" or "on!") leaves it enabled, with
+    a warning for unrecognized values.
+    """
+    raw = os.getenv(name)
+    if raw is None:
+        return True
+    value = raw.strip().lower()
+    if value in ("false", "0", "no", "off"):
+        return False
+    if value not in ("", "true", "1", "yes", "on"):
+        logger.warning("%s has an unrecognized value; treating it as enabled.", name)
+    return True
+
+
+def _get_int_env(name: str, default: int) -> int:
+    try:
+        return int(os.getenv(name, str(default)))
+    except ValueError:
+        logger.warning("%s is not an integer; using default %s.", name, default)
+        return default
+
+
 def _get_overlord_routing_enabled() -> bool:
     return os.getenv("OVERLORD_ROUTING_ENABLED", "true").lower() in ("true", "1", "yes")
 
@@ -82,6 +108,39 @@ class Settings:
     atom_base_url: str = field(default_factory=_get_atom_base_url)
     demo_mode: bool = field(default_factory=_get_demo_mode)
     demo_firm_name: str = field(default_factory=_get_demo_firm_name)
+    # Failed-login rate limiting (see backend/utils/rate_limit.py).
+    login_rate_limit_enabled: bool = field(
+        default_factory=lambda: _get_flag_default_on("LOGIN_RATE_LIMIT_ENABLED")
+    )
+    login_max_attempts: int = field(
+        default_factory=lambda: max(1, _get_int_env("LOGIN_MAX_ATTEMPTS", 5))
+    )
+    login_window_seconds: int = field(
+        default_factory=lambda: max(1, _get_int_env("LOGIN_WINDOW_SECONDS", 300))
+    )
+    login_lockout_seconds: int = field(
+        default_factory=lambda: max(1, _get_int_env("LOGIN_LOCKOUT_SECONDS", 900))
+    )
+    # Per client IP; 0 disables the IP bucket (the email bucket still applies).
+    login_ip_max_attempts: int = field(
+        default_factory=lambda: max(0, _get_int_env("LOGIN_IP_MAX_ATTEMPTS", 20))
+    )
+    # How long repeat-lockout escalation is remembered after the last lockout ends.
+    login_escalation_decay_seconds: int = field(
+        default_factory=lambda: max(1, _get_int_env("LOGIN_ESCALATION_DECAY_SECONDS", 86400))
+    )
+    # Cap on lockout doubling: lockout = base * 2**min(repeat, cap). Default 2: 15, 30, 60 min.
+    login_max_escalation: int = field(
+        default_factory=lambda: max(0, _get_int_env("LOGIN_MAX_ESCALATION", 2))
+    )
+
+
+def _warn_if_login_limits_off(s: "Settings") -> None:
+    if not s.login_rate_limit_enabled:
+        logger.warning("LOGIN_RATE_LIMIT_ENABLED is off: failed logins are NOT throttled.")
+    elif s.login_ip_max_attempts == 0:
+        logger.warning("LOGIN_IP_MAX_ATTEMPTS=0: the per-IP login bucket is disabled.")
 
 
 settings = Settings()
+_warn_if_login_limits_off(settings)
