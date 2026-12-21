@@ -81,7 +81,10 @@ def _summarize(config_raw: str, profiles: list[str]) -> list[str]:
         "FORWARDED_ALLOW_IPS=172.30.0.10 (gantry-web)",
     ]
     if adapter == "mock":
-        lines.append("warning=MOCK_ADAPTER_ACTIVE (refused when GANTRY_ENV=production)")
+        lines.append(
+            "warning=MOCK_ADAPTER_ACTIVE "
+            "(requires GANTRY_ENV=dev|test|local; use GANTRY_RUNNER_ADAPTER=grok otherwise)"
+        )
     for line in config_raw.splitlines():
         stripped = line.strip()
         if stripped.startswith("source:") or stripped.startswith("target:"):

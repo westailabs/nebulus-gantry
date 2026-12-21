@@ -19,10 +19,28 @@ export function Tasks() {
     clearError,
   } = useTaskStore();
   const [prompt, setPrompt] = useState('');
+  const [mockActive, setMockActive] = useState(false);
 
   useEffect(() => {
     void loadTasks();
   }, [loadTasks]);
+
+  useEffect(() => {
+    let cancelled = false;
+    void (async () => {
+      try {
+        const res = await fetch('/api/health');
+        if (!res.ok) return;
+        const data = (await res.json()) as { mock_adapter?: boolean };
+        if (!cancelled) setMockActive(Boolean(data.mock_adapter));
+      } catch {
+        // Health optional for the banner.
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   const onCreate = async () => {
     if (!prompt.trim()) return;
@@ -50,17 +68,18 @@ export function Tasks() {
         Approve requires a separate confirmation step. Admin only.
       </p>
 
-      <div
-        className="mt-3 rounded border border-amber-700/50 bg-amber-950/30 px-3 py-2 text-sm text-amber-100"
-        role="status"
-        data-testid="mock-adapter-banner"
-      >
-        Runner adapter defaults to <strong>mock</strong> for local testing
-        (<code className="text-amber-50">MOCK_ADAPTER_ACTIVE</code>). Set{" "}
-        <code className="text-amber-50">GANTRY_RUNNER_ADAPTER=grok</code> for the
-        real CLI. Mock is refused when{" "}
-        <code className="text-amber-50">GANTRY_ENV=production</code>.
-      </div>
+      {mockActive && (
+        <div
+          className="mt-3 rounded border border-amber-700/50 bg-amber-950/30 px-3 py-2 text-sm text-amber-100"
+          role="status"
+          data-testid="mock-adapter-banner"
+        >
+          <strong>MOCK_ADAPTER_ACTIVE</strong> — runner is using the mock
+          adapter. Set <code className="text-amber-50">GANTRY_RUNNER_ADAPTER=grok</code>{" "}
+          for the real CLI. Mock requires{" "}
+          <code className="text-amber-50">GANTRY_ENV=dev|test|local</code>.
+        </div>
+      )}
 
       {error && (
         <div

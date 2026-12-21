@@ -520,7 +520,8 @@ export const overlordApi = {
       body: JSON.stringify({ task }),
     }),
 
-  approvePreview: (previewId: string, contentHash?: string, confirm = true) =>
+  /** Overlord approve requires an explicit ``confirm: true`` (R2-3); never default it. */
+  approvePreview: (previewId: string, contentHash: string | undefined, confirm: true) =>
     fetchApi<{
       preview_id: string;
       content_hash: string;
@@ -625,13 +626,17 @@ export const overlordApi = {
 
   /**
    * Emergency halt: create halt preview → explicit approve → execute.
-   * Phase 0 single-operator mode allows the same admin to approve.
+   * Requires ``confirm: true`` from a separate UI confirm step (R2-3).
    */
-  haltAll: async () => {
+  haltAll: async (confirm: true) => {
+    if (confirm !== true) {
+      throw new Error('Halt requires an explicit confirm step');
+    }
     const preview = await overlordApi.createHaltPreview('halt');
     const approved = await overlordApi.approvePreview(
       preview.preview_id,
       preview.content_hash,
+      true,
     );
     return overlordApi.haltWithPreview(
       approved.preview_id,

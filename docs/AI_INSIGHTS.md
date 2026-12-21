@@ -600,7 +600,9 @@ Not scheduled. Intent-driven task intake, plan decomposition, multi-agent execut
 ## 17. Session Notes — Phase 1A local MVP
 
 - **Compose**: only `gantry-web` is published (`127.0.0.1:${GANTRY_HOST_PORT:-3002}:8080`). `gantry-api` / `gantry-runner` / `gantry-apply` are on `gantry-internal` (`internal: true`); web+api share `gantry-edge`. No `network_mode: host`, no docker.sock. Host egress is opt-in via `docker-compose.egress.yml`. Legacy host stack: `deploy/legacy/docker-compose.host.yml`.
-- **Worktrees**: only `gantry-apply` creates/writes worktrees (api+runner mount RO). Separate `GANTRY_RUNNER_TOKEN` / `GANTRY_APPLY_TOKEN` (blank refused). Default adapter is `mock` (loud in health/UI; refused when `GANTRY_ENV=production`).
-- **Previews**: default TTL is **900s** (`GANTRY_PREVIEW_TTL_SECONDS`). Runner and Overlord approve require `confirm: true`. Preview store has a `denied` state.
-- **DX**: `./scripts/gantry-start --dry-run`, `make smoke`, `docs/local-testing.md`.
+- **Worktrees**: only `gantry-apply` creates/writes worktrees (api+runner mount RO). Separate `GANTRY_RUNNER_TOKEN` / `GANTRY_APPLY_TOKEN` (each ≥32 chars, must differ; legacy `GANTRY_INTERNAL_TOKEN` refused). Default adapter is `mock` only when `GANTRY_ENV` is `dev`/`test`/`local` (banner only when active).
+- **Previews**: default TTL is **900s** (`GANTRY_PREVIEW_TTL_SECONDS`). Runner and Overlord approve require `confirm: true` from an explicit UI step. Preview store has a `denied` state. Post-apply `runner.apply_result` audit failure still best-effort-records then returns 503.
+- **Ollama profile**: uid 10001, `HOME`/`OLLAMA_MODELS` under `/var/lib/ollama` volume; image pinned `0.6.5`. Cannot pull on `gantry-internal` — seed first; `NEBULUS_LLM_URL` defaults empty.
+- **MCP**: `GANTRY_MCP_READ_ROOTS` fail-closed; `~` / `..;` / symlink / camelCase path keys blocked.
+- **DX**: `./scripts/gantry-start --dry-run`, `make smoke`, `docs/local-testing.md` (seed + macOS grok caveat + Colima LTM bind note).
 - **Tests that assert Dockerfile/compose bind text** must follow Phase 1A (web-only publish, `FORWARDED_ALLOW_IPS` env) — see `test_tls_hardening.TestContainerBinds`.

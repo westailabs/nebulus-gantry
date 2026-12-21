@@ -1,14 +1,18 @@
 """gantry-apply ASGI app (port 8002): sole writer of task worktrees.
 
-Creates/cleans worktrees and applies an already-approved frozen diff once.
+Creates worktrees and applies an already-approved frozen diff once.
 Approval and expiry are enforced by gantry-api before it calls here. Keep this
 service on the internal network; ``GANTRY_APPLY_TOKEN`` must be non-empty.
 """
 from __future__ import annotations
 
+import os
+from pathlib import Path
+
 from fastapi import Depends, FastAPI, HTTPException
 from pydantic import BaseModel, Field
 
+from backend.config import settings
 from backend.services.preview_store import content_hash as hash_payload
 from backend.services.runner.apply_service import apply_diff
 from backend.services.runner.errors import ApplyError, InvalidDiffError, RunnerError
@@ -17,7 +21,7 @@ from backend.services.runner.internal_auth import (
     make_token_dependency,
     require_apply_token_at_startup,
 )
-from backend.services.runner.worktree import get_or_create_worktree, remove_worktree
+from backend.services.runner.worktree import get_or_create_worktree
 
 require_internal_token = make_token_dependency(apply_token)
 
@@ -41,8 +45,29 @@ class EnsureWorktreeRequest(BaseModel):
     source: str | None = None
 
 
-class RemoveWorktreeRequest(BaseModel):
-    task_id: str = Field(min_length=1, max_length=64)
+def _assert_source_allowlisted(source: str | None) -> None:
+    """Refuse ``source`` unless it is under an allowlisted project path (R2-4)."""
+    if source is None or not str(source).strip():
+        return
+    workspaces = (os.getenv("GANTRY_WORKSPACES_ROOT") or "/workspaces").strip() or "/workspaces"
+    allowed = list(settings.projects_allowed or [])
+    roots = [Path(workspaces).resolve()]
+    for name in allowed:
+        roots.append((Path(workspaces) / name).resolve())
+    try:
+        target = Path(source).resolve(strict=False)
+    except OSError as exc:
+        raise RunnerError(f"Invalid worktree source: {source!r}") from exc
+    for root in roots:
+        try:
+            target.relative_to(root)
+            return
+        except ValueError:
+            continue
+    raise RunnerError(
+        f"Worktree source {source!r} is not under an allowlisted project path "
+        f"(GANTRY_PROJECTS_ALLOWED / {workspaces})"
+    )
 
 
 @app.get("/health")
@@ -54,19 +79,11 @@ def health() -> dict[str, str]:
 def ensure_worktree(body: EnsureWorktreeRequest) -> dict:
     """Create (or return) the task worktree. Only gantry-apply may write here."""
     try:
+        _assert_source_allowlisted(body.source)
         path = get_or_create_worktree(body.task_id, source=body.source)
     except RunnerError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     return {"task_id": body.task_id, "worktree_path": str(path)}
-
-
-@app.post("/internal/remove_worktree", dependencies=[Depends(require_internal_token)])
-def remove_worktree_endpoint(body: RemoveWorktreeRequest) -> dict:
-    try:
-        remove_worktree(body.task_id)
-    except RunnerError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-    return {"task_id": body.task_id, "removed": True}
 
 
 @app.post("/internal/apply", dependencies=[Depends(require_internal_token)])

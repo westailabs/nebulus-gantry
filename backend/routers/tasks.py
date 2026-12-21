@@ -197,6 +197,7 @@ def approve_preview(
         )
     except (PreviewError, AuditWriteError, RunnerError) as exc:
         if isinstance(exc, (ApplyError, InvalidDiffError, RemoteServiceError)):
+            # Always persist an apply_result row; do not swallow audit failures (P20-10).
             try:
                 AuditService(db).record_required(
                     "runner.apply_result",
@@ -210,22 +211,46 @@ def approve_preview(
                         "error": str(exc)[:300],
                     },
                 )
-            except AuditWriteError:
-                pass
+            except AuditWriteError as audit_exc:
+                raise HTTPException(
+                    status_code=503,
+                    detail=(
+                        f"Apply failed ({exc}); audit write also failed: {audit_exc}"
+                    ),
+                ) from audit_exc
         raise _preview_http_error(exc) from exc
-    AuditService(db).record_required(
-        "runner.apply_result",
-        user=user,
-        resource_type=RESOURCE_TYPE,
-        ip_address=client_ip(request),
-        detail={
-            "preview_id": preview_id,
-            "task_id": task_id,
-            "outcome": "applied" if result.applied else "noop",
-            "post_hash": result.post_hash,
-            "paths": result.paths,
-        },
-    )
+    result_detail = {
+        "preview_id": preview_id,
+        "task_id": task_id,
+        "outcome": "applied" if result.applied else "noop",
+        "post_hash": result.post_hash,
+        "paths": result.paths,
+    }
+    try:
+        AuditService(db).record_required(
+            "runner.apply_result",
+            user=user,
+            resource_type=RESOURCE_TYPE,
+            ip_address=client_ip(request),
+            detail=result_detail,
+        )
+    except AuditWriteError as audit_exc:
+        # Apply already succeeded — still write a best-effort result row, then
+        # surface the audit failure (do not pretend success with no audit).
+        AuditService(db).record(
+            "runner.apply_result",
+            user,
+            resource_type=RESOURCE_TYPE,
+            ip_address=client_ip(request),
+            detail={**result_detail, "audit_degraded": True},
+        )
+        raise HTTPException(
+            status_code=503,
+            detail=(
+                "Apply succeeded but the fail-closed audit write failed; "
+                f"check the worktree and audit log ({audit_exc})"
+            ),
+        ) from audit_exc
     return {"preview": _preview_view(consumed), "result": result.to_dict(), "task": svc.get_task(task_id).to_dict()}
 
 

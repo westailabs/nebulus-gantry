@@ -78,7 +78,14 @@ def _tree_hash(worktree: Path, paths: list[str]) -> str:
             digest.update(b"unreadable")
             continue
         try:
-            digest.update(hashlib.sha256(os.read(fd, 1 << 20)).digest())
+            # Hash the full file contents (R2-8), not only the first 1 MiB.
+            hasher = hashlib.sha256()
+            while True:
+                chunk = os.read(fd, 1 << 20)
+                if not chunk:
+                    break
+                hasher.update(chunk)
+            digest.update(hasher.digest())
         finally:
             os.close(fd)
     return digest.hexdigest()

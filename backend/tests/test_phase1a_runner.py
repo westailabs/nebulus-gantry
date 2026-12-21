@@ -50,6 +50,7 @@ from backend.services.runner.worktree import get_or_create_worktree  # noqa: E40
 def runner_env(tmp_path, monkeypatch):
     monkeypatch.setattr(settings, "worktree_root", str(tmp_path / "worktrees"))
     monkeypatch.setattr(settings, "runner_adapter", "mock")
+    monkeypatch.setenv("GANTRY_ENV", "dev")
     monkeypatch.setattr(settings, "runner_url", "")
     monkeypatch.setattr(settings, "apply_url", "")
     monkeypatch.setattr(settings, "internal_token", "")
@@ -404,6 +405,31 @@ class TestAudit:
         state = client.get(f"/api/tasks/previews/{preview['preview_id']}").json()["state"]
         assert state == "created"
 
+    def test_post_apply_result_audit_failure_surfaces_after_apply(self, owner, db):
+        """P20-10 / R2-7: apply succeeds, fail-closed apply_result audit → 503 + row."""
+        client = _client(owner[1])
+        _, data = _plan(client)
+        preview = data["preview"]
+        degraded: list[str] = []
+
+        def flaky(self, action, *args, **kwargs):
+            if action == "runner.apply_result":
+                raise AuditWriteError("result audit down")
+            return object()
+
+        def best_effort(self, action, user, **kwargs):
+            degraded.append(action)
+            return object()
+
+        with patch(
+            "backend.routers.tasks.AuditService.record_required", flaky
+        ), patch("backend.routers.tasks.AuditService.record", best_effort):
+            resp = _approve(client, preview)
+        assert resp.status_code == 503
+        assert "Apply succeeded" in resp.json()["detail"]
+        assert _mock_file(preview).exists()
+        assert "runner.apply_result" in degraded
+
     def test_plan_fails_closed_when_audit_fails(self, owner):
         client = _client(owner[1])
         task_id = client.post("/api/tasks/", json={"prompt": "x"}).json()["id"]
@@ -621,8 +647,10 @@ class TestRemoteServices:
                 body["preview_id"], payload["diff"], payload["worktree_path"]
             ).to_dict()
 
-        monkeypatch.setenv("GANTRY_RUNNER_TOKEN", "runner-tok")
-        monkeypatch.setenv("GANTRY_APPLY_TOKEN", "apply-tok")
+        runner_tok = "r" * 32
+        apply_tok = "a" * 32
+        monkeypatch.setenv("GANTRY_RUNNER_TOKEN", runner_tok)
+        monkeypatch.setenv("GANTRY_APPLY_TOKEN", apply_tok)
         monkeypatch.setattr(settings, "runner_url", "http://gantry-runner:8001")
         monkeypatch.setattr(settings, "apply_url", "http://gantry-apply:8002")
         monkeypatch.setattr(svc_mod, "_post_remote", fake_post)
@@ -639,7 +667,12 @@ class TestRemoteServices:
     def test_runner_app_plan_and_token(self, monkeypatch):
         from backend import runner_app
 
-        monkeypatch.setenv("GANTRY_RUNNER_TOKEN", "tok")
+        runner_tok = "r" * 32
+        apply_tok = "a" * 32
+        monkeypatch.setenv("GANTRY_RUNNER_TOKEN", runner_tok)
+        monkeypatch.setenv("GANTRY_APPLY_TOKEN", apply_tok)
+        monkeypatch.setenv("GANTRY_ENV", "dev")
+        monkeypatch.delenv("GANTRY_INTERNAL_TOKEN", raising=False)
         client = TestClient(runner_app.app)
         worktree = get_or_create_worktree("task-r1")
         body = {"task_id": "task-r1", "prompt": "hi", "worktree_path": str(worktree)}
@@ -648,18 +681,30 @@ class TestRemoteServices:
         assert health["mock_adapter"] is True
         assert health["warning"] == "MOCK_ADAPTER_ACTIVE"
         assert client.post("/internal/plan", json=body).status_code == 401
-        resp = client.post("/internal/plan", json=body, headers={"X-Gantry-Internal-Token": "tok"})
+        resp = client.post(
+            "/internal/plan",
+            json=body,
+            headers={"X-Gantry-Internal-Token": runner_tok},
+        )
         assert resp.status_code == 200
         assert MOCK_FILENAME in resp.json()["diff"]
         assert not (worktree / MOCK_FILENAME).exists()
         bad = dict(body, worktree_path="/tmp")
-        assert client.post("/internal/plan", json=bad, headers={"X-Gantry-Internal-Token": "tok"}).status_code == 400
+        assert client.post(
+            "/internal/plan",
+            json=bad,
+            headers={"X-Gantry-Internal-Token": runner_tok},
+        ).status_code == 400
 
     def test_apply_app_applies_once_and_validates_hash(self, monkeypatch):
         from backend import apply_app
         from backend.services.preview_store import content_hash as hash_payload
 
-        monkeypatch.setenv("GANTRY_APPLY_TOKEN", "atok")
+        runner_tok = "r" * 32
+        apply_tok = "a" * 32
+        monkeypatch.setenv("GANTRY_RUNNER_TOKEN", runner_tok)
+        monkeypatch.setenv("GANTRY_APPLY_TOKEN", apply_tok)
+        monkeypatch.delenv("GANTRY_INTERNAL_TOKEN", raising=False)
         client = TestClient(apply_app.app)
         worktree = get_or_create_worktree("task-a1")
         diff = make_file_diff(MOCK_FILENAME, None, "z\n")
@@ -674,7 +719,7 @@ class TestRemoteServices:
             "content_hash": hash_payload(payload),
             "payload": payload,
         }
-        headers = {"X-Gantry-Internal-Token": "atok"}
+        headers = {"X-Gantry-Internal-Token": apply_tok}
         assert client.get("/health").json()["service"] == "gantry-apply"
         assert client.post("/internal/apply", json=body).status_code == 401
         first = client.post("/internal/apply", json=body, headers=headers).json()

@@ -96,15 +96,20 @@ function ResultBlock({ event }: { event: DispatchEvent }) {
 function ApprovalBlock({ event }: { event: DispatchEvent }) {
   const [resolved, setResolved] = useState<'approved' | 'denied' | null>(null);
   const [loading, setLoading] = useState(false);
+  const [confirmApprove, setConfirmApprove] = useState(false);
   const proposalId = String(event.metadata?.proposal_id || '');
 
   const handleApprove = async () => {
-    if (!proposalId) return;
+    if (!proposalId || !confirmApprove) return;
     setLoading(true);
     try {
-      // Create → explicit Approve → Execute (never auto-approve on execute).
+      // Create → explicit Approve (confirm checked) → Execute.
       const preview = await overlordApi.createProposalPreview(proposalId);
-      await overlordApi.approvePreview(preview.preview_id, preview.content_hash);
+      await overlordApi.approvePreview(
+        preview.preview_id,
+        preview.content_hash,
+        true,
+      );
       await overlordApi.approveProposal(
         proposalId,
         preview.preview_id,
@@ -146,10 +151,20 @@ function ApprovalBlock({ event }: { event: DispatchEvent }) {
               {resolved === 'approved' ? 'Approved' : 'Denied'}
             </span>
           ) : (
-            <div className="flex gap-2">
+            <div className="flex flex-col gap-2">
+              <label className="flex items-center gap-1.5 text-[10px] text-yellow-200/80">
+                <input
+                  type="checkbox"
+                  checked={confirmApprove}
+                  onChange={(e) => setConfirmApprove(e.target.checked)}
+                  data-testid="notification-confirm-approve"
+                />
+                Confirm approve
+              </label>
+              <div className="flex gap-2">
               <button
                 onClick={handleApprove}
-                disabled={loading}
+                disabled={loading || !confirmApprove}
                 className="px-2.5 py-1 bg-green-700/50 hover:bg-green-600/50 border border-green-600/40 text-green-300 text-[10px] font-medium rounded transition-colors disabled:opacity-50"
                 aria-label="Approve proposal"
               >
@@ -163,6 +178,7 @@ function ApprovalBlock({ event }: { event: DispatchEvent }) {
               >
                 Deny
               </button>
+              </div>
             </div>
           )}
         </div>

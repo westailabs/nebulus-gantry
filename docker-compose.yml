@@ -67,7 +67,9 @@ services:
       FORWARDED_ALLOW_IPS: "172.30.0.10"
       HTTPS_ENABLED: ${HTTPS_ENABLED:-false}
       CORS_ORIGINS: ${CORS_ORIGINS:-http://127.0.0.1:${GANTRY_HOST_PORT:-3002},http://localhost:${GANTRY_HOST_PORT:-3002}}
-      NEBULUS_LLM_URL: ${NEBULUS_LLM_URL:-http://ollama:11434}
+      # Default is empty (chat degrades until set). With --profile ollama use http://ollama:11434
+      # after seeding models (see docs/local-testing.md). Host LLM needs docker-compose.egress.yml.
+      NEBULUS_LLM_URL: ${NEBULUS_LLM_URL:-}
       NEBULUS_LLM_API_KEY: ${NEBULUS_LLM_API_KEY:-}
       NEBULUS_DEFAULT_MODEL: ${NEBULUS_DEFAULT_MODEL:-}
       NEBULUS_CHROMA_URL: ${NEBULUS_CHROMA_URL:-}
@@ -83,7 +85,8 @@ services:
       GANTRY_OPENROUTER_ENABLED: ${GANTRY_OPENROUTER_ENABLED:-false}
       GANTRY_PROJECTS_ALLOWED: ${GANTRY_PROJECTS_ALLOWED:-}
       GANTRY_RUNNER_ADAPTER: ${GANTRY_RUNNER_ADAPTER:-mock}
-      GANTRY_ENV: ${GANTRY_ENV:-}
+      # Mock adapter requires an explicit local env (dev/test/local).
+      GANTRY_ENV: ${GANTRY_ENV:-dev}
       GANTRY_WORKTREE_ROOT: ${GANTRY_WORKTREE_ROOT:-/var/lib/gantry/worktrees}
       GANTRY_PREVIEW_TTL_SECONDS: ${GANTRY_PREVIEW_TTL_SECONDS:-900}
       GANTRY_RUNNER_URL: http://gantry-runner:8001
@@ -118,8 +121,10 @@ services:
       GANTRY_DATA_DIR: /tmp/gantry-data
       DATABASE_URL: sqlite:////tmp/gantry-data/gantry.db
       GANTRY_RUNNER_ADAPTER: ${GANTRY_RUNNER_ADAPTER:-mock}
-      GANTRY_ENV: ${GANTRY_ENV:-}
+      GANTRY_ENV: ${GANTRY_ENV:-dev}
+      # Both tokens required at startup (length 32+, must differ; no legacy shared token).
       GANTRY_RUNNER_TOKEN: ${GANTRY_RUNNER_TOKEN:?GANTRY_RUNNER_TOKEN must be set}
+      GANTRY_APPLY_TOKEN: ${GANTRY_APPLY_TOKEN:?GANTRY_APPLY_TOKEN must be set}
       GANTRY_GROK_BINARY: ${GANTRY_GROK_BINARY:-/opt/grok/grok}
       GANTRY_WORKTREE_ROOT: ${GANTRY_WORKTREE_ROOT:-/var/lib/gantry/worktrees}
       GANTRY_WORKSPACES_ROOT: /workspaces
@@ -149,6 +154,8 @@ services:
     environment:
       BIND_HOST: 0.0.0.0
       GANTRY_APP_PORT: "8002"
+      # Both tokens required at startup (pair validation; apply uses APPLY only).
+      GANTRY_RUNNER_TOKEN: ${GANTRY_RUNNER_TOKEN:?GANTRY_RUNNER_TOKEN must be set}
       GANTRY_APPLY_TOKEN: ${GANTRY_APPLY_TOKEN:?GANTRY_APPLY_TOKEN must be set}
       GANTRY_DATA_DIR: /tmp/gantry-data
       DATABASE_URL: sqlite:////tmp/gantry-data/gantry.db
@@ -175,7 +182,8 @@ services:
   ollama:
     profiles:
       - ollama
-    image: ollama/ollama:latest
+    # Pin a release tag (do not use :latest). Models live under HOME (uid 10001).
+    image: ollama/ollama:0.6.5
     restart: unless-stopped
     user: "10001:10001"
     read_only: true
@@ -184,12 +192,18 @@ services:
     security_opt:
       - no-new-privileges:true
     pids_limit: 256
+    environment:
+      HOME: /var/lib/ollama
+      OLLAMA_MODELS: /var/lib/ollama/models
     tmpfs:
       - /tmp:size=256m,mode=1777
     volumes:
-      - ollama-models:/root/.ollama
+      # Writable models dir owned by the runtime user (not /root/.ollama).
+      - ollama-models:/var/lib/ollama
     networks:
       - gantry-internal
+    # gantry-internal is internal:true — ollama cannot pull from the internet.
+    # Seed models first (docs/local-testing.md), or temporarily attach egress.
 
 networks:
   gantry-internal:

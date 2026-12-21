@@ -71,14 +71,3 @@ def get_or_create_worktree(
         path.mkdir(parents=True, exist_ok=True)
         _git(["init", "--quiet"], path)
     return path.resolve()
-
-
-def remove_worktree(task_id: str, *, root: str | Path | None = None) -> None:
-    """Delete a task worktree directory (apply-only writer)."""
-    import shutil
-
-    path = worktree_path_for(task_id, root)
-    # Refuse to remove anything outside the configured root.
-    assert_within_root(path, root)
-    if path.exists():
-        shutil.rmtree(path)

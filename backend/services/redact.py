@@ -8,6 +8,15 @@ _REDACTIONS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"\bghp_[A-Za-z0-9_]{20,}"), "ghp_[REDACTED]"),
     (re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}"), "github_pat_[REDACTED]"),
     (re.compile(r"\bxai-[A-Za-z0-9_\-]{20,}"), "xai-[REDACTED]"),
+    # AWS access key IDs (AKIA… / ASIA…) and secret access key assignments.
+    (re.compile(r"\b((?:AKIA|ASIA)[A-Z0-9]{16})\b"), r"[AWS_KEY_ID_REDACTED]"),
+    (
+        re.compile(
+            r"(?i)\b(AWS_SECRET_ACCESS_KEY)([\"']?\s*[=:]\s*)"
+            r"(\"[^\"]*\"|'[^']*'|[^\s,;&]+)"
+        ),
+        r"\1\2[REDACTED]",
+    ),
     (re.compile(r"(?i)\b(Bearer)\s+[A-Za-z0-9._~+/=\-]+"), r"\1 [REDACTED]"),
     (
         re.compile(r"(?i)\b(Authorization:\s*Basic)\s+[A-Za-z0-9+/=]+"),

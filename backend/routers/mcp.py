@@ -36,20 +36,25 @@ ACTION_MCP_EXECUTE = "mcp.execute_tool"
 
 _PATH_ARG_KEYS = frozenset(
     {
-        "path", "paths", "file", "filename", "filepath", "target", "uri", "url",
+        "path", "paths", "file", "filename", "filepath", "pathname", "name",
+        "target", "uri", "url",
         "dir", "directory", "folder", "source", "root", "cwd", "workdir",
         "glob", "pattern", "location",
+        "src", "dst", "dest", "destination", "input", "output", "repo",
     }
 )
 _PATH_ARG_SUFFIXES = (
-    "_path", "_paths", "_file", "_filepath", "_filename", "_uri", "_url",
+    "_path", "_paths", "_file", "_filepath", "_filename", "_pathname",
+    "_uri", "_url",
     "_dir", "_directory", "_folder", "_root", "_cwd", "_glob", "_pattern",
-    "_location", "_source",
+    "_location", "_source", "_src", "_dst", "_dest", "_destination",
+    "_input", "_output", "_repo", "_name",
 )
 # Keys that look path-like but are not on the allowlist are denied by default.
 _PATHISH_KEY_RE = re.compile(
-    r"(?:^|_)(?:path|paths|file|filepath|filename|uri|url|dir|directory|folder|"
-    r"root|cwd|workdir|glob|pattern|location|source)s?$",
+    r"(?:^|_)(?:path|paths|file|filepath|filename|pathname|name|uri|url|dir|"
+    r"directory|folder|root|cwd|workdir|glob|pattern|location|source|src|dst|"
+    r"dest|destination|input|output|repo)s?$",
     re.IGNORECASE,
 )
 _MAX_DECODE_ROUNDS = 8
@@ -81,12 +86,20 @@ def get_mcp_client() -> MCPClient:
     return MCPClient()
 
 
+def _normalize_arg_key(key: str) -> str:
+    """Lowercase and insert underscores before camelCase boundaries."""
+    raw = str(key).strip()
+    # FooBar / fooBar → foo_bar so CamelCase variants match suffix checks.
+    spaced = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", raw)
+    return spaced.replace("-", "_").lower()
+
+
 def _is_path_arg_key(key: str) -> bool:
-    lowered = str(key).strip().lower()
+    lowered = _normalize_arg_key(key)
     if lowered in _PATH_ARG_KEYS or lowered.endswith(_PATH_ARG_SUFFIXES):
         return True
     # Deny unknown path-like keys by default (P20-4).
-    if _PATHISH_KEY_RE.search(lowered.replace("-", "_")):
+    if _PATHISH_KEY_RE.search(lowered):
         raise ValueError(f"Unrecognized path-like argument key {key!r} refused")
     return False
 
@@ -124,19 +137,42 @@ def _decode_path_value(raw: str) -> str:
     return text.replace("\\", "/")
 
 
-def _assert_realpath_in_roots(candidate: str) -> None:
-    """When GANTRY_MCP_READ_ROOTS is set, require realpath under an allowed root."""
+def _mcp_read_roots() -> list:
     from pathlib import Path
 
     from backend.config import settings
 
-    roots = [Path(r).resolve() for r in (settings.mcp_read_roots or [])]
+    return [Path(r).resolve() for r in (settings.mcp_read_roots or [])]
+
+
+def _assert_realpath_in_roots(candidate: str) -> None:
+    """Require configured roots and that realpath stays under one of them.
+
+    Empty ``GANTRY_MCP_READ_ROOTS`` fails closed (Lookout P20-4). Symlink
+    components are refused via ``lstat`` before ``resolve``.
+    """
+    from pathlib import Path
+
+    roots = _mcp_read_roots()
     if not roots:
-        return
-    # Relative paths are joined under the first root for confinement checks.
+        raise ValueError(
+            "MCP read roots are not configured (GANTRY_MCP_READ_ROOTS); "
+            "path arguments are refused"
+        )
     path = Path(candidate)
     if not path.is_absolute():
         path = roots[0] / path
+    # Refuse if any existing path component is a symlink (even before resolve).
+    probe = Path(path.as_posix())
+    parts = probe.parts
+    accum = Path(parts[0]) if parts else Path(".")
+    for part in parts[1:]:
+        accum = accum / part
+        try:
+            if accum.is_symlink():
+                raise ValueError("Symlink paths rejected for MCP reads")
+        except OSError as exc:
+            raise ValueError("Invalid path") from exc
     try:
         real = path.resolve(strict=False)
     except OSError as exc:
@@ -154,6 +190,9 @@ def _assert_realpath_in_roots(candidate: str) -> None:
 
 def _assert_one_path_safe(raw: str) -> None:
     text = _decode_path_value(raw).strip()
+    # Home / ~user paths are always refused (even with roots configured).
+    if text.startswith("~"):
+        raise ValueError("Home-relative paths (~) rejected for MCP reads")
     scheme = _SCHEME_RE.match(text)
     if scheme:
         scheme_name = scheme.group(1).lower()
@@ -164,28 +203,25 @@ def _assert_one_path_safe(raw: str) -> None:
         # ``file:/etc/x`` and ``file:///etc/x`` are both absolute.
         if not text.startswith("/"):
             text = "/" + text
-    if text.startswith("~") or text.startswith("/") or _DRIVE_RE.match(text.lower()):
-        # Absolute paths only allowed when confined to configured roots.
-        from backend.config import settings
-
-        if not settings.mcp_read_roots:
-            raise ValueError("Absolute paths rejected for MCP reads (Phase 0)")
-        _assert_realpath_in_roots(text)
-        return
+        if text.startswith("~"):
+            raise ValueError("Home-relative paths (~) rejected for MCP reads")
     for seg in text.split("/"):
         _assert_segment_safe(seg)
-    _assert_realpath_in_roots(text)
+    # Absolute, drive, or relative — always confine via roots (fail closed).
+    if text.startswith("/") or _DRIVE_RE.match(text.lower()) or text:
+        _assert_realpath_in_roots(text)
 
 
 def _assert_segment_safe(seg: str) -> None:
     trimmed = seg.strip()
-    if trimmed == "..":
+    # ``..;`` / ``..%00`` style — any segment that begins with ``..`` is traversal.
+    if trimmed == ".." or trimmed.startswith(".."):
         raise ValueError("Path traversal rejected")
     # Windows ignores trailing dots/spaces, so ``...`` / ``.. `` resolve to ``..``.
     if len(trimmed) >= 2 and not trimmed.strip("."):
         raise ValueError("Path traversal rejected")
     if trimmed.startswith("~"):
-        raise ValueError("Absolute paths rejected for MCP reads (Phase 0)")
+        raise ValueError("Home-relative paths (~) rejected for MCP reads")
 
 
 def _walk_path_args(value: Any, *, in_path_key: bool) -> None:

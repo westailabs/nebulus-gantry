@@ -190,16 +190,15 @@ def _get_bool_env(name: str, default: bool = False) -> bool:
 
 
 def _get_runner_adapter() -> str:
-    """Runner adapter (GANTRY_RUNNER_ADAPTER): ``mock`` (default, offline) or ``grok``.
+    """Runner adapter (GANTRY_RUNNER_ADAPTER): ``mock`` (local) or ``grok``.
 
-    Mock stays the local-testing default; ``get_adapter()`` refuses it when
-    ``GANTRY_ENV=production``.
+    Mock requires ``GANTRY_ENV`` in ``dev`` / ``test`` / ``local`` (see adapters).
     """
     return (os.getenv("GANTRY_RUNNER_ADAPTER") or "mock").strip().lower()
 
 
 def _get_gantry_env() -> str:
-    """Deployment label (GANTRY_ENV). Empty for local; ``production`` refuses mock."""
+    """Deployment label (GANTRY_ENV). Compose defaults to ``dev`` for local mock."""
     return (os.getenv("GANTRY_ENV") or "").strip().lower()
 
 
@@ -234,16 +233,16 @@ def _get_preview_ttl_seconds() -> int:
 
 
 def _get_mcp_read_roots() -> list[str]:
-    """Absolute roots MCP read tools may realpath into (GANTRY_MCP_READ_ROOTS)."""
-    return _csv_env("GANTRY_MCP_READ_ROOTS") or (["/workspaces"] if Path("/.dockerenv").exists() else [])
+    """Absolute roots MCP read tools may realpath into (GANTRY_MCP_READ_ROOTS).
+
+    Empty means fail closed: path args are refused until roots are set.
+    Compose defaults to ``/workspaces``.
+    """
+    return _csv_env("GANTRY_MCP_READ_ROOTS")
 
 
-def _token_env(*names: str) -> str:
-    for name in names:
-        value = (os.getenv(name) or "").strip()
-        if value:
-            return value
-    return ""
+def _token_env(name: str) -> str:
+    return (os.getenv(name) or "").strip()
 
 
 @dataclass
@@ -272,20 +271,18 @@ class Settings:
     # Empty URL means in-process; set to proxy plan/apply to the runner/apply services.
     runner_url: str = field(default_factory=lambda: _get_url_env("GANTRY_RUNNER_URL"))
     apply_url: str = field(default_factory=lambda: _get_url_env("GANTRY_APPLY_URL"))
-    # Separate secrets for runner vs apply (legacy GANTRY_INTERNAL_TOKEN accepted as fallback).
+    # Separate secrets for runner vs apply (no shared GANTRY_INTERNAL_TOKEN fallback).
     runner_token: str = field(
-        default_factory=lambda: _token_env("GANTRY_RUNNER_TOKEN", "GANTRY_INTERNAL_TOKEN"),
+        default_factory=lambda: _token_env("GANTRY_RUNNER_TOKEN"),
         repr=False,
     )
     apply_token: str = field(
-        default_factory=lambda: _token_env("GANTRY_APPLY_TOKEN", "GANTRY_INTERNAL_TOKEN"),
+        default_factory=lambda: _token_env("GANTRY_APPLY_TOKEN"),
         repr=False,
     )
-    # Deprecated alias kept for older call sites; prefer runner_token / apply_token.
+    # Deprecated alias: runner token only (do not use as a shared secret).
     internal_token: str = field(
-        default_factory=lambda: _token_env(
-            "GANTRY_INTERNAL_TOKEN", "GANTRY_RUNNER_TOKEN", "GANTRY_APPLY_TOKEN"
-        ),
+        default_factory=lambda: _token_env("GANTRY_RUNNER_TOKEN"),
         repr=False,
     )
     runner_tasks_file: str = field(default_factory=lambda: (os.getenv("GANTRY_RUNNER_TASKS_FILE") or "").strip())

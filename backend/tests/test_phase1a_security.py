@@ -128,14 +128,17 @@ class TestMcpReadPathBypasses:
             None,
             {"path": "docs/readme.md"},
             {"path": "a/b.c/d..e"},
-            {"file": "..hidden"},
+            {"file": ".hidden"},
             {"source_path": "src\\pkg\\mod.py"},
             {"uri": "docs/readme.md"},
             {"query": "../not-a-path-key", "pathology": "/abs", "profile": "~x"},
             {"limit": 5, "recursive": True, "path": None},
         ],
     )
-    def test_safe_or_unrelated_args_allowed(self, args):
+    def test_safe_or_unrelated_args_allowed(self, args, tmp_path, monkeypatch):
+        from backend.config import settings
+
+        monkeypatch.setattr(settings, "mcp_read_roots", [str(tmp_path)])
         assert_mcp_read_path_safe(args)
 
     def test_unrelated_key_names_are_not_flagged(self):
@@ -143,6 +146,13 @@ class TestMcpReadPathBypasses:
         assert_mcp_read_path_safe(
             {"pathway": "/abs", "profile": "/abs", "filetype": "/abs", "directive": "/abs"}
         )
+
+    def test_empty_roots_fail_closed(self, monkeypatch):
+        from backend.config import settings
+
+        monkeypatch.setattr(settings, "mcp_read_roots", [])
+        with pytest.raises(ValueError, match="not configured"):
+            assert_mcp_read_path_safe({"path": "docs/readme.md"})
 
     def test_non_file_uri_rejected(self):
         with pytest.raises(ValueError, match="Non-file"):
@@ -453,6 +463,13 @@ class TestCliWhitespace:
             "grok", "plan", "x", extra_args=["--json-schema", schema]
         )
         assert schema in cmd
+
+    def test_json_schema_refuses_newlines_with_clear_message(self):
+        pretty = '{\n  "type": "object"\n}'
+        with pytest.raises(CliFlagPolicyError, match="single-line"):
+            build_cli_command(
+                "grok", "plan", "x", extra_args=["--json-schema", pretty]
+            )
 
     @pytest.mark.parametrize("flag", ["--deny-tool", "--json-schema"])
     @pytest.mark.parametrize(

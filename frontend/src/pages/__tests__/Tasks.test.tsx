@@ -26,18 +26,46 @@ describe('Tasks page', () => {
       error: null,
       confirmApprove: false,
     });
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string) => {
+        if (String(url).includes('/api/health')) {
+          return {
+            ok: true,
+            json: async () => ({ mock_adapter: true }),
+          } as Response;
+        }
+        return { ok: false, json: async () => ({}) } as Response;
+      }),
+    );
   });
 
   it('renders task prompt and create button', async () => {
     render(<Tasks />);
     expect(screen.getByRole('heading', { name: 'Tasks' })).toBeInTheDocument();
-    expect(screen.getByTestId('mock-adapter-banner')).toHaveTextContent(
-      /MOCK_ADAPTER_ACTIVE/,
-    );
+    await waitFor(() => {
+      expect(screen.getByTestId('mock-adapter-banner')).toHaveTextContent(
+        /MOCK_ADAPTER_ACTIVE/,
+      );
+    });
     expect(screen.getByLabelText(/new task prompt/i)).toBeInTheDocument();
     expect(
       screen.getByRole('button', { name: /create & plan/i }),
     ).toBeDisabled();
+  });
+
+  it('hides mock banner when mock adapter is inactive', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => ({
+        ok: true,
+        json: async () => ({ mock_adapter: false }),
+      }) as Response),
+    );
+    render(<Tasks />);
+    await waitFor(() => {
+      expect(screen.queryByTestId('mock-adapter-banner')).not.toBeInTheDocument();
+    });
   });
 
   it('requires confirm checkbox before approve is enabled', async () => {

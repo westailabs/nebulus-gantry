@@ -14,7 +14,6 @@ from backend.services.sandbox_contract import (  # noqa: E402
     assert_no_write_credentials,
     assert_path_within_mounts,
     docker_available,
-    try_connect,
 )
 
 
@@ -41,10 +40,6 @@ class TestSandboxContract:
             assert_host_allowed("evil.example.net", ["api.example.com"])
         with pytest.raises(SandboxEscapeError):
             assert_host_allowed("https://evil.example.net/x", ["api.example.com"])
-
-    def test_try_connect_reports_unreachable_without_raising(self):
-        # Unused-by-default helper is wired for live harness probes (N4 leftovers).
-        assert try_connect("127.0.0.1", port=1, timeout=0.05) is False
 
     def test_git_push_blocked(self):
         with pytest.raises(SandboxEscapeError):

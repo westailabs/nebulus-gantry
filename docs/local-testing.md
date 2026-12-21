@@ -37,8 +37,9 @@ The only published port is **gantry-web** (default `127.0.0.1:3002`).
 
 ```bash
 cp .env.example .env
-# Required: separate internal tokens (blank refused at start)
-# openssl rand -hex 32  → GANTRY_RUNNER_TOKEN and GANTRY_APPLY_TOKEN
+# Required: distinct internal tokens (each >= 32 chars; legacy GANTRY_INTERNAL_TOKEN refused)
+# openssl rand -hex 32  → GANTRY_RUNNER_TOKEN
+# openssl rand -hex 32  → GANTRY_APPLY_TOKEN  (must differ)
 # Optional: change published port if 3002 is taken
 # GANTRY_HOST_PORT=3010
 
@@ -64,9 +65,28 @@ Optional Ollama profile (in-compose LLM on the internal network):
 ./scripts/gantry-start --detach --profile ollama
 ```
 
-Default runner adapter is **mock** (`GANTRY_RUNNER_ADAPTER=mock`). Health and
-the Tasks UI show `MOCK_ADAPTER_ACTIVE`. Mock is refused when
-`GANTRY_ENV=production`.
+`NEBULUS_LLM_URL` defaults to **empty** (chat degrades until set). Ollama runs
+as uid `10001` with `HOME`/`OLLAMA_MODELS` under the writable `ollama-models`
+volume (`/var/lib/ollama`). It sits on `gantry-internal` (`internal: true`), so
+it **cannot pull** models from the internet. Seed first, then point the API at it:
+
+```bash
+# 1) One-shot pull into the named volume (needs host egress; not on gantry-internal)
+docker volume create nebulus-gantry_ollama-models 2>/dev/null || true
+docker run --rm -u 10001:10001 \
+  -e HOME=/var/lib/ollama -e OLLAMA_MODELS=/var/lib/ollama/models \
+  -v nebulus-gantry_ollama-models:/var/lib/ollama \
+  ollama/ollama:0.6.5 pull gemma2:2b
+# (Compose project prefix may differ — check `docker volume ls | grep ollama`.)
+# 2) Start the profile, then set NEBULUS_LLM_URL=http://ollama:11434 in .env
+```
+
+Image tag is pinned (`ollama/ollama:0.6.5`).
+
+Default runner adapter is **mock** (`GANTRY_RUNNER_ADAPTER=mock`) and requires
+`GANTRY_ENV=dev|test|local` (compose default `dev`). The Tasks UI mock banner
+appears only when `/api/health` reports `mock_adapter: true`. Set
+`GANTRY_RUNNER_ADAPTER=grok` for the real CLI.
 
 ### Host LLM / egress (opt-in)
 
@@ -76,6 +96,12 @@ or give the Grok adapter outbound access:
 ```bash
 docker compose -f docker-compose.yml -f docker-compose.egress.yml up --build -d
 ```
+
+**Colima / shared LTM ports:** `gantry-edge` stays published for the web UI on
+loopback (`127.0.0.1:${GANTRY_HOST_PORT:-3002}`). Making the edge network
+fully internal breaks browser access under Colima. If you run host Chroma /
+other LTM services next to this stack, bind their host ports to `127.0.0.1`
+before starting Gantry so they do not collide with published ports.
 
 **Note:** when other host services listen on `0.0.0.0`, containers on an
 internal network still cannot reach them. Prefer binding host LLM/dev services
@@ -125,12 +151,18 @@ What it does:
    ```bash
    # in .env — names only; set paths for your machine
    GANTRY_RUNNER_ADAPTER=grok
-   GANTRY_GROK_BINARY=/usr/local/bin/grok
-   # Compose should bind-mount the host binary :ro into the runner container
+   GANTRY_GROK_BINARY=/opt/grok/grok
+   # GANTRY_GROK_BINARY_HOST=/path/on/host/to/linux-grok
+   # then: docker compose -f docker-compose.yml -f docker-compose.grok.yml up -d
    ```
 
 3. Restart the stack and run a task from the UI. Plan mode only
    (`build_cli_command` + `--permission-mode plan`); no always-approve flags.
+
+**macOS caveat:** a Homebrew / Desktop Grok binary is Mach-O and will not run
+inside the Linux runner container. Use a Linux build of the CLI (or run the
+grok adapter outside Docker). `--json-schema` values must be compact
+single-line JSON (newlines are refused).
 
 ## Stop and clean up
 
@@ -151,9 +183,10 @@ deletes task worktrees and SQLite data.
 | Port 3002 in use | `GANTRY_HOST_PORT=3010` (and matching `CORS_ORIGINS`) |
 | Cannot reach API from browser | Use the **web** URL only; api/runner/apply are internal |
 | Want host Ollama | Use `docker-compose.egress.yml` + `NEBULUS_LLM_URL=http://host.docker.internal:11434` |
-| compose up fails on tokens | Set `GANTRY_RUNNER_TOKEN` and `GANTRY_APPLY_TOKEN` in `.env` |
-| MOCK_ADAPTER_ACTIVE | Expected locally; set `GANTRY_RUNNER_ADAPTER=grok` or refuse via `GANTRY_ENV=production` |
-| Want in-compose Ollama | `--profile ollama` and point LLM URL at `http://ollama:11434` |
+| compose up fails on tokens | Set distinct 32+ char `GANTRY_RUNNER_TOKEN` / `GANTRY_APPLY_TOKEN`; remove `GANTRY_INTERNAL_TOKEN` |
+| MOCK_ADAPTER_ACTIVE | Expected when `GANTRY_ENV=dev` + adapter=mock; set `GANTRY_RUNNER_ADAPTER=grok` otherwise |
+| Want in-compose Ollama | Seed models (egress once), then `--profile ollama` + `NEBULUS_LLM_URL=http://ollama:11434` |
+| macOS grok binary fails in container | Use a Linux grok binary or run the adapter outside Docker |
 | Admin Docker buttons dead | Expected: `GANTRY_DOCKER_HOST` unset; no docker.sock |
 | Smoke login fails | Set `GANTRY_SMOKE_EMAIL` / `GANTRY_SMOKE_PASSWORD` |
 | Build on Apple Silicon | Use current Docker; bases are multi-arch slim/alpine |

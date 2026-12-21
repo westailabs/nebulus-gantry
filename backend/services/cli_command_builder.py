@@ -215,15 +215,20 @@ def _assert_value_stable_and_no_whitespace(
     form only when original already equals normalized.
 
     With ``allow_internal_spaces`` a plain ASCII space is permitted between
-    non-space characters (no leading/trailing space). With ``allow_newlines``
-    (``--json-schema`` only) ASCII newlines and spaces are allowed for pretty
-    JSON; tabs and non-ASCII spaces are still refused.
+    non-space characters (no leading/trailing space). Newlines are refused
+    even for ``--json-schema`` (P20-9 / R2-9): pass compact single-line JSON.
     """
     if allow_newlines:
-        allowed_ws = {" ", "\n", "\r"}
+        # Intentionally refuse newlines: keep the flag for call-site clarity but
+        # fail with an explicit message so pretty-printed JSON is not accepted.
+        if any(ch in "\n\r" for ch in original + normalized):
+            raise CliFlagPolicyError(
+                "Caller flag value for --json-schema must be compact single-line "
+                "JSON (newlines are refused)"
+            )
         has_bad_ws = any(
-            ch.isspace() and ch not in allowed_ws for ch in original + normalized
-        ) or original != original.strip(" \n\r")
+            ch.isspace() and ch != " " for ch in original + normalized
+        ) or original != original.strip(" ")
     elif allow_internal_spaces:
         has_bad_ws = any(
             ch.isspace() and ch != " " for ch in original + normalized

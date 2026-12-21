@@ -156,9 +156,16 @@ class TestMockProductionGuard:
         from backend.services.runner.adapters import get_adapter
         from backend.services.runner.adapters.mock import MockAdapter
 
-        monkeypatch.delenv("GANTRY_ENV", raising=False)
+        monkeypatch.setenv("GANTRY_ENV", "dev")
         adapter = get_adapter("mock")
         assert isinstance(adapter, MockAdapter)
+
+    def test_mock_refused_when_env_unset(self, monkeypatch):
+        from backend.services.runner.adapters import get_adapter
+
+        monkeypatch.delenv("GANTRY_ENV", raising=False)
+        with pytest.raises(RunnerError, match="GANTRY_ENV"):
+            get_adapter("mock")
 
 
 class TestRedactCliErrors:
@@ -186,6 +193,32 @@ class TestInternalTokensFailClosed:
             require_runner_token_at_startup()
         with pytest.raises(MissingInternalTokenError):
             require_apply_token_at_startup()
+
+    def test_short_and_identical_and_legacy_refused(self, monkeypatch):
+        from backend.services.runner.internal_auth import (
+            MIN_TOKEN_LENGTH,
+            MissingInternalTokenError,
+            validate_token_pair,
+        )
+
+        short = "x" * (MIN_TOKEN_LENGTH - 1)
+        long_a = "a" * MIN_TOKEN_LENGTH
+        long_b = "b" * MIN_TOKEN_LENGTH
+        monkeypatch.delenv("GANTRY_INTERNAL_TOKEN", raising=False)
+        monkeypatch.setenv("GANTRY_RUNNER_TOKEN", short)
+        monkeypatch.setenv("GANTRY_APPLY_TOKEN", long_b)
+        with pytest.raises(MissingInternalTokenError, match="at least"):
+            validate_token_pair()
+        monkeypatch.setenv("GANTRY_RUNNER_TOKEN", long_a)
+        monkeypatch.setenv("GANTRY_APPLY_TOKEN", long_a)
+        with pytest.raises(MissingInternalTokenError, match="different"):
+            validate_token_pair()
+        monkeypatch.setenv("GANTRY_APPLY_TOKEN", long_b)
+        monkeypatch.setenv("GANTRY_INTERNAL_TOKEN", long_a)
+        with pytest.raises(MissingInternalTokenError, match="no longer accepted"):
+            validate_token_pair()
+        monkeypatch.delenv("GANTRY_INTERNAL_TOKEN", raising=False)
+        assert validate_token_pair() == (long_a, long_b)
 
 
 class TestMcpP20PathGuard:
