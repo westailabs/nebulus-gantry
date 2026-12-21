@@ -16,6 +16,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Exact container names are the default allowlist; `GANTRY_DOCKER_ALLOWED_PROJECTS` defaults to empty.
 - Log streams are capped by line count, duration and concurrency. Idle streams end at the duration deadline (not only when a chunk arrives), and a full concurrent-stream cap returns `503` before SSE headers. Invalid `GANTRY_DOCKER_LOG_MAX_LINES` / `GANTRY_DOCKER_LOG_MAX_SECONDS` fail at config load.
 - A failed container inspect returns `503`, not `404`.
+- Login now throttles failed attempts: after 5 failures per email in 5 minutes, or 20 per client IP, POST /api/auth/login returns 429 with Retry-After. Lockouts last 15 minutes and double on repeat, capped by LOGIN_MAX_ESCALATION (default 2: 15, 30, 60 minutes), and repeat lockouts are remembered for 24 hours (LOGIN_ESCALATION_DECAY_SECONDS). Attempts are reserved atomically before the password check, so parallel guesses cannot exceed the limit. A success clears the email bucket and gives back its one IP slot but does not clear the IP bucket. Each lockout is written to the audit log (auth.login_locked) and logged without the email or password, and an admin password reset clears that user's lockout. LOGIN_RATE_LIMIT_ENABLED fails closed: only false, 0, no or off disable it. Also tunable with LOGIN_MAX_ATTEMPTS, LOGIN_WINDOW_SECONDS, LOGIN_LOCKOUT_SECONDS and LOGIN_IP_MAX_ATTEMPTS (0 disables the IP bucket). The run config pins --forwarded-allow-ips 127.0.0.1. See docs/login-rate-limiting.md.
 - Startup refuses to run (`InsecureConfigError`) when CORS credentials are on and `CORS_ORIGINS` contains `*`
   or `null`, has a non-loopback `https://` origin while `HTTPS_ENABLED` is not true, or (with
   `HTTPS_ENABLED=true`) a non-loopback `http://` origin. Set `CORS_ORIGINS` to the exact https origin(s).
@@ -28,6 +29,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Proxy trust is explicit: `--proxy-headers --forwarded-allow-ips 127.0.0.1` (never `*`), one worker.
 - Added `docs/tls-front.md`, sample (not applied) Caddy and nginx TLS front configs in `deploy/tls/`, and
   `GANTRY_ALLOWED_HOSTS` for the Vite dev server.
+
+### Fixed
+
+- Login for an unknown email now does the same bcrypt work as a known one (no timing oracle), and a password over 72 bytes is a counted failed login instead of a 500 with bcrypt 5.
 
 ## [2.3.1] - 2026-11-21
 
