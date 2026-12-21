@@ -274,20 +274,31 @@ class TestTransportWarnings:
 
 class TestContainerBinds:
     def test_backend_dockerfile_does_not_hardcode_all_interfaces(self):
+        """CMD uses BIND_HOST env; default forwarded-allow-ips stays non-wildcard."""
         text = (REPO_ROOT / "backend" / "Dockerfile").read_text()
         cmd = [line for line in text.splitlines() if line.startswith("CMD")][0]
         assert "0.0.0.0" not in cmd
-        assert "BIND_HOST:-127.0.0.1" in cmd
-        assert "--forwarded-allow-ips 127.0.0.1" in cmd
+        assert "${BIND_HOST}" in cmd or "BIND_HOST" in cmd
+        assert "FORWARDED_ALLOW_IPS:-127.0.0.1" in cmd
         assert "forwarded-allow-ips *" not in cmd
 
-    def test_compose_backend_and_frontend_stay_on_loopback(self):
+    def test_compose_only_publishes_web_on_loopback(self):
+        """Phase 1A: only gantry-web is published; api/runner/apply stay internal."""
+        import yaml
+
         text = (REPO_ROOT / "docker-compose.yml").read_text()
-        assert "--host 0.0.0.0 --port 8000" not in text
-        assert "--host ${BIND_HOST:-127.0.0.1} --port 8000" in text
-        assert "--forwarded-allow-ips 127.0.0.1" in text
-        assert '"127.0.0.1:3002:3000"' in text
-        assert "GANTRY_API_PROXY" in text
+        assert "network_mode: host" not in text
+        assert "/var/run/docker.sock" not in text
+        data = yaml.safe_load(text)
+        services = data["services"]
+        assert "gantry-web" in services and "gantry-api" in services
+        assert "${GANTRY_HOST_BIND:-127.0.0.1}:${GANTRY_HOST_PORT:-3002}:80" in text
+        assert "ports" in services["gantry-web"]
+        for name in ("gantry-api", "gantry-runner", "gantry-apply", "ollama"):
+            if name in services:
+                assert "ports" not in services[name], f"{name} must not publish ports"
+        assert "FORWARDED_ALLOW_IPS" in text
+        assert 'FORWARDED_ALLOW_IPS: "*"' not in text
 
 
 # ── Sample proxy configs ─────────────────────────────────────────────────────

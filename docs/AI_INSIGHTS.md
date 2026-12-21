@@ -596,3 +596,11 @@ Not scheduled. Intent-driven task intake, plan decomposition, multi-agent execut
 - **CLI builder**: `build_cli_command` is the only argv path; bypass flags need sandboxed worktree with no write credentials; `--deny-tool` always added.
 - **Audit**: gated paths use `record_required` (fail closed). Best-effort `record()` remains for ordinary chat/query.
 - **Docs**: `docs/phase-0-gates.md`.
+
+## 17. Session Notes — Phase 1A local MVP
+
+- **Compose**: only `gantry-web` is published (`127.0.0.1:${GANTRY_HOST_PORT:-3002}`). `gantry-api` / `gantry-runner` / `gantry-apply` are internal. No `network_mode: host`, no docker.sock. Legacy host stack kept as `docker-compose.legacy-host.yml`.
+- **Worktrees**: runner may create task worktrees; workspace mounts stay `:ro`; only `gantry-apply` applies approved diffs. Default adapter is `mock`.
+- **Previews**: default TTL is **900s** (`GANTRY_PREVIEW_TTL_SECONDS`). Runner approve requires `confirm: true`. Preview store has a `denied` state.
+- **DX**: `./scripts/gantry-start --dry-run`, `make smoke`, `docs/local-testing.md`.
+- **Tests that assert Dockerfile/compose bind text** must follow Phase 1A (web-only publish, `FORWARDED_ALLOW_IPS` env) — see `test_tls_hardening.TestContainerBinds`.

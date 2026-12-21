@@ -128,6 +128,20 @@ def create_task(
     return task.to_dict()
 
 
+@router.get("", include_in_schema=False)
+@router.get("/")
+def list_tasks(
+    user=Depends(get_current_user),
+    svc: RunnerService = Depends(get_runner_service),
+):
+    """List tasks visible to the caller (own tasks, or all for admin)."""
+    items = []
+    for task in svc.tasks.list():
+        if _can_access(user, task.created_by):
+            items.append(task.to_dict())
+    return {"tasks": items}
+
+
 @router.get("/previews/{preview_id}")
 def get_preview(
     preview_id: str,

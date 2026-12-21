@@ -496,16 +496,18 @@ class TestLoginClientIp:
         assert self._fail_as(c, "d@test.com", "198.51.100.8").status_code == 401
 
     def test_run_config_sets_forwarded_allow_ips_explicitly(self):
-        """The repo's run config pins the trusted proxy list instead of relying on a default."""
+        """Phase 1A pins a non-wildcard forwarded-allow-ips via env (default loopback)."""
         from pathlib import Path
 
         root = Path(__file__).resolve().parents[2]
         dockerfile = (root / "backend" / "Dockerfile").read_text()
         compose = (root / "docker-compose.yml").read_text()
-        assert "--forwarded-allow-ips 127.0.0.1" in dockerfile
-        assert "--forwarded-allow-ips 127.0.0.1" in compose
+        assert "forwarded-allow-ips" in dockerfile
+        assert "FORWARDED_ALLOW_IPS:-127.0.0.1" in dockerfile
+        assert "FORWARDED_ALLOW_IPS" in compose
         assert "--forwarded-allow-ips *" not in dockerfile
         assert "--forwarded-allow-ips *" not in compose
+        assert 'FORWARDED_ALLOW_IPS: "*"' not in compose
 
     def test_trusted_proxy_spoofed_left_entries_are_ignored(self, monkeypatch):
         """The right-most untrusted entry wins, so a client-supplied prefix is harmless."""

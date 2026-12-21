@@ -111,6 +111,12 @@ class TaskStore:
                     return task
         return None
 
+    def list(self) -> list[Task]:
+        """Return tasks newest-first (by ``created_at``)."""
+        with self._lock:
+            items = list(self._tasks.values())
+        return sorted(items, key=lambda t: t.created_at, reverse=True)
+
     def clear(self) -> None:
         with self._lock:
             self._tasks.clear()

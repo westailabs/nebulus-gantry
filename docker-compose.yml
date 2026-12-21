@@ -66,7 +66,8 @@ services:
       BIND_HOST: 0.0.0.0
       GANTRY_APP_PORT: "8000"
       # nginx (gantry-web) is the only client; it sets X-Forwarded-For. api is not published.
-      FORWARDED_ALLOW_IPS: "*"
+      # Trust X-Forwarded-* only from the web proxy on the compose network.
+      FORWARDED_ALLOW_IPS: "127.0.0.1,::1,gantry-web"
       HTTPS_ENABLED: ${HTTPS_ENABLED:-false}
       CORS_ORIGINS: ${CORS_ORIGINS:-http://127.0.0.1:${GANTRY_HOST_PORT:-3002},http://localhost:${GANTRY_HOST_PORT:-3002}}
       NEBULUS_LLM_URL: ${NEBULUS_LLM_URL:-http://ollama:11434}
@@ -126,11 +127,9 @@ services:
       - -c
       - exec uvicorn backend.runner_app:app --host "$$BIND_HOST" --port 8001
     volumes:
-      # Runner reads worktrees and workspaces; it cannot write either.
-      - type: volume
-        source: gantry-worktrees
-        target: /var/lib/gantry/worktrees
-        read_only: true
+      # Runner may create task worktrees; workspace mounts stay read-only.
+      # Only gantry-apply applies approved diffs into worktrees.
+      - gantry-worktrees:/var/lib/gantry/worktrees
       - type: bind
         source: ${GANTRY_WORKSPACES_DIR:-./workspaces}
         target: /workspaces

@@ -63,9 +63,14 @@ Review reports use two ID namespaces so numbers do not collide:
 - ~~**Log-stream nits:**~~ **Closed (Phase 1A):** `GANTRY_DOCKER_LOG_MAX_BYTES` (default 1,000,000) alongside line/second caps; hard ceilings 100,000 lines / 3600 s / 50,000,000 bytes (also applied to `tail`); lines are redacted (`sk-…`, `Bearer …`, `password=`/`token:`/`api_key` style pairs) before yield; reader threads stop when the consumer closes. Tests: `TestLogStreamHardening`.
 - Two-person approval (distinct approver from creator) using the designed-in approver role.
 
-## Out of scope
+## Out of scope (Phase 0)
 
 Runner, panes, autopilot loop, mounts, memory product features, connectors, PWA, license change, merges, and deploys.
+
+Phase 1A delivers the local Compose stack, runner/apply services, and Tasks UI
+(see `docs/features/phase-1a-local-mvp.md` and `docs/local-testing.md`). Still out
+of scope for 1A: multi-agent panes, autopilot, Jira/Confluence/GCP connectors,
+Neo4j memory, PWA, raw-Cypher tools.
 
 ## Commands
 
