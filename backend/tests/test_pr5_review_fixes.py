@@ -3,7 +3,6 @@ assert the fixed behaviour."""
 import asyncio
 import json
 import logging
-import os
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
