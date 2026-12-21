@@ -26,6 +26,9 @@ from backend.schemas.dispatch import (
 
 logger = logging.getLogger(__name__)
 
+# Gated dispatch never honours the client-supplied ``context.trust_level``.
+SERVER_TRUST_LEVEL = "standard"
+
 
 # ── Intent Classification ────────────────────────────────────────────────────
 
@@ -399,9 +402,8 @@ class ConversationRouter:
             # Execute ONLY the frozen payload — never live client message/context.
             from backend.schemas.dispatch import DispatchContext
 
-            trust = (
-                request.context.trust_level if request.context else "standard"
-            )
+            # trust_level is server-set; client request.context.trust_level is ignored.
+            trust = SERVER_TRUST_LEVEL
             frozen_request = request.model_copy(
                 update={
                     "user_message": frozen_task,

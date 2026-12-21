@@ -113,6 +113,12 @@ def _get_docker_allowed_projects() -> list[str]:
     return _csv_env("GANTRY_DOCKER_ALLOWED_PROJECTS")
 
 
+DOCKER_LOG_MAX_LINES_CEILING = 100_000
+DOCKER_LOG_MAX_SECONDS_CEILING = 3600.0
+DOCKER_LOG_MAX_BYTES_CEILING = 50_000_000
+DOCKER_LOG_MAX_BYTES_DEFAULT = 1_000_000
+
+
 def _get_docker_log_max_lines() -> int:
     """Max lines per admin log stream (GANTRY_DOCKER_LOG_MAX_LINES)."""
     raw = os.getenv("GANTRY_DOCKER_LOG_MAX_LINES")
@@ -124,7 +130,21 @@ def _get_docker_log_max_lines() -> int:
         raise ValueError(
             "GANTRY_DOCKER_LOG_MAX_LINES must be an integer"
         ) from exc
-    return max(1, value)
+    return min(max(1, value), DOCKER_LOG_MAX_LINES_CEILING)
+
+
+def _get_docker_log_max_bytes() -> int:
+    """Max bytes per admin log stream (GANTRY_DOCKER_LOG_MAX_BYTES)."""
+    raw = os.getenv("GANTRY_DOCKER_LOG_MAX_BYTES")
+    if raw is None or not str(raw).strip():
+        return DOCKER_LOG_MAX_BYTES_DEFAULT
+    try:
+        value = int(str(raw).strip())
+    except ValueError as exc:
+        raise ValueError(
+            "GANTRY_DOCKER_LOG_MAX_BYTES must be an integer"
+        ) from exc
+    return min(max(1, value), DOCKER_LOG_MAX_BYTES_CEILING)
 
 
 def _get_docker_log_max_seconds() -> float:
@@ -142,7 +162,7 @@ def _get_docker_log_max_seconds() -> float:
         raise ValueError(
             "GANTRY_DOCKER_LOG_MAX_SECONDS must be a finite number"
         )
-    return max(1.0, value)
+    return min(max(1.0, value), DOCKER_LOG_MAX_SECONDS_CEILING)
 
 
 def _get_atom_base_url() -> str:
@@ -173,6 +193,7 @@ class Settings:
     docker_allowed_projects: list[str] = field(default_factory=_get_docker_allowed_projects)
     docker_log_max_lines: int = field(default_factory=_get_docker_log_max_lines)
     docker_log_max_seconds: float = field(default_factory=_get_docker_log_max_seconds)
+    docker_log_max_bytes: int = field(default_factory=_get_docker_log_max_bytes)
     atom_base_url: str = field(default_factory=_get_atom_base_url)
     demo_mode: bool = field(default_factory=_get_demo_mode)
     demo_firm_name: str = field(default_factory=_get_demo_firm_name)

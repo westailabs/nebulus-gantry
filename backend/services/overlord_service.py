@@ -6,6 +6,7 @@ or overlord.yml is missing.
 from __future__ import annotations
 
 import logging
+import math
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any
@@ -229,21 +230,109 @@ class OverlordService:
             raise PreviewError("Frozen dispatch payload missing steps")
         if not isinstance(steps, list):
             raise PreviewError("Frozen dispatch payload steps must be a list")
-        required = ("id", "action", "project")
+        seen_ids: set[str] = set()
         for i, step in enumerate(steps):
-            if not isinstance(step, dict):
-                raise PreviewError(
-                    f"Frozen dispatch step[{i}] must be an object"
-                )
-            missing = [k for k in required if k not in step or step[k] in (None, "")]
-            if missing:
-                raise PreviewError(
-                    f"Frozen dispatch step[{i}] missing required fields: "
-                    + ", ".join(missing)
-                )
+            OverlordService._validate_frozen_step(i, step, seen_ids)
+        for i, step in enumerate(steps):
+            for dep in step.get("dependencies") or []:
+                if dep not in seen_ids:
+                    raise PreviewError(
+                        f"Frozen dispatch step[{i}] depends on unknown step id {dep!r}"
+                    )
+                if dep == step["id"]:
+                    raise PreviewError(
+                        f"Frozen dispatch step[{i}] cannot depend on itself"
+                    )
+        OverlordService._check_acyclic(steps)
+        OverlordService._check_number_or_null(
+            payload.get("estimated_duration"), "estimated_duration"
+        )
         scope = payload.get("scope")
         if scope is not None and not isinstance(scope, dict):
             raise PreviewError("Frozen dispatch payload scope must be an object")
+        projects = (scope or {}).get("projects")
+        if projects is not None and (
+            not isinstance(projects, list)
+            or any(not isinstance(p, str) or not p.strip() for p in projects)
+        ):
+            raise PreviewError(
+                "Frozen dispatch scope.projects must be a list of non-empty strings"
+            )
+
+    @staticmethod
+    def _validate_frozen_step(
+        i: int, step: Any, seen_ids: set[str]
+    ) -> None:
+        """Type and shape checks for one frozen step; records its id in ``seen_ids``."""
+        from backend.services.preview_store import PreviewError
+
+        if not isinstance(step, dict):
+            raise PreviewError(f"Frozen dispatch step[{i}] must be an object")
+        for key in ("id", "action", "project"):
+            value = step.get(key)
+            if value is None or value == "":
+                raise PreviewError(
+                    f"Frozen dispatch step[{i}] missing required fields: {key}"
+                )
+            if not isinstance(value, str) or not value.strip():
+                raise PreviewError(
+                    f"Frozen dispatch step[{i}] {key} must be a non-empty string"
+                )
+        if step["id"] in seen_ids:
+            raise PreviewError(
+                f"Frozen dispatch step[{i}] has duplicate id {step['id']!r}"
+            )
+        seen_ids.add(step["id"])
+        OverlordService._check_number_or_null(
+            step.get("timeout"), f"step[{i}] timeout"
+        )
+        OverlordService._check_number_or_null(
+            step.get("estimated_duration"), f"step[{i}] estimated_duration"
+        )
+        deps = step.get("dependencies")
+        if deps is not None and (
+            not isinstance(deps, list) or any(not isinstance(d, str) for d in deps)
+        ):
+            raise PreviewError(
+                f"Frozen dispatch step[{i}] dependencies must be a list of strings"
+            )
+        model_tier = step.get("model_tier")
+        if model_tier is not None and not isinstance(model_tier, str):
+            raise PreviewError(
+                f"Frozen dispatch step[{i}] model_tier must be a string or null"
+            )
+
+    @staticmethod
+    def _check_number_or_null(value: Any, label: str) -> None:
+        from backend.services.preview_store import PreviewError
+
+        if value is None:
+            return
+        if (
+            isinstance(value, bool)
+            or not isinstance(value, (int, float))
+            or not math.isfinite(value)
+            or value < 0
+        ):
+            raise PreviewError(
+                f"Frozen dispatch {label} must be a non-negative number or null"
+            )
+
+    @staticmethod
+    def _check_acyclic(steps: list[dict[str, Any]]) -> None:
+        from backend.services.preview_store import PreviewError
+
+        remaining = {s["id"]: set(s.get("dependencies") or []) for s in steps}
+        while remaining:
+            ready = [sid for sid, deps in remaining.items() if not deps]
+            if not ready:
+                raise PreviewError(
+                    "Frozen dispatch steps contain a dependency cycle"
+                )
+            for sid in ready:
+                del remaining[sid]
+            for deps in remaining.values():
+                deps.difference_update(ready)
 
     @staticmethod
     def _plan_from_frozen_payload(payload: dict[str, Any]) -> DispatchPlan:

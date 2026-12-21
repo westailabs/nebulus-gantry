@@ -139,6 +139,7 @@ or LLM calls. Rehearsal threads are deleted afterwards unless you pass `--keep-t
 - The table is append-only at the application layer only. It is not tamper-evident (no hash chain
   or WORM storage). There is no retention policy, and unauthenticated failed logins
   (`auth.login_failed` rows) aren't rate-limited.
-- Literal `<think>` / `</think>` text in a real answer is over-stripped (N4). This is acceptable for
+- Literal `<think>` / `</think>` text in a real answer is over-stripped (PR #4 review note; not Plumb N4 in
+  `docs/phase-0-gates.md`, which is the post-stream audit item). This is acceptable for
   the demo.
 - `client_ip` uses the socket peer address. `X-Forwarded-For` behind a trusted proxy is not handled yet.

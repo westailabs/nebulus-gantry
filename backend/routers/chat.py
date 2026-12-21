@@ -791,6 +791,25 @@ def set_conversation_document_scope(
 # ── Overlord Dispatch Endpoint ───────────────────────────────────────────────
 
 
+AUDIT_INCOMPLETE_MESSAGE = (
+    "Audit record could not be written; this action is incomplete and must "
+    "not be treated as successful"
+)
+
+
+def _audit_incomplete_event(error_event):
+    """SSE error sent when the trailing chat.dispatch audit fails (fail-closed sentinel)."""
+    return error_event(AUDIT_INCOMPLETE_MESSAGE, audit_failed=True, incomplete=True)
+
+
+def _audit_best_effort(audit_fn, outcome, error_type, route, start) -> None:
+    """Audit on aborted/errored streams where no further SSE can be yielded."""
+    try:
+        audit_fn(outcome, error_type, route, start)
+    except AuditWriteError:
+        logger.exception("Fail-closed audit write failed after chat.dispatch")
+
+
 @router.post("/dispatch")
 async def dispatch_message(  # noqa: C901
     request: DispatchRequest,
@@ -852,6 +871,7 @@ async def dispatch_message(  # noqa: C901
             start_time = time.monotonic()
             full_text = ""
             outcome, error_type = "client_aborted", None
+            audited = False
             try:
                 try:
                     async for chunk in llm.stream_chat(messages):
@@ -871,9 +891,18 @@ async def dispatch_message(  # noqa: C901
 
                 generation_time_ms = int((time.monotonic() - start_time) * 1000)
                 meta = _build_token_meta(llm, messages, full_text, generation_time_ms)
+                # N4: audit while the stream is still open so a failure can be surfaced.
+                audited = True
+                try:
+                    _audit(outcome, error_type, "local", start_time)
+                except AuditWriteError:
+                    logger.exception("Fail-closed audit write failed after chat.dispatch")
+                    yield _audit_incomplete_event(error_event).to_sse()
+                    return
                 yield f"event: done\ndata: {json.dumps(meta)}\n\n"
             finally:
-                _audit(outcome, error_type, "local", start_time)
+                if not audited:
+                    _audit_best_effort(_audit, outcome, error_type, "local", start_time)
 
         return StreamingResponse(fallback_generate(), media_type="text/event-stream")
 
@@ -883,25 +912,33 @@ async def dispatch_message(  # noqa: C901
     router_svc = get_conversation_router()
 
     async def generate():
+        from backend.schemas.dispatch import error_event
+
         start_time = time.monotonic()
         outcome, error_type = "client_aborted", None
+        audited = False
         try:
             async for event in router_svc.route_message(request, actor=user):
                 yield event.to_sse()
-            yield "data: [DONE]\n\n"
             outcome = "completed"
+            # N4: write the trailing audit while the stream is still open. If it
+            # fails, tell the client (no [DONE]) so it can treat the action as
+            # incomplete instead of silently succeeding.
+            audited = True
+            try:
+                _audit(outcome, error_type, "overlord", start_time)
+            except AuditWriteError:
+                logger.exception("Fail-closed audit write failed after chat.dispatch")
+                yield _audit_incomplete_event(error_event).to_sse()
+                return
+            yield "data: [DONE]\n\n"
         except (GeneratorExit, asyncio.CancelledError):
             raise
         except Exception as e:
             outcome, error_type = "error", type(e).__name__
             raise
         finally:
-            try:
-                _audit(outcome, error_type, "overlord", start_time)
-            except AuditWriteError:
-                logger.exception("Fail-closed audit write failed after chat.dispatch")
-                if write_intent and outcome == "completed":
-                    # Stream already finished; surface as trailing error event if possible.
-                    pass
+            if not audited:
+                _audit_best_effort(_audit, outcome, error_type, "overlord", start_time)
 
     return StreamingResponse(generate(), media_type="text/event-stream")

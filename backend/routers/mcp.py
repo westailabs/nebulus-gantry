@@ -2,8 +2,10 @@
 from __future__ import annotations
 
 import logging
-from pathlib import Path
+import re
+import unicodedata
 from typing import Any
+from urllib.parse import unquote
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, Field
@@ -33,8 +35,18 @@ router = APIRouter(prefix="/api/mcp", tags=["mcp"])
 ACTION_MCP_EXECUTE = "mcp.execute_tool"
 
 _PATH_ARG_KEYS = frozenset(
-    {"path", "file", "filename", "filepath", "target", "uri"}
+    {
+        "path", "file", "filename", "filepath", "target", "uri",
+        "dir", "directory", "folder",
+    }
 )
+_PATH_ARG_SUFFIXES = (
+    "_path", "_file", "_filepath", "_filename", "_uri",
+    "_dir", "_directory", "_folder",
+)
+_MAX_DECODE_ROUNDS = 8
+_DRIVE_RE = re.compile(r"^[a-z]:")
+_SCHEME_RE = re.compile(r"^([a-z][a-z0-9+.\-]*):(?://)?", re.IGNORECASE)
 
 
 class ExecuteToolRequest(BaseModel):
@@ -57,28 +69,83 @@ def get_mcp_client() -> MCPClient:
     return MCPClient()
 
 
+def _is_path_arg_key(key: str) -> bool:
+    lowered = str(key).strip().lower()
+    return lowered in _PATH_ARG_KEYS or lowered.endswith(_PATH_ARG_SUFFIXES)
+
+
+def _decode_path_value(raw: str) -> str:
+    """Percent-decode (including nested encodings) and normalize a path-ish arg."""
+    if "\x00" in raw:
+        raise ValueError("Invalid path")
+    text = raw
+    for _ in range(_MAX_DECODE_ROUNDS):
+        decoded = unquote(text)
+        if decoded == text:
+            break
+        text = decoded
+    else:
+        raise ValueError("Invalid path encoding")
+    text = unicodedata.normalize("NFKC", text)
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in text):
+        raise ValueError("Invalid path")
+    return text.replace("\\", "/")
+
+
+def _assert_one_path_safe(raw: str) -> None:
+    text = _decode_path_value(raw).strip()
+    scheme = _SCHEME_RE.match(text)
+    if scheme and scheme.group(1).lower() == "file":
+        text = text[scheme.end():]
+        # ``file:/etc/x`` and ``file:///etc/x`` are both absolute.
+        if not text.startswith("/"):
+            text = "/" + text
+    elif scheme and "://" in text[: scheme.end()]:
+        # Non-file URI: only the path part is meaningful for traversal.
+        text = text[scheme.end():].split("?", 1)[0].split("#", 1)[0]
+        for seg in text.split("/"):
+            _assert_segment_safe(seg)
+        return
+    if text.startswith("~") or text.startswith("/") or _DRIVE_RE.match(text.lower()):
+        raise ValueError("Absolute paths rejected for MCP reads (Phase 0)")
+    for seg in text.split("/"):
+        _assert_segment_safe(seg)
+
+
+def _assert_segment_safe(seg: str) -> None:
+    trimmed = seg.strip()
+    if trimmed == "..":
+        raise ValueError("Path traversal rejected")
+    # Windows ignores trailing dots/spaces, so ``...`` / ``.. `` resolve to ``..``.
+    if len(trimmed) >= 2 and not trimmed.strip("."):
+        raise ValueError("Path traversal rejected")
+    if trimmed.startswith("~"):
+        raise ValueError("Absolute paths rejected for MCP reads (Phase 0)")
+
+
+def _walk_path_args(value: Any, *, in_path_key: bool) -> None:
+    if isinstance(value, dict):
+        for key, child in value.items():
+            _walk_path_args(child, in_path_key=_is_path_arg_key(key))
+    elif isinstance(value, (list, tuple)):
+        for child in value:
+            _walk_path_args(child, in_path_key=in_path_key)
+    elif in_path_key and value is not None:
+        _assert_one_path_safe(str(value))
+
+
 def assert_mcp_read_path_safe(args: dict[str, Any] | None) -> None:
     """Reject path-traversal and absolute paths on MCP read tool args.
 
     Phase 0 cheap confinement: Gantry does not know the MCP server's roots,
-    so absolute paths are refused and ``..`` segments are rejected. Deeper
-    root confinement is a Phase 1 follow-up once roots are advertised.
+    so absolute paths are refused and ``..`` segments are rejected. Values are
+    percent-decoded (repeatedly), NFKC-normalized and backslash-normalized
+    before checks. Path-like keys are the known set plus any key ending in
+    ``_path`` / ``_file`` / ``_filepath`` / ``_filename`` / ``_uri`` (and
+    dir/folder variants), including inside nested dicts and lists. Deeper root
+    confinement is a Phase 1 follow-up once roots are advertised.
     """
-    for key, value in (args or {}).items():
-        if key.lower() not in _PATH_ARG_KEYS:
-            continue
-        raw = str(value)
-        if "\x00" in raw:
-            raise ValueError("Invalid path")
-        # Strip file:// for absolute detection
-        candidate = raw[7:] if raw.startswith("file://") else raw
-        parts = Path(candidate).parts
-        if ".." in parts:
-            raise ValueError("Path traversal rejected")
-        if Path(candidate).is_absolute() or candidate.startswith("~"):
-            raise ValueError(
-                "Absolute paths rejected for MCP reads (Phase 0)"
-            )
+    _walk_path_args(args or {}, in_path_key=False)
 
 
 @router.get("/tools")

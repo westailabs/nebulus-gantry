@@ -213,6 +213,10 @@ def approve_preview(
 
     Audit runs *before* state change so a failed audit never leaves an
     approved preview. Phase 0: self-approval is accepted (single-operator).
+
+    R3-4 note: this legacy contract does not take ``confirm``; the strict
+    separate-confirm step (``confirm: true``) is enforced on the runner
+    ``POST /api/tasks/previews/{id}/approve`` route instead.
     """
     from backend.services.preview_store import get_preview_store
 

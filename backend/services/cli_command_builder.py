@@ -57,6 +57,12 @@ _ALLOWED_EXTRA_FLAGS: frozenset[str] = frozenset(
     }
 )
 
+# Flags whose values legitimately contain internal ASCII spaces (for example
+# ``shell(git push)`` or compact ``{"type": "object"}`` JSON). All other flags
+# still refuse any whitespace. Tabs, newlines and non-ASCII spaces are rejected
+# everywhere; leading/trailing spaces are rejected even for these flags.
+_SPACE_ALLOWED_FLAGS: frozenset[str] = frozenset({"--deny-tool", "--json-schema"})
+
 # Explicit zero-width / soft-hyphen / bidi marks stripped before ASCII checks.
 # Remaining Cf/Cc characters are also stripped via unicodedata.category.
 _ZERO_WIDTH_CHARS = (
@@ -196,17 +202,26 @@ def _assert_ascii_only(normalized: str, *, original: str) -> None:
 
 
 def _assert_value_stable_and_no_whitespace(
-    original: str, normalized: str
+    original: str, normalized: str, *, allow_internal_spaces: bool = False
 ) -> None:
     """Reject values that change under normalize or contain whitespace.
 
     Soft-hyphen / format chars and NBSP (NFKC → space) must not reach argv
     as the raw original; callers either fail closed or emit the normalized
     form only when original already equals normalized.
+
+    With ``allow_internal_spaces`` a plain ASCII space is permitted between
+    non-space characters (no leading/trailing space, no tabs/newlines).
     """
-    if any(ch.isspace() for ch in normalized) or any(
-        ch.isspace() for ch in original
-    ):
+    if allow_internal_spaces:
+        has_bad_ws = any(
+            ch.isspace() and ch != " " for ch in original + normalized
+        ) or original != original.strip(" ")
+    else:
+        has_bad_ws = any(ch.isspace() for ch in normalized) or any(
+            ch.isspace() for ch in original
+        )
+    if has_bad_ws:
         raise CliFlagPolicyError(
             f"Caller flag value {original!r} contains whitespace"
         )
@@ -322,7 +337,11 @@ def _validate_extra_flag_value(
     if value is None:
         return None
     normalized_value = _normalize_cli_value(value)
-    _assert_value_stable_and_no_whitespace(value, normalized_value)
+    _assert_value_stable_and_no_whitespace(
+        value,
+        normalized_value,
+        allow_internal_spaces=name in _SPACE_ALLOWED_FLAGS,
+    )
     _assert_ascii_only(normalized_value, original=value)
     if name == "--sandbox":
         if normalized_value.strip().lower() in _SANDBOX_DISABLE_VALUES:
@@ -354,7 +373,8 @@ def _sanitize_extra_args(
     args = list(extra_args)
     sanitized: list[str] = []
     while i < len(args):
-        token = args[i].strip()
+        raw_token = args[i]
+        token = raw_token.strip()
         if not token:
             i += 1
             continue
@@ -362,6 +382,10 @@ def _sanitize_extra_args(
             raise CliFlagPolicyError(
                 f"Caller must not pass approval-bypass flag {token!r}; "
                 "use mode='autopilot' with a SandboxContext instead"
+            )
+        if token.startswith("-") and raw_token != token:
+            raise CliFlagPolicyError(
+                f"Caller flag {raw_token!r} has surrounding whitespace"
             )
         name = _flag_name(token)
         if name.startswith("-"):
