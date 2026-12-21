@@ -187,6 +187,25 @@ def approve_preview(
         raise HTTPException(status_code=400, detail="Approval requires confirm=true")
     preview = _load_preview(svc, preview_id, user)
     task_id = preview.payload.get("task_id")
+    pending_detail = {
+        "preview_id": preview_id,
+        "task_id": task_id,
+        "outcome": "pending",
+    }
+    # Pending row before mutate (P20-10 / R2-7); fail closed if we cannot record intent.
+    try:
+        AuditService(db).record_required(
+            "runner.apply_result",
+            user=user,
+            resource_type=RESOURCE_TYPE,
+            ip_address=client_ip(request),
+            detail=pending_detail,
+        )
+    except AuditWriteError as audit_exc:
+        raise HTTPException(
+            status_code=503,
+            detail=f"Cannot record pending apply audit: {audit_exc}",
+        ) from audit_exc
     try:
         consumed, result = svc.approve_and_apply(
             preview_id,
@@ -197,7 +216,7 @@ def approve_preview(
         )
     except (PreviewError, AuditWriteError, RunnerError) as exc:
         if isinstance(exc, (ApplyError, InvalidDiffError, RemoteServiceError)):
-            # Always persist an apply_result row; do not swallow audit failures (P20-10).
+            # Finalize pending as error; do not swallow audit failures.
             try:
                 AuditService(db).record_required(
                     "runner.apply_result",
@@ -226,6 +245,7 @@ def approve_preview(
         "post_hash": result.post_hash,
         "paths": result.paths,
     }
+    audit_incomplete = False
     try:
         AuditService(db).record_required(
             "runner.apply_result",
@@ -234,9 +254,8 @@ def approve_preview(
             ip_address=client_ip(request),
             detail=result_detail,
         )
-    except AuditWriteError as audit_exc:
-        # Apply already succeeded — still write a best-effort result row, then
-        # surface the audit failure (do not pretend success with no audit).
+    except AuditWriteError:
+        # Apply already succeeded — best-effort finalize, return 200 with flag (R2-7).
         AuditService(db).record(
             "runner.apply_result",
             user,
@@ -244,14 +263,15 @@ def approve_preview(
             ip_address=client_ip(request),
             detail={**result_detail, "audit_degraded": True},
         )
-        raise HTTPException(
-            status_code=503,
-            detail=(
-                "Apply succeeded but the fail-closed audit write failed; "
-                f"check the worktree and audit log ({audit_exc})"
-            ),
-        ) from audit_exc
-    return {"preview": _preview_view(consumed), "result": result.to_dict(), "task": svc.get_task(task_id).to_dict()}
+        audit_incomplete = True
+    payload = {
+        "preview": _preview_view(consumed),
+        "result": result.to_dict(),
+        "task": svc.get_task(task_id).to_dict(),
+    }
+    if audit_incomplete:
+        payload["audit_incomplete"] = True
+    return payload
 
 
 @router.get("/{task_id}")

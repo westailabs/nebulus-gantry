@@ -4,10 +4,13 @@
 #   # Set GANTRY_RUNNER_TOKEN and GANTRY_APPLY_TOKEN (required; blank refused at start)
 #   ./scripts/gantry-start --detach
 #
-# Only gantry-web is published (loopback by default). api/runner/apply/ollama live on
-# an *internal* bridge with no host egress. gantry-web and gantry-api share gantry-edge
-# so the proxy can reach the API. Host LLM / host.docker.internal requires the opt-in
-# override: docker-compose.egress.yml (off by default).
+# Only gantry-web is published (loopback by default). gantry-edge is NOT internal:
+# it carries gantry-web only (published UI). gantry-api / runner / apply / ollama
+# live on gantry-internal (internal: true, no host egress). gantry-web also joins
+# gantry-internal so nginx can proxy to the API. Host LLM / host.docker.internal
+# requires the opt-in override: docker-compose.egress.yml (off by default).
+# Outbound from api/runner should go through an allowlisting egress proxy (not
+# shipped here); do not assume 127.0.0.1 host binds protect Colima/lima LTM.
 #
 # Legacy host-network stack: deploy/legacy/docker-compose.host.yml (reference only).
 
@@ -37,7 +40,7 @@ services:
     restart: unless-stopped
     depends_on:
       gantry-api:
-        condition: service_healthy
+        condition: service_started
     ports:
       - "${GANTRY_HOST_BIND:-127.0.0.1}:${GANTRY_HOST_PORT:-3002}:8080"
     user: "101:101"
@@ -52,8 +55,12 @@ services:
       - /var/run:size=1m,mode=1777
       - /tmp:size=8m,mode=1777
     networks:
+      # Published UI only on the non-internal edge bridge.
       gantry-edge:
         ipv4_address: 172.30.0.10
+      # Reach gantry-api on the internal bridge (proxy).
+      gantry-internal:
+        ipv4_address: 172.31.0.10
 
   gantry-api:
     <<: [*backend-image, *hardened]
@@ -63,8 +70,8 @@ services:
       SESSION_EXPIRE_HOURS: ${SESSION_EXPIRE_HOURS:-24}
       BIND_HOST: 0.0.0.0
       GANTRY_APP_PORT: "8000"
-      # Trust X-Forwarded-* only from gantry-web's fixed edge IP (uvicorn does not resolve hostnames).
-      FORWARDED_ALLOW_IPS: "172.30.0.10"
+      # Trust X-Forwarded-* only from gantry-web's fixed *internal* IP (proxy path).
+      FORWARDED_ALLOW_IPS: "172.31.0.10"
       HTTPS_ENABLED: ${HTTPS_ENABLED:-false}
       CORS_ORIGINS: ${CORS_ORIGINS:-http://127.0.0.1:${GANTRY_HOST_PORT:-3002},http://localhost:${GANTRY_HOST_PORT:-3002}}
       # Default is empty (chat degrades until set). With --profile ollama use http://ollama:11434
@@ -91,6 +98,8 @@ services:
       GANTRY_PREVIEW_TTL_SECONDS: ${GANTRY_PREVIEW_TTL_SECONDS:-900}
       GANTRY_RUNNER_URL: http://gantry-runner:8001
       GANTRY_APPLY_URL: http://gantry-apply:8002
+      # Pair validation at api startup (both required, ≥32, distinct). Services
+      # below receive only their own token (R3-1).
       GANTRY_RUNNER_TOKEN: ${GANTRY_RUNNER_TOKEN:?GANTRY_RUNNER_TOKEN must be set}
       GANTRY_APPLY_TOKEN: ${GANTRY_APPLY_TOKEN:?GANTRY_APPLY_TOKEN must be set}
       GANTRY_MCP_READ_ROOTS: ${GANTRY_MCP_READ_ROOTS:-/workspaces}
@@ -110,8 +119,7 @@ services:
         read_only: true
     networks:
       gantry-internal:
-      gantry-edge:
-        ipv4_address: 172.30.0.11
+        ipv4_address: 172.31.0.11
 
   gantry-runner:
     <<: [*backend-image, *hardened]
@@ -122,9 +130,8 @@ services:
       DATABASE_URL: sqlite:////tmp/gantry-data/gantry.db
       GANTRY_RUNNER_ADAPTER: ${GANTRY_RUNNER_ADAPTER:-mock}
       GANTRY_ENV: ${GANTRY_ENV:-dev}
-      # Both tokens required at startup (length 32+, must differ; no legacy shared token).
+      # Own secret only — never GANTRY_APPLY_TOKEN (R3-1 / Lookout 40).
       GANTRY_RUNNER_TOKEN: ${GANTRY_RUNNER_TOKEN:?GANTRY_RUNNER_TOKEN must be set}
-      GANTRY_APPLY_TOKEN: ${GANTRY_APPLY_TOKEN:?GANTRY_APPLY_TOKEN must be set}
       GANTRY_GROK_BINARY: ${GANTRY_GROK_BINARY:-/opt/grok/grok}
       GANTRY_WORKTREE_ROOT: ${GANTRY_WORKTREE_ROOT:-/var/lib/gantry/worktrees}
       GANTRY_WORKSPACES_ROOT: /workspaces
@@ -154,8 +161,7 @@ services:
     environment:
       BIND_HOST: 0.0.0.0
       GANTRY_APP_PORT: "8002"
-      # Both tokens required at startup (pair validation; apply uses APPLY only).
-      GANTRY_RUNNER_TOKEN: ${GANTRY_RUNNER_TOKEN:?GANTRY_RUNNER_TOKEN must be set}
+      # Own secret only — never GANTRY_RUNNER_TOKEN (R3-1).
       GANTRY_APPLY_TOKEN: ${GANTRY_APPLY_TOKEN:?GANTRY_APPLY_TOKEN must be set}
       GANTRY_DATA_DIR: /tmp/gantry-data
       DATABASE_URL: sqlite:////tmp/gantry-data/gantry.db
@@ -179,12 +185,31 @@ services:
     networks:
       - gantry-internal
 
+  # One-shot: named volumes mount as root-owned; create dir + chown for uid 10001 (R2-1).
+  ollama-init:
+    profiles:
+      - ollama
+    image: busybox:1.36.1
+    user: "0:0"
+    restart: "no"
+    volumes:
+      - ollama-models:/var/lib/ollama
+    command:
+      - sh
+      - -c
+      - mkdir -p /var/lib/ollama/models && chown -R 10001:10001 /var/lib/ollama
+    networks:
+      - gantry-internal
+
   ollama:
     profiles:
       - ollama
     # Pin a release tag (do not use :latest). Models live under HOME (uid 10001).
     image: ollama/ollama:0.6.5
     restart: unless-stopped
+    depends_on:
+      ollama-init:
+        condition: service_completed_successfully
     user: "10001:10001"
     read_only: true
     cap_drop:
@@ -210,9 +235,19 @@ networks:
     driver: bridge
     internal: true
     name: gantry-internal
+    driver_opts:
+      com.docker.network.bridge.name: br-gantry-internal
+    ipam:
+      config:
+        - subnet: 172.31.0.0/24
   gantry-edge:
+    # NOT internal: published web UI only. On Colima/lima, containers on this
+    # bridge can reach Mac loopback via host.docker.internal — bind host LTM
+    # ports to 127.0.0.1 does NOT isolate them; use a VM packet filter (IaC).
     driver: bridge
     name: gantry-edge
+    driver_opts:
+      com.docker.network.bridge.name: br-gantry-edge
     ipam:
       config:
         - subnet: 172.30.0.0/24

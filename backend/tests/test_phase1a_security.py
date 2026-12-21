@@ -131,7 +131,7 @@ class TestMcpReadPathBypasses:
             {"file": ".hidden"},
             {"source_path": "src\\pkg\\mod.py"},
             {"uri": "docs/readme.md"},
-            {"query": "../not-a-path-key", "pathology": "/abs", "profile": "~x"},
+            {"query": "plain-text-not-a-path", "pathology": "ok", "profile": "ok"},
             {"limit": 5, "recursive": True, "path": None},
         ],
     )
@@ -141,11 +141,14 @@ class TestMcpReadPathBypasses:
         monkeypatch.setattr(settings, "mcp_read_roots", [str(tmp_path)])
         assert_mcp_read_path_safe(args)
 
-    def test_unrelated_key_names_are_not_flagged(self):
-        # contains "path"/"file" as substring but is neither known nor suffix match
-        assert_mcp_read_path_safe(
-            {"pathway": "/abs", "profile": "/abs", "filetype": "/abs", "directive": "/abs"}
-        )
+    def test_path_like_values_checked_even_under_unrelated_keys(self, tmp_path, monkeypatch):
+        from backend.config import settings
+
+        monkeypatch.setattr(settings, "mcp_read_roots", [str(tmp_path)])
+        with pytest.raises(ValueError):
+            assert_mcp_read_path_safe({"pathway": "/etc/passwd"})
+        with pytest.raises(ValueError):
+            assert_mcp_read_path_safe({"note": "../x"})
 
     def test_empty_roots_fail_closed(self, monkeypatch):
         from backend.config import settings

@@ -299,7 +299,7 @@ class TestContainerBinds:
                 assert "ports" not in services[name], f"{name} must not publish ports"
         assert "FORWARDED_ALLOW_IPS" in text
         assert 'FORWARDED_ALLOW_IPS: "*"' not in text
-        assert 'FORWARDED_ALLOW_IPS: "172.30.0.10"' in text
+        assert 'FORWARDED_ALLOW_IPS: "172.31.0.10"' in text
         assert "host.docker.internal:host-gateway" not in text
         assert data["networks"]["gantry-internal"].get("internal") is True
 

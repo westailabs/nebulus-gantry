@@ -41,7 +41,7 @@ class TestGetLLMBaseUrl:
 
     def test_default_when_no_env(self):
         with patch.dict(os.environ, {}, clear=True):
-            assert platform_mod.get_llm_base_url() == "http://localhost:5000"
+            assert platform_mod.get_llm_base_url() == ""
 
 
 # ── get_chroma_settings ────────────────────────────────────────────────────

@@ -3,7 +3,7 @@
 
 Prints every mount and whether it is read-only, the published port and bind
 address, and which compose profiles are on. Always writes a log under
-``data/gantry-start.log`` (or ``GANTRY_START_LOG``).
+``GANTRY_START_LOG`` when set, otherwise ``data/gantry-start.log``.
 
 Ensures a local ``workspaces/`` directory exists for operators who switch back
 to a bind mount override; the default compose uses the named volume
@@ -20,7 +20,10 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 COMPOSE_FILE = REPO_ROOT / "docker-compose.yml"
-DEFAULT_LOG = REPO_ROOT / "data" / "gantry-start.log"
+DEFAULT_LOG = Path(
+    (os.environ.get("GANTRY_START_LOG") or "").strip()
+    or str(REPO_ROOT / "data" / "gantry-start.log")
+)
 WORKSPACES_DIR = REPO_ROOT / "workspaces"
 
 
@@ -77,8 +80,9 @@ def _summarize(config_raw: str, profiles: list[str]) -> list[str]:
         "only_published_service=gantry-web",
         "admin_docker=off (GANTRY_DOCKER_HOST unset by default)",
         "connectors=off openrouter=off",
-        "networks: gantry-internal (internal:true), gantry-edge (web+api, fixed IPs)",
-        "FORWARDED_ALLOW_IPS=172.30.0.10 (gantry-web)",
+        "networks: gantry-internal (internal:true, api/runner/apply/ollama+web); "
+        "gantry-edge NOT internal (gantry-web only, published UI)",
+        "FORWARDED_ALLOW_IPS=172.31.0.10 (gantry-web on internal)",
     ]
     if adapter == "mock":
         lines.append(
@@ -165,18 +169,31 @@ def main(argv: list[str] | None = None) -> int:
         print("dry-run: not starting containers")
         return 0
 
-    missing = [
-        name
-        for name in ("GANTRY_RUNNER_TOKEN", "GANTRY_APPLY_TOKEN")
-        if not (os.environ.get(name) or "").strip()
-    ]
-    if missing:
-        print(
-            "error: set "
-            + " and ".join(missing)
-            + " before compose up (blank tokens are refused)",
-            file=sys.stderr,
+    try:
+        from backend.services.runner.internal_auth import (
+            MissingInternalTokenError,
+            validate_token_pair,
         )
+
+        validate_token_pair()
+    except MissingInternalTokenError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    except Exception as exc:  # pragma: no cover - import path for bare script
+        missing = [
+            name
+            for name in ("GANTRY_RUNNER_TOKEN", "GANTRY_APPLY_TOKEN")
+            if not (os.environ.get(name) or "").strip()
+        ]
+        if missing:
+            print(
+                "error: set "
+                + " and ".join(missing)
+                + " before compose up (blank tokens are refused)",
+                file=sys.stderr,
+            )
+            return 2
+        print(f"error: token validation failed: {exc}", file=sys.stderr)
         return 2
 
     cmd = ["docker", "compose", "-f", str(COMPOSE_FILE)]

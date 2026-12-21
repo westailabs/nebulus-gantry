@@ -354,9 +354,20 @@ class TestAudit:
         assert actions.index("runner.plan") < actions.index("runner.preview") < actions.index("runner.approve")
         assert actions.index("runner.approve") < actions.index("runner.apply")
         events = client.get(f"/api/tasks/{task_id}/audit").json()["events"]
-        assert [e["action"] for e in events] == [
-            "runner.plan", "runner.preview", "runner.approve", "runner.apply", "runner.apply_result",
-        ]
+        actions_seq = [e["action"] for e in events]
+        assert actions_seq[0:2] == ["runner.plan", "runner.preview"]
+        # Pending apply_result is recorded before approve/apply; finalize after.
+        assert actions_seq.count("runner.apply_result") == 2
+        pending = next(
+            e for e in events
+            if e["action"] == "runner.apply_result" and e["detail"].get("outcome") == "pending"
+        )
+        final = next(
+            e for e in events
+            if e["action"] == "runner.apply_result" and e["detail"].get("outcome") in ("applied", "noop")
+        )
+        assert events.index(pending) < actions_seq.index("runner.approve")
+        assert events.index(final) > actions_seq.index("runner.apply")
         assert all(e["detail"]["task_id"] == task_id for e in events)
 
     def test_deny_is_audited(self, owner, db):
@@ -405,15 +416,19 @@ class TestAudit:
         state = client.get(f"/api/tasks/previews/{preview['preview_id']}").json()["state"]
         assert state == "created"
 
-    def test_post_apply_result_audit_failure_surfaces_after_apply(self, owner, db):
-        """P20-10 / R2-7: apply succeeds, fail-closed apply_result audit → 503 + row."""
+    def test_post_apply_result_audit_failure_returns_200_incomplete(self, owner, db):
+        """P20-10 / R2-7: apply succeeds; finalize audit fails → 200 + audit_incomplete."""
         client = _client(owner[1])
         _, data = _plan(client)
         preview = data["preview"]
+        required_calls: list[str] = []
         degraded: list[str] = []
 
         def flaky(self, action, *args, **kwargs):
-            if action == "runner.apply_result":
+            required_calls.append(action)
+            detail = (kwargs.get("detail") or {})
+            # Allow pending; fail the finalize after apply.
+            if action == "runner.apply_result" and detail.get("outcome") != "pending":
                 raise AuditWriteError("result audit down")
             return object()
 
@@ -425,9 +440,11 @@ class TestAudit:
             "backend.routers.tasks.AuditService.record_required", flaky
         ), patch("backend.routers.tasks.AuditService.record", best_effort):
             resp = _approve(client, preview)
-        assert resp.status_code == 503
-        assert "Apply succeeded" in resp.json()["detail"]
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body.get("audit_incomplete") is True
         assert _mock_file(preview).exists()
+        assert "runner.apply_result" in required_calls
         assert "runner.apply_result" in degraded
 
     def test_plan_fails_closed_when_audit_fails(self, owner):
@@ -668,9 +685,8 @@ class TestRemoteServices:
         from backend import runner_app
 
         runner_tok = "r" * 32
-        apply_tok = "a" * 32
         monkeypatch.setenv("GANTRY_RUNNER_TOKEN", runner_tok)
-        monkeypatch.setenv("GANTRY_APPLY_TOKEN", apply_tok)
+        monkeypatch.delenv("GANTRY_APPLY_TOKEN", raising=False)
         monkeypatch.setenv("GANTRY_ENV", "dev")
         monkeypatch.delenv("GANTRY_INTERNAL_TOKEN", raising=False)
         client = TestClient(runner_app.app)
@@ -700,9 +716,8 @@ class TestRemoteServices:
         from backend import apply_app
         from backend.services.preview_store import content_hash as hash_payload
 
-        runner_tok = "r" * 32
         apply_tok = "a" * 32
-        monkeypatch.setenv("GANTRY_RUNNER_TOKEN", runner_tok)
+        monkeypatch.delenv("GANTRY_RUNNER_TOKEN", raising=False)
         monkeypatch.setenv("GANTRY_APPLY_TOKEN", apply_tok)
         monkeypatch.delenv("GANTRY_INTERNAL_TOKEN", raising=False)
         client = TestClient(apply_app.app)

@@ -186,9 +186,8 @@ class TestEnsureWorktreeAllowlistR24:
         from backend import apply_app
         from backend.config import settings
 
-        runner = "r" * 32
         apply = "a" * 32
-        monkeypatch.setenv("GANTRY_RUNNER_TOKEN", runner)
+        monkeypatch.delenv("GANTRY_RUNNER_TOKEN", raising=False)
         monkeypatch.setenv("GANTRY_APPLY_TOKEN", apply)
         monkeypatch.delenv("GANTRY_INTERNAL_TOKEN", raising=False)
         monkeypatch.setenv("GANTRY_WORKSPACES_ROOT", str(tmp_path / "ws"))
@@ -255,6 +254,9 @@ class TestDocsRound3:
 
     def test_phase0_gates_n4_not_confused_with_think_strip(self):
         text = (REPO_ROOT / "docs" / "phase-0-gates.md").read_text()
+        # W2: closed Plumb N4 is the post-stream audit item (not <think> over-strip).
         assert "Plumb N4" in text
-        assert "post-stream" in text or "chat.dispatch" in text
+        assert "post-stream" in text
+        assert "chat.dispatch" in text
         assert "try_connect" in text
+        assert "<think>" in text

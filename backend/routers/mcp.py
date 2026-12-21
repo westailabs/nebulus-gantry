@@ -34,6 +34,7 @@ router = APIRouter(prefix="/api/mcp", tags=["mcp"])
 
 ACTION_MCP_EXECUTE = "mcp.execute_tool"
 
+# Keys are matched after stripping non-alphanumerics (file.path → filepath).
 _PATH_ARG_KEYS = frozenset(
     {
         "path", "paths", "file", "filename", "filepath", "pathname", "name",
@@ -41,20 +42,22 @@ _PATH_ARG_KEYS = frozenset(
         "dir", "directory", "folder", "source", "root", "cwd", "workdir",
         "glob", "pattern", "location",
         "src", "dst", "dest", "destination", "input", "output", "repo",
+        "base", "include", "exclude", "from", "to", "saveto",
     }
 )
 _PATH_ARG_SUFFIXES = (
-    "_path", "_paths", "_file", "_filepath", "_filename", "_pathname",
-    "_uri", "_url",
-    "_dir", "_directory", "_folder", "_root", "_cwd", "_glob", "_pattern",
-    "_location", "_source", "_src", "_dst", "_dest", "_destination",
-    "_input", "_output", "_repo", "_name",
+    "path", "paths", "file", "filepath", "filename", "pathname",
+    "uri", "url",
+    "dir", "directory", "folder", "root", "cwd", "glob", "pattern",
+    "location", "source", "src", "dst", "dest", "destination",
+    "input", "output", "repo", "name", "base", "include", "exclude",
+    "from", "to", "saveto",
 )
 # Keys that look path-like but are not on the allowlist are denied by default.
 _PATHISH_KEY_RE = re.compile(
-    r"(?:^|_)(?:path|paths|file|filepath|filename|pathname|name|uri|url|dir|"
+    r"(?:path|paths|file|filepath|filename|pathname|name|uri|url|dir|"
     r"directory|folder|root|cwd|workdir|glob|pattern|location|source|src|dst|"
-    r"dest|destination|input|output|repo)s?$",
+    r"dest|destination|input|output|repo|base|include|exclude|from|to|saveto)s?$",
     re.IGNORECASE,
 )
 _MAX_DECODE_ROUNDS = 8
@@ -63,6 +66,11 @@ _SCHEME_RE = re.compile(r"^([a-z][a-z0-9+.\-]*):(?://)?", re.IGNORECASE)
 _ZERO_WIDTH_CHARS = (
     "\u200b", "\u200c", "\u200d", "\ufeff", "\u2060", "\u180e",
     "\u200e", "\u200f", "\u00ad",
+)
+# Tilde lookalikes (R3-2) — refuse as home-relative.
+_TILDE_LOOKALIKES = ("~", "\u02d8", "\u223c", "\u301c")  # ˘ ∼ 〜
+_PATH_LIKE_VALUE_RE = re.compile(
+    r"(?:^~)|(?:[/\\])|(?:\.\.)|(?:^[a-zA-Z]:)|(?:^\.{1,2}$)"
 )
 
 
@@ -87,18 +95,33 @@ def get_mcp_client() -> MCPClient:
 
 
 def _normalize_arg_key(key: str) -> str:
-    """Lowercase and insert underscores before camelCase boundaries."""
-    raw = str(key).strip()
-    # FooBar / fooBar → foo_bar so CamelCase variants match suffix checks.
+    """Casefold and strip non-alphanumerics so ``file.path`` / ``pAth`` match.
+
+    Zero-width / format chars in keys are stripped before matching (R3-2).
+    """
+    raw = str(key)
+    for ch in _ZERO_WIDTH_CHARS:
+        raw = raw.replace(ch, "")
+    cleaned_chars: list[str] = []
+    for ch in raw:
+        if unicodedata.category(ch) in ("Cf", "Cc"):
+            continue
+        cleaned_chars.append(ch)
+    raw = "".join(cleaned_chars)
     spaced = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", raw)
-    return spaced.replace("-", "_").lower()
+    # Drop every non-alphanumeric so ``file.path`` / ``file path`` → ``filepath``.
+    return re.sub(r"[^a-z0-9]+", "", spaced.casefold())
 
 
 def _is_path_arg_key(key: str) -> bool:
     lowered = _normalize_arg_key(key)
-    if lowered in _PATH_ARG_KEYS or lowered.endswith(_PATH_ARG_SUFFIXES):
+    if not lowered:
+        return False
+    if lowered in _PATH_ARG_KEYS or any(
+        lowered.endswith(suf) and len(lowered) > len(suf) for suf in _PATH_ARG_SUFFIXES
+    ) or lowered in _PATH_ARG_SUFFIXES:
         return True
-    # Deny unknown path-like keys by default (P20-4).
+    # Deny unknown path-like keys by default (P20-4 / R3-2).
     if _PATHISH_KEY_RE.search(lowered):
         raise ValueError(f"Unrecognized path-like argument key {key!r} refused")
     return False
@@ -137,12 +160,33 @@ def _decode_path_value(raw: str) -> str:
     return text.replace("\\", "/")
 
 
+def _looks_path_like_value(text: str) -> bool:
+    """True when a free-form string should be treated as a path argument."""
+    s = text.strip()
+    if not s:
+        return False
+    if any(s.startswith(t) for t in _TILDE_LOOKALIKES):
+        return True
+    return bool(_PATH_LIKE_VALUE_RE.search(s))
+
+
 def _mcp_read_roots() -> list:
     from pathlib import Path
 
     from backend.config import settings
 
-    return [Path(r).resolve() for r in (settings.mcp_read_roots or [])]
+    roots: list = []
+    for raw in settings.mcp_read_roots or []:
+        text = str(raw).strip()
+        if not text or text == "/" or not text.startswith("/"):
+            raise ValueError(
+                f"Invalid MCP read root {raw!r}: roots must be absolute "
+                "paths other than '/'"
+            )
+        if text.startswith(".") or "/../" in f"/{text}/" or text.endswith("/.."):
+            raise ValueError(f"Relative MCP read root {raw!r} refused")
+        roots.append(Path(text).resolve())
+    return roots
 
 
 def _assert_realpath_in_roots(candidate: str) -> None:
@@ -190,8 +234,8 @@ def _assert_realpath_in_roots(candidate: str) -> None:
 
 def _assert_one_path_safe(raw: str) -> None:
     text = _decode_path_value(raw).strip()
-    # Home / ~user paths are always refused (even with roots configured).
-    if text.startswith("~"):
+    # Home / ~user / tilde-lookalike paths are always refused.
+    if any(text.startswith(t) for t in _TILDE_LOOKALIKES):
         raise ValueError("Home-relative paths (~) rejected for MCP reads")
     scheme = _SCHEME_RE.match(text)
     if scheme:
@@ -203,7 +247,7 @@ def _assert_one_path_safe(raw: str) -> None:
         # ``file:/etc/x`` and ``file:///etc/x`` are both absolute.
         if not text.startswith("/"):
             text = "/" + text
-        if text.startswith("~"):
+        if any(text.startswith(t) for t in _TILDE_LOOKALIKES):
             raise ValueError("Home-relative paths (~) rejected for MCP reads")
     for seg in text.split("/"):
         _assert_segment_safe(seg)
@@ -220,19 +264,23 @@ def _assert_segment_safe(seg: str) -> None:
     # Windows ignores trailing dots/spaces, so ``...`` / ``.. `` resolve to ``..``.
     if len(trimmed) >= 2 and not trimmed.strip("."):
         raise ValueError("Path traversal rejected")
-    if trimmed.startswith("~"):
+    if any(trimmed.startswith(t) for t in _TILDE_LOOKALIKES):
         raise ValueError("Home-relative paths (~) rejected for MCP reads")
 
 
 def _walk_path_args(value: Any, *, in_path_key: bool) -> None:
     if isinstance(value, dict):
+        # Dicts nested under a path key: every string leaf is a path (R3-2).
         for key, child in value.items():
-            _walk_path_args(child, in_path_key=_is_path_arg_key(key))
+            child_is_path = in_path_key or _is_path_arg_key(key)
+            _walk_path_args(child, in_path_key=child_is_path)
     elif isinstance(value, (list, tuple)):
         for child in value:
             _walk_path_args(child, in_path_key=in_path_key)
-    elif in_path_key and value is not None:
-        _assert_one_path_safe(str(value))
+    elif value is not None:
+        text = str(value)
+        if in_path_key or _looks_path_like_value(text):
+            _assert_one_path_safe(text)
 
 
 def assert_mcp_read_path_safe(args: dict[str, Any] | None) -> None:
@@ -240,10 +288,10 @@ def assert_mcp_read_path_safe(args: dict[str, Any] | None) -> None:
 
     Values are percent-decoded (repeatedly), NFKC-normalized, and checked for
     zero-width / soft-hyphen / format characters (refused, not stripped).
-    Path-like keys include the known set plus suffix matches; unrecognized
-    path-like keys are denied. Non-file URIs are refused. When
-    ``GANTRY_MCP_READ_ROOTS`` is set, realpaths must stay under those roots
-    (symlinks included via resolve).
+    Path-like keys are matched after stripping non-alphanumerics; unrecognized
+    path-like keys are denied. Path-like string values are checked even under
+    non-path keys. Non-file URIs are refused. ``GANTRY_MCP_READ_ROOTS`` must be
+    absolute (not ``/``); empty fails closed.
     """
     _walk_path_args(args or {}, in_path_key=False)
 

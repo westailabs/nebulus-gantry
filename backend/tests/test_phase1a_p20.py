@@ -54,8 +54,22 @@ class TestComposeMountModes:
         assert "gantry-workspaces" in data["volumes"]
         text = (REPO_ROOT / "docker-compose.yml").read_text()
         assert "host.docker.internal:host-gateway" not in text
-        assert 'FORWARDED_ALLOW_IPS: "172.30.0.10"' in text
+        assert 'FORWARDED_ALLOW_IPS: "172.31.0.10"' in text
         assert "ipv4_address: 172.30.0.10" in text
+        assert "ipv4_address: 172.31.0.10" in text
+        # R3-1: runner/apply hold only their own token.
+        runner_env = services["gantry-runner"]["environment"]
+        apply_env = services["gantry-apply"]["environment"]
+        assert "GANTRY_RUNNER_TOKEN" in runner_env
+        assert "GANTRY_APPLY_TOKEN" not in runner_env
+        assert "GANTRY_APPLY_TOKEN" in apply_env
+        assert "GANTRY_RUNNER_TOKEN" not in apply_env
+        # API off edge; web on both.
+        api_nets = services["gantry-api"]["networks"]
+        web_nets = services["gantry-web"]["networks"]
+        assert "gantry-edge" not in api_nets
+        assert "gantry-internal" in api_nets
+        assert "gantry-edge" in web_nets and "gantry-internal" in web_nets
 
 
 class TestGantryStartWorkspaces:
@@ -219,6 +233,18 @@ class TestInternalTokensFailClosed:
             validate_token_pair()
         monkeypatch.delenv("GANTRY_INTERNAL_TOKEN", raising=False)
         assert validate_token_pair() == (long_a, long_b)
+
+    def test_non_ascii_token_refused_cleanly(self, monkeypatch):
+        from backend.services.runner.internal_auth import (
+            MissingInternalTokenError,
+            require_runner_token_at_startup,
+        )
+
+        monkeypatch.delenv("GANTRY_APPLY_TOKEN", raising=False)
+        monkeypatch.delenv("GANTRY_INTERNAL_TOKEN", raising=False)
+        monkeypatch.setenv("GANTRY_RUNNER_TOKEN", "á" * 32)
+        with pytest.raises(MissingInternalTokenError, match="ASCII"):
+            require_runner_token_at_startup()
 
 
 class TestMcpP20PathGuard:

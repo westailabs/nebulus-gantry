@@ -3,6 +3,7 @@ assert the fixed behaviour."""
 import asyncio
 import json
 import logging
+import os
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
@@ -23,6 +24,12 @@ setup_db, db, client = base.setup_db, base.db, base.client
 alice, admin = base.alice, base.admin
 
 _RealAsyncClient = httpx.AsyncClient
+
+
+@pytest.fixture(autouse=True)
+def _llm_url_for_mock_transport(monkeypatch):
+    """Fake LLM server needs a non-empty base URL (no production localhost fallback)."""
+    monkeypatch.setenv("NEBULUS_LLM_URL", "http://localhost:5000")
 
 
 def _sse(deltas, finish=None):

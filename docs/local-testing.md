@@ -65,14 +65,18 @@ Optional Ollama profile (in-compose LLM on the internal network):
 ./scripts/gantry-start --detach --profile ollama
 ```
 
-`NEBULUS_LLM_URL` defaults to **empty** (chat degrades until set). Ollama runs
-as uid `10001` with `HOME`/`OLLAMA_MODELS` under the writable `ollama-models`
-volume (`/var/lib/ollama`). It sits on `gantry-internal` (`internal: true`), so
-it **cannot pull** models from the internet. Seed first, then point the API at it:
+`NEBULUS_LLM_URL` defaults to **empty** (no silent `localhost:5000` fallback;
+`/api/health` reports `LLM not configured`). Ollama runs as uid `10001` with
+`HOME`/`OLLAMA_MODELS` under the `ollama-models` volume (`/var/lib/ollama`).
+Compose runs a one-shot `ollama-init` (root) that `chown`s the volume before
+ollama starts. Ollama sits on `gantry-internal` (`internal: true`), so it
+**cannot pull** from the internet. Seed first, then point the API at it:
 
 ```bash
-# 1) One-shot pull into the named volume (needs host egress; not on gantry-internal)
+# 1) Create volume, chown as root, then pull as uid 10001 (needs host egress)
 docker volume create nebulus-gantry_ollama-models 2>/dev/null || true
+docker run --rm -u 0:0 -v nebulus-gantry_ollama-models:/var/lib/ollama busybox:1.36.1 \
+  sh -c 'mkdir -p /var/lib/ollama/models && chown -R 10001:10001 /var/lib/ollama'
 docker run --rm -u 10001:10001 \
   -e HOME=/var/lib/ollama -e OLLAMA_MODELS=/var/lib/ollama/models \
   -v nebulus-gantry_ollama-models:/var/lib/ollama \
@@ -90,22 +94,27 @@ appears only when `/api/health` reports `mock_adapter: true`. Set
 
 ### Host LLM / egress (opt-in)
 
-`gantry-internal` is `internal: true` (no host egress). To reach a host Ollama
-or give the Grok adapter outbound access:
+`gantry-internal` is `internal: true` (no host egress). **`gantry-edge` is not
+internal** — it carries **only `gantry-web`** (published UI on
+`127.0.0.1:${GANTRY_HOST_PORT:-3002}`). `gantry-api` / runner / apply / ollama
+are internal-only; web also joins internal so nginx can proxy to the API.
+
+To reach a host Ollama or give the Grok adapter outbound access:
 
 ```bash
 docker compose -f docker-compose.yml -f docker-compose.egress.yml up --build -d
 ```
 
-**Colima / shared LTM ports:** `gantry-edge` stays published for the web UI on
-loopback (`127.0.0.1:${GANTRY_HOST_PORT:-3002}`). Making the edge network
-fully internal breaks browser access under Colima. If you run host Chroma /
-other LTM services next to this stack, bind their host ports to `127.0.0.1`
-before starting Gantry so they do not collide with published ports.
+That overlay attaches api/runner to `gantry-edge` for host/outbound access.
+Prefer an **allowlisting egress proxy** in front of those services for anything
+beyond local laptop use (not shipped in this repo).
 
-**Note:** when other host services listen on `0.0.0.0`, containers on an
-internal network still cannot reach them. Prefer binding host LLM/dev services
-to `127.0.0.1` and only enabling the egress override when needed.
+**Colima / lima + LTM:** On Colima/lima, `host.docker.internal` reaches **Mac
+loopback**. Binding host ports (e.g. Neo4j `7475`/`7688`, shared-rag `8002`) to
+`127.0.0.1` does **not** protect them from containers on `gantry-edge`. Before
+running Gantry next to the LTM, apply an in-VM packet filter (e.g. `DOCKER-USER`
++ `INPUT` drop on `br-gantry-edge`, IaC-managed). Do not implement that firewall
+in this repo.
 
 Workspaces use the named volume `gantry-workspaces` (avoids `compose up`
 failing when `./workspaces` is missing).

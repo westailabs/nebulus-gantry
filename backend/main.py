@@ -8,10 +8,23 @@ from backend.routers import (
     admin, auth, chat, config, csv, documents, health, mcp, models, orchestrator, overlord, personas, suggestions, tasks,
 )
 from backend.services.chroma_pool import close_chroma_client
+from backend.services.runner.internal_auth import (
+    MissingInternalTokenError,
+    validate_token_pair,
+)
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    # Pair check lives here (and in gantry-start); runner/apply hold only their own token.
+    try:
+        validate_token_pair()
+    except MissingInternalTokenError:
+        # Local pytest / in-process runs often omit tokens; only enforce when either is set.
+        import os
+
+        if (os.getenv("GANTRY_RUNNER_TOKEN") or os.getenv("GANTRY_APPLY_TOKEN") or "").strip():
+            raise
     yield
     close_chroma_client()
     admin.shutdown_docker_service()
