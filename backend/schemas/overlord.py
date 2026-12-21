@@ -120,9 +120,15 @@ class ParseTaskRequest(BaseModel):
 
 
 class CreateDispatchPreviewRequest(BaseModel):
-    """Freeze a dispatch plan for later apply-by-preview-id."""
+    """Freeze a dispatch plan for later apply-by-preview-id.
+
+    ``active_project`` and ``token_budget`` are frozen into the payload/hash
+    at create time; execute ignores live client context for those fields.
+    """
 
     task: str
+    active_project: str | None = None
+    token_budget: int = 50000
 
 
 class DispatchPreviewResponse(BaseModel):

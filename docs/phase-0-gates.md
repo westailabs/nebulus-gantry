@@ -2,35 +2,46 @@
 
 Closes ungated write / tool-action paths before any runner or autopilot work.
 Branch: `feat/phase-0-close-gates` (from `develop` after security PRs #13–#15).
-Review fix round: frozen-payload dispatch, preview ownership, explicit approve
-step, shared halt preview, CLI/MCP hardenings, audit/governance fail-closed,
-and N14 cleanup regressions (`backend/tests/test_phase0_review_fixes.py`).
+
+Review fix rounds live in `backend/tests/test_phase0_review_fixes.py` (round 2)
+and `backend/tests/test_phase0_fix_round3.py` (round 3).
+
+## Approval policy (Jason / Phase 0)
+
+**Self-approval is accepted for Phase 0 only in Overlord**, with Jason as the
+sole admin (single-operator mode). The same authenticated admin may create a
+preview and later call the separate Approve endpoint; create and execute still
+must not imply approval. The approver role is designed in (`created_by` /
+`created_by_role`, admin-can-act-on-any) so a later two-person approval flow
+can require a distinct approver without redesigning the store.
 
 ## Gates
 
 | # | Path | Gate | How to test | Rollback |
 |---|------|------|-------------|----------|
-| 1 | `POST /api/chat/dispatch` halt & dispatch intents | Requires an **approved** `preview_id` owned by the caller (or admin). Dispatch executes **only** the frozen preview payload (never the live `user_message`). Questions/status remain open. Governance **fails closed** on missing/None/import/error/unknown project. | `test_phase0_gates.py`, `test_conversation_router.py`, `test_phase0_review_fixes.py` (B1/B2/S-gov) | Restore prior `_handle_dispatch` / `_handle_halt` and governance fail-open returns. |
-| 2 | Overlord execute / proposal approve | Lifecycle: **created → approved → consumed**. Create preview (`POST /api/overlord/dispatch/preview` or proposal preview). Explicit `POST /api/overlord/previews/{id}/approve` required before execute. Execute takes preview id (+ hash); ownership enforced; expired/reused rejected (410/409). | `test_preview_store.py`, `test_phase0_gates.py`, `test_overlord_router.py`, `test_phase0_review_fixes.py` (S-approve) | Reintroduce implicit approve-on-create/execute and ungated `ExecuteTaskRequest.task`. |
-| 3 | Orchestrator `workflow_yaml` | Client-supplied `workflow_yaml` is **rejected** (400). Named `template` submits only. | `test_phase0_gates.py` / orchestrator route tests | Allow `workflow_yaml` passthrough in `submit_job` again. |
-| 4 | MCP `execute_tool` | `/api/mcp/*` routes. Auth required. Writes need **approved** owned `preview_id`. Reads classified by **Gantry `MCP_READ_ALLOWLIST` only** (tool `read_only`/`mutating` metadata ignored; unknown = write). | `test_phase0_gates.py`, `test_phase0_review_fixes.py` (S-mcp) | Remove `backend/routers/mcp.py` registration from `main.py`. |
-| 5 | Chat LTM / graph side effects | `send_message` no longer embeds into Chroma or writes the knowledge graph after a reply. Reads for context injection remain. | `test_ltm_integration.py`, `test_phase0_gates.py` | Restore post-stream embed/graph blocks in `chat.py`. |
-| 6 | CLI command builder | Every CLI argv goes through `build_cli_command`. Caller `extra_args` filtered by **allowlist**; bypass variants rejected case-insensitively with `=` / prefix forms (`--allow-all`, `--allow-all=*`, `--allow-all-tools`, `--allow-tool …`, `--yolo`, `--YOLO`, etc.). Autopilot bypass only with `SandboxContext` (sandboxed worktree, no write credentials). Destructive `--deny-tool` always added. | `test_cli_command_builder.py` | Delete or bypass the builder (not recommended). |
-| 7 | Sandbox escape harness | Contract helpers in `sandbox_contract.py` plus optional Docker tests. Asserts: path outside mounts blocked; write credential env names absent; non-allowed host blocked; `git push` blocked. **Contract test only** until a real Gantry runner exists (Phase 1) — today it exercises helpers and a plain Alpine container, not a Gantry runner. | `test_sandbox_escape.py` (Docker cases skip when Docker unavailable). | N/A (test-only). |
-| 8 | Audit fail-closed | Gated actions use `AuditService.record_required`. Order: **validate preview → audit → consume/execute**. If audit fails, action is refused (503). Chat halt/dispatch write intents also fail closed on audit error. | `test_phase0_gates.py`, `test_phase0_review_fixes.py` (S-audit) | Call best-effort `record()` on gated paths again. |
-| 9 | Halt (admin + chat) | Both use the same `overlord.halt` preview flow. Mint via `POST /api/overlord/halt/preview`, approve, then `POST /api/overlord/halt` or chat halt with `preview_id`. | `test_situation_map.py`, `test_phase0_review_fixes.py` (S-halt) | Restore ungated admin `halt_all`. |
+| 1 | `POST /api/chat/dispatch` halt & dispatch intents | Requires an **approved** `preview_id` owned by the caller (or admin). Dispatch executes **only** the frozen preview payload: `task`, `active_project`, and `token_budget` (live client context ignored for those). Questions/status remain open. Governance **fails closed** on missing/None/import/error/unknown project. | `test_phase0_gates.py`, `test_conversation_router.py`, `test_phase0_review_fixes.py`, `test_phase0_fix_round3.py` (N2) | Restore prior handlers / fail-open governance. |
+| 2 | Overlord execute / proposal approve | Lifecycle: **created → approved → consumed**. Create preview; explicit `POST /api/overlord/previews/{id}/approve` required before execute. Proposal approve / NotificationBlock must **not** auto-approve a `created` preview. Audit runs **before** approve state change. | `test_preview_store.py`, `test_phase0_fix_round3.py` (R2, N1-proposal) | Reintroduce auto-approve-on-execute. |
+| 3 | Orchestrator `workflow_yaml` | Client-supplied `workflow_yaml` is **rejected** (400). Named `template` submits only. | `test_phase0_gates.py` | Allow `workflow_yaml` passthrough. |
+| 4 | MCP `execute_tool` | Auth required. **Writes are admin-only** and need an approved owned preview. Reads: auth + Gantry `MCP_READ_ALLOWLIST`; path args reject `..` and absolute paths (cheap Phase 0 confinement). | `test_phase0_gates.py`, `test_phase0_review_fixes.py`, `test_phase0_fix_round3.py` (N1-MCP, N5) | Remove `mcp.py` registration. |
+| 5 | Chat LTM / graph side effects | `send_message` no longer embeds into Chroma or writes the knowledge graph after a reply. | `test_ltm_integration.py`, `test_phase0_gates.py` | Restore post-stream embed/graph blocks. |
+| 6 | CLI command builder | Allowlisted `extra_args` only; bypass variants rejected; **values** validated (`--sandbox=false`, `--available-tools` with shell/write tools, `--workdir=/` or outside mounts). | `test_cli_command_builder.py`, `test_phase0_fix_round3.py` (R4) | Bypass the builder (not recommended). |
+| 7 | Sandbox escape harness | Contract helpers + optional Docker. **Contract test only** until Phase 1 runner exists. | `test_sandbox_escape.py` | N/A (test-only). |
+| 8 | Audit fail-closed | Validate → `record_required` → mutate. Approve endpoints audit **before** state change. Chat write-intent **preflight** fails closed; post-stream audit failure on completed streams is still swallowed (see Phase 1). | `test_phase0_gates.py`, `test_phase0_fix_round3.py` (R2) | Best-effort `record()` again. |
+| 9 | Halt (admin + chat + UI) | Shared `overlord.halt` preview flow. Frontend Halt All: create → approve → halt with body (not empty POST). | `test_situation_map.py`, `frontend/.../overlordHalt.test.ts` (R1) | Ungated halt POST. |
 
 ## PR follow-ups included
 
-- `GuardedStreamingResponse.__call__` finally also `await body_iterator.aclose()` (N14-4).
-- Log-stream `_sse_log_events` uses nested `try`/`finally` so `asyncio.CancelledError` (BaseException on 3.11+) still runs `lines.close()` and `release_once()` (N14-5).
-- `POST /api/auth/change-password` uses the login throttle (`reserve_login_attempt`).
-- `test_auth_routes.py` asserts `--forwarded-allow-ips *` is absent from Dockerfile/compose.
-- Overlord UI `DispatchTab`: Create Preview → Approve Preview → Execute (separate deliberate actions).
+- `GuardedStreamingResponse` `aclose()` (N14-4).
+- Log-stream nested `finally`; catch `CancelledError` + `Exception` only (not `BaseException`) (N14-5 / R5).
+- Change-password login throttle.
+- Overlord UI: Create Preview → Approve → Execute; NotificationBlock same for proposals.
 
-## Phase 1 follow-ups (documented, not in this PR)
+## Phase 1 follow-ups (documented, not blocking Phase 0)
 
-- Wire the sandbox-escape harness to a real Gantry runner (mounts, credential scrubbing, network policy) once the Phase 1 runner exists. Until then it remains a **contract test**.
+- Wire the sandbox-escape harness to a real Gantry runner.
+- MCP read tools: confine absolute paths to **server-advertised roots** (Phase 0 only rejects `..` and absolute/tilde paths).
+- Post-stream chat.dispatch audit failure after SSE completion is still swallowed in `finally` (preflight write intents already fail closed). Fail the client or mark the action incomplete when the trailing audit fails.
+- Two-person approval (distinct approver from creator) using the designed-in approver role.
 
 ## Out of scope
 
@@ -40,6 +51,6 @@ Runner, panes, autopilot loop, mounts, memory product features, connectors, PWA,
 
 ```bash
 PYTHONPATH=. python3 -m pytest backend/tests -v
-cd frontend && npm test && npm run lint
+cd frontend && npm test && npm run lint && npx tsc -b --pretty false
 flake8 backend
 ```

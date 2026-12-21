@@ -362,16 +362,19 @@ class ConversationRouter:
                 yield error_event("Frozen preview payload has no task")
                 return
 
+            # Project / budget come ONLY from the frozen preview (ignore client).
+            frozen_project = pending.payload.get("active_project")
+            frozen_budget = pending.payload.get("token_budget")
+            if frozen_budget is None:
+                frozen_budget = 50000
+
             svc = get_overlord_service()
             actor_id = getattr(actor, "id", None)
             actor_role = getattr(actor, "role", None)
 
-            # Run governance on the frozen task only (fail closed).
+            # Run governance on the frozen task + frozen project (fail closed).
             yield thinking_event("Running governance checks...")
-            project = (
-                request.context.active_project if request.context else None
-            )
-            gov = svc.run_governance_check(frozen_task, project)
+            gov = svc.run_governance_check(frozen_task, frozen_project)
             if not isinstance(gov, dict) or not gov.get("approved"):
                 violations = (gov or {}).get("violations", []) if isinstance(gov, dict) else []
                 msg = (
@@ -393,9 +396,21 @@ class ConversationRouter:
 
             yield thinking_event("Dispatching through work queue...")
 
-            # Execute ONLY the frozen payload — never request.user_message.
+            # Execute ONLY the frozen payload — never live client message/context.
+            from backend.schemas.dispatch import DispatchContext
+
+            trust = (
+                request.context.trust_level if request.context else "standard"
+            )
             frozen_request = request.model_copy(
-                update={"user_message": frozen_task}
+                update={
+                    "user_message": frozen_task,
+                    "context": DispatchContext(
+                        active_project=frozen_project,
+                        token_budget=int(frozen_budget),
+                        trust_level=trust,
+                    ),
+                }
             )
             result = svc.dispatch_from_chat(frozen_request)
 

@@ -218,12 +218,22 @@ class OverlordService:
         created_by: int | None = None,
         created_by_role: str | None = None,
         proposal_id: str | None = None,
+        active_project: str | None = None,
+        token_budget: int | None = 50000,
     ) -> dict[str, Any]:
-        """Parse once and freeze the plan as an action preview (state=created)."""
+        """Parse once and freeze the plan as an action preview (state=created).
+
+        ``active_project`` and ``token_budget`` are part of the frozen payload
+        (and therefore the content hash). Execute uses only these values.
+        """
         from backend.services.preview_store import get_preview_store
 
         plan = self._task_parser.parse(task)
         payload = self._plan_to_dict(plan)
+        payload["active_project"] = active_project
+        payload["token_budget"] = (
+            50000 if token_budget is None else int(token_budget)
+        )
         meta: dict[str, Any] = {}
         if proposal_id:
             meta["proposal_id"] = proposal_id
@@ -242,7 +252,11 @@ class OverlordService:
             "expires_at": preview.expires_at.isoformat(),
             "state": preview.state,
             "created_by": preview.created_by,
-            "plan": payload,
+            "plan": {
+                k: v
+                for k, v in payload.items()
+                if k not in ("active_project", "token_budget")
+            },
         }
 
     def create_halt_preview(
@@ -428,13 +442,11 @@ class OverlordService:
                 "Preview is not bound to this proposal; create a proposal preview first"
             )
 
-        # Explicit preview approve (created → approved) before consume.
-        if stored.state == "created":
-            get_preview_store().approve(
-                preview_id,
-                actor_id=actor_id,
-                actor_role=actor_role,
-                expected_hash=content_hash,
+        # Require a separate explicit approve step — never auto-approve here.
+        if stored.state != "approved":
+            raise PermissionError(
+                "Proposal preview must be approved before proposal execute "
+                f"(state={stored.state})"
             )
 
         self._proposal_store.update_state(proposal_id, ProposalState.APPROVED)

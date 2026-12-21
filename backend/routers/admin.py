@@ -382,15 +382,18 @@ async def _sse_log_events(
         if not yielded and not stop_event.is_set():
             yield "data: [No service found]\n\n"
     finally:
-        # Nested finally so CancelledError (BaseException on 3.11+) from
-        # ``await watch`` cannot skip lines.close() / release_once().
+        # Nested finally so CancelledError from ``await watch`` cannot skip
+        # lines.close() / release_once(). Catch CancelledError + Exception only
+        # — never BaseException (would swallow SystemExit/KeyboardInterrupt).
         stop_event.set()
         try:
             if watch is not None:
                 watch.cancel()
                 try:
                     await watch
-                except BaseException:
+                except asyncio.CancelledError:
+                    pass
+                except Exception:
                     pass
         finally:
             if lines is not None:

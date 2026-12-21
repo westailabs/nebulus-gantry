@@ -621,11 +621,25 @@ export const overlordApi = {
   getBudget: () =>
     fetchApi<BudgetStatus>('/api/overlord/budget'),
 
-  haltAll: () =>
-    fetchApi<{ message: string; tasks_cancelled: number; daemon_stopped: boolean }>(
-      '/api/overlord/halt',
-      { method: 'POST' }
-    ),
+  /**
+   * Emergency halt: create halt preview → explicit approve → execute.
+   * Phase 0 single-operator mode allows the same admin to approve.
+   */
+  haltAll: async () => {
+    const preview = await overlordApi.createHaltPreview('halt');
+    const approved = await overlordApi.approvePreview(
+      preview.preview_id,
+      preview.content_hash,
+    );
+    return overlordApi.haltWithPreview(
+      approved.preview_id,
+      approved.content_hash,
+    ) as Promise<{
+      message: string;
+      tasks_cancelled: number;
+      daemon_stopped: boolean;
+    }>;
+  },
 };
 
 // ─── Dispatch ─────────────────────────────────────────────────────────────

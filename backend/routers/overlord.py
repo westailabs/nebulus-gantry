@@ -180,6 +180,8 @@ def create_dispatch_preview(
             body.task,
             created_by=getattr(admin, "id", None),
             created_by_role=getattr(admin, "role", None),
+            active_project=body.active_project,
+            token_budget=body.token_budget,
         )
         AuditService(db).record_required(
             "overlord.preview_create",
@@ -207,25 +209,38 @@ def approve_preview(
     svc: OverlordService = Depends(_get_service),
     db: DBSession = Depends(get_db),
 ):
-    """Explicit approve step: created → approved (required before execute)."""
+    """Explicit approve step: created → approved (required before execute).
+
+    Audit runs *before* state change so a failed audit never leaves an
+    approved preview. Phase 0: self-approval is accepted (single-operator).
+    """
+    from backend.services.preview_store import get_preview_store
+
     try:
-        preview = svc.approve_preview(
+        store = get_preview_store()
+        store.validate_for_approve(
             preview_id,
             actor_id=getattr(admin, "id", None),
             actor_role=getattr(admin, "role", None),
-            content_hash=body.content_hash,
+            expected_hash=body.content_hash,
         )
+        pending = store.get(preview_id)
         AuditService(db).record_required(
             "overlord.preview_approve",
             user=admin,
             ip_address=client_ip(request),
             detail={
                 "preview_id": preview_id,
-                "content_hash": preview.get("content_hash"),
-                "state": preview.get("state"),
+                "content_hash": pending.content_hash,
+                "state": "approved",
             },
         )
-        return preview
+        return svc.approve_preview(
+            preview_id,
+            actor_id=getattr(admin, "id", None),
+            actor_role=getattr(admin, "role", None),
+            content_hash=body.content_hash,
+        )
     except AuditWriteError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
     except PreviewNotFound as exc:
@@ -234,7 +249,7 @@ def approve_preview(
         raise HTTPException(status_code=410, detail=str(exc)) from exc
     except PreviewAlreadyApplied as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
-    except PreviewOwnerMismatch as exc:
+    except (PreviewNotApproved, PreviewOwnerMismatch) as exc:
         raise HTTPException(status_code=403, detail=str(exc)) from exc
     except (PreviewHashMismatch, PreviewError, ValueError) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -411,7 +426,7 @@ def approve_proposal(
         raise HTTPException(status_code=410, detail=str(exc)) from exc
     except PreviewAlreadyApplied as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
-    except (PreviewNotApproved, PreviewOwnerMismatch) as exc:
+    except (PreviewNotApproved, PreviewOwnerMismatch, PermissionError) as exc:
         raise HTTPException(status_code=403, detail=str(exc)) from exc
     except (PreviewHashMismatch, PreviewError, ValueError) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import logging
+from pathlib import Path
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Request
@@ -9,6 +10,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session as DBSession
 
 from backend.dependencies import get_db
+from backend.routers.admin import require_admin
 from backend.routers.auth import get_current_user
 from backend.services.audit_service import AuditService, AuditWriteError, client_ip
 from backend.services.mcp_client import MCPClient
@@ -29,6 +31,10 @@ logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/mcp", tags=["mcp"])
 
 ACTION_MCP_EXECUTE = "mcp.execute_tool"
+
+_PATH_ARG_KEYS = frozenset(
+    {"path", "file", "filename", "filepath", "target", "uri"}
+)
 
 
 class ExecuteToolRequest(BaseModel):
@@ -51,6 +57,30 @@ def get_mcp_client() -> MCPClient:
     return MCPClient()
 
 
+def assert_mcp_read_path_safe(args: dict[str, Any] | None) -> None:
+    """Reject path-traversal and absolute paths on MCP read tool args.
+
+    Phase 0 cheap confinement: Gantry does not know the MCP server's roots,
+    so absolute paths are refused and ``..`` segments are rejected. Deeper
+    root confinement is a Phase 1 follow-up once roots are advertised.
+    """
+    for key, value in (args or {}).items():
+        if key.lower() not in _PATH_ARG_KEYS:
+            continue
+        raw = str(value)
+        if "\x00" in raw:
+            raise ValueError("Invalid path")
+        # Strip file:// for absolute detection
+        candidate = raw[7:] if raw.startswith("file://") else raw
+        parts = Path(candidate).parts
+        if ".." in parts:
+            raise ValueError("Path traversal rejected")
+        if Path(candidate).is_absolute() or candidate.startswith("~"):
+            raise ValueError(
+                "Absolute paths rejected for MCP reads (Phase 0)"
+            )
+
+
 @router.get("/tools")
 async def list_tools(
     user=Depends(get_current_user),
@@ -65,11 +95,11 @@ async def list_tools(
 async def create_tool_preview(
     body: CreateToolPreviewRequest,
     request: Request,
-    user=Depends(get_current_user),
+    admin=Depends(require_admin),
     db: DBSession = Depends(get_db),
     client: MCPClient = Depends(get_mcp_client),
 ):
-    """Freeze an MCP write-tool invocation (state=created; must approve next)."""
+    """Freeze an MCP write-tool invocation (admin only; must approve next)."""
     tools = await client.list_tools()
     meta = next((t for t in tools if t.get("name") == body.name), {}) or {}
     if not is_write_tool(body.name, meta):
@@ -82,13 +112,13 @@ async def create_tool_preview(
     preview = store.create(
         ACTION_MCP_EXECUTE,
         payload,
-        created_by=getattr(user, "id", None),
-        created_by_role=getattr(user, "role", None),
+        created_by=getattr(admin, "id", None),
+        created_by_role=getattr(admin, "role", None),
     )
     try:
         AuditService(db).record_required(
             "mcp.preview_create",
-            user=user,
+            user=admin,
             ip_address=client_ip(request),
             detail={
                 "preview_id": preview.preview_id,
@@ -115,27 +145,34 @@ async def approve_tool_preview(
     preview_id: str,
     body: ApproveToolPreviewRequest,
     request: Request,
-    user=Depends(get_current_user),
+    admin=Depends(require_admin),
     db: DBSession = Depends(get_db),
 ):
-    """Explicit approve: created → approved (required before write execute)."""
+    """Explicit approve: created → approved (admin only; audit before state)."""
     store = get_preview_store()
     try:
-        preview = store.approve(
+        store.validate_for_approve(
             preview_id,
-            actor_id=getattr(user, "id", None),
-            actor_role=getattr(user, "role", None),
+            actor_id=getattr(admin, "id", None),
+            actor_role=getattr(admin, "role", None),
             expected_hash=body.content_hash,
         )
+        pending = store.get(preview_id)
         AuditService(db).record_required(
             "mcp.preview_approve",
-            user=user,
+            user=admin,
             ip_address=client_ip(request),
             detail={
                 "preview_id": preview_id,
-                "content_hash": preview.content_hash,
-                "state": preview.state,
+                "content_hash": pending.content_hash,
+                "state": "approved",
             },
+        )
+        preview = store.approve(
+            preview_id,
+            actor_id=getattr(admin, "id", None),
+            actor_role=getattr(admin, "role", None),
+            expected_hash=body.content_hash,
         )
     except AuditWriteError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
@@ -145,7 +182,7 @@ async def approve_tool_preview(
         raise HTTPException(status_code=410, detail=str(exc)) from exc
     except PreviewAlreadyApplied as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
-    except PreviewOwnerMismatch as exc:
+    except (PreviewNotApproved, PreviewOwnerMismatch) as exc:
         raise HTTPException(status_code=403, detail=str(exc)) from exc
     except (PreviewHashMismatch, PreviewError) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -162,8 +199,9 @@ async def execute_tool(  # noqa: C901
 ):
     """Execute an MCP tool.
 
-    Reads require authentication only. Writes require an *approved* preview id
-    owned by the caller (or an admin), matching name/args exactly.
+    Reads require authentication only (path traversal / absolute paths rejected).
+    Writes require an *admin* with an approved owned preview id matching
+    name/args exactly.
     """
     audit = AuditService(db)
     ip = client_ip(request)
@@ -172,6 +210,11 @@ async def execute_tool(  # noqa: C901
     write = is_write_tool(body.name, meta)
 
     if write:
+        if getattr(user, "role", None) != "admin":
+            raise HTTPException(
+                status_code=403,
+                detail="MCP write tools require admin",
+            )
         if not body.preview_id:
             try:
                 audit.record_required(
@@ -233,6 +276,10 @@ async def execute_tool(  # noqa: C901
         except (PreviewHashMismatch, PreviewError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
     else:
+        try:
+            assert_mcp_read_path_safe(body.args)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
         try:
             audit.record_required(
                 "mcp.execute_tool",

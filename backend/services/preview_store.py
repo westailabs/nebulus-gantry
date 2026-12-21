@@ -172,6 +172,60 @@ class PreviewStore:
             raise PreviewNotFound(f"Preview not found: {preview_id}")
         return preview
 
+    def validate_for_approve(
+        self,
+        preview_id: str,
+        *,
+        actor_id: int | None,
+        actor_role: str | None = None,
+        expected_hash: str | None = None,
+        now: datetime | None = None,
+    ) -> ActionPreview:
+        """Raise if approve would fail; does not mutate state.
+
+        Callers that must audit before state change use this, then
+        :meth:`approve` after a successful ``record_required``.
+        """
+        now = now or utcnow()
+        with self._lock:
+            return self._check_approvable(
+                preview_id,
+                actor_id=actor_id,
+                actor_role=actor_role,
+                expected_hash=expected_hash,
+                now=now,
+            )
+
+    def _check_approvable(
+        self,
+        preview_id: str,
+        *,
+        actor_id: int | None,
+        actor_role: str | None,
+        expected_hash: str | None,
+        now: datetime,
+    ) -> ActionPreview:
+        preview = self._previews.get(preview_id)
+        if preview is None:
+            raise PreviewNotFound(f"Preview not found: {preview_id}")
+        if preview.is_expired(now):
+            raise PreviewExpired(f"Preview expired: {preview_id}")
+        if preview.state == STATE_CONSUMED:
+            raise PreviewAlreadyApplied(f"Preview already applied: {preview_id}")
+        if expected_hash is not None and expected_hash != preview.content_hash:
+            raise PreviewHashMismatch(
+                f"Preview content hash mismatch: {preview_id}"
+            )
+        if not _can_act(preview, actor_id, actor_role):
+            raise PreviewOwnerMismatch(
+                "Preview may only be approved by its creator or an admin"
+            )
+        if preview.state not in (STATE_CREATED, STATE_APPROVED):
+            raise PreviewNotApproved(
+                f"Preview cannot be approved (state={preview.state})"
+            )
+        return preview
+
     def approve(
         self,
         preview_id: str,
@@ -184,26 +238,36 @@ class PreviewStore:
         """Transition ``created`` → ``approved``. Idempotent if already approved by same actor."""
         now = now or utcnow()
         with self._lock:
-            preview = self._previews.get(preview_id)
-            if preview is None:
-                raise PreviewNotFound(f"Preview not found: {preview_id}")
-            if preview.is_expired(now):
-                raise PreviewExpired(f"Preview expired: {preview_id}")
-            if preview.state == STATE_CONSUMED:
-                raise PreviewAlreadyApplied(f"Preview already applied: {preview_id}")
-            if expected_hash is not None and expected_hash != preview.content_hash:
-                raise PreviewHashMismatch(
-                    f"Preview content hash mismatch: {preview_id}"
-                )
-            if not _can_act(preview, actor_id, actor_role):
-                raise PreviewOwnerMismatch(
-                    "Preview may only be approved by its creator or an admin"
-                )
+            preview = self._check_approvable(
+                preview_id,
+                actor_id=actor_id,
+                actor_role=actor_role,
+                expected_hash=expected_hash,
+                now=now,
+            )
             if preview.state == STATE_APPROVED:
                 return preview
             preview.state = STATE_APPROVED
             preview.approved_by = actor_id
             preview.approved_at = now
+            return preview
+
+    def revert_approval(
+        self,
+        preview_id: str,
+        *,
+        expected_state: PreviewState = STATE_APPROVED,
+    ) -> ActionPreview:
+        """Roll approval back to ``created`` (used when post-approve audit fails)."""
+        with self._lock:
+            preview = self._previews.get(preview_id)
+            if preview is None:
+                raise PreviewNotFound(f"Preview not found: {preview_id}")
+            if preview.state != expected_state:
+                return preview
+            preview.state = STATE_CREATED
+            preview.approved_by = None
+            preview.approved_at = None
             return preview
 
     def consume(

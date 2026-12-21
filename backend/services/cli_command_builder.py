@@ -54,6 +54,28 @@ _ALLOWED_EXTRA_FLAGS: frozenset[str] = frozenset(
     }
 )
 
+# Values that disable sandboxing when passed to ``--sandbox``.
+_SANDBOX_DISABLE_VALUES: frozenset[str] = frozenset(
+    {"false", "0", "no", "off", "disabled", "none", ""}
+)
+
+# Tool names that must not appear in ``--available-tools``.
+_FORBIDDEN_AVAILABLE_TOOLS: frozenset[str] = frozenset(
+    {
+        "shell",
+        "bash",
+        "zsh",
+        "sh",
+        "cmd",
+        "powershell",
+        "write",
+        "edit",
+        "apply_patch",
+        "delete_file",
+        "write_file",
+    }
+)
+
 # Normalized names (lowercase, no leading dashes) that are always forbidden
 # when supplied by the caller.
 _BYPASS_NAME_RE = re.compile(
@@ -120,8 +142,81 @@ def is_bypass_flag_token(token: str) -> bool:
     return bool(_BYPASS_NAME_RE.match(dashed))
 
 
-def _assert_no_caller_bypass(extra_args: Sequence[str]) -> None:
-    """Reject bypass flags and unknown extras; allowlist permitted flags only."""
+def _flag_value_pair(
+    token: str, next_token: str | None
+) -> tuple[str, str | None, int]:
+    """Return ``(flag_name, value, tokens_consumed)`` for ``--flag`` / ``--flag=v``."""
+    name = _flag_name(token)
+    if "=" in token:
+        return name, token.split("=", 1)[1], 1
+    if next_token is not None and not next_token.startswith("-"):
+        return name, next_token, 2
+    return name, None, 1
+
+
+def _validate_extra_flag_value(
+    name: str,
+    value: str | None,
+    *,
+    sandbox: SandboxContext | None,
+) -> None:
+    """Reject dangerous values on allowlisted flags (``=`` or separate argv)."""
+    if value is None:
+        return
+    if name == "--sandbox":
+        if value.strip().lower() in _SANDBOX_DISABLE_VALUES:
+            raise CliFlagPolicyError(
+                f"Caller must not disable sandbox via --sandbox={value!r}"
+            )
+        return
+    if name == "--available-tools":
+        parts = [
+            p.strip().lower().split("(", 1)[0].strip()
+            for p in value.replace(";", ",").split(",")
+            if p.strip()
+        ]
+        for tool in parts:
+            if tool in _FORBIDDEN_AVAILABLE_TOOLS or "shell" in tool:
+                raise CliFlagPolicyError(
+                    f"Caller must not enable write/shell tool {tool!r} "
+                    "via --available-tools"
+                )
+        return
+    if name in ("--workdir", "--cwd"):
+        path = value.strip()
+        normalized = path.replace("\\", "/")
+        parts = [p for p in normalized.split("/") if p not in ("", ".")]
+        if not path or path == "/" or ".." in parts:
+            raise CliFlagPolicyError(
+                f"Caller workdir {value!r} is outside the allowed project mount"
+            )
+        mounts = sandbox.allowed_mounts if sandbox is not None else ()
+        if mounts:
+            from backend.services.sandbox_contract import (
+                SandboxEscapeError,
+                assert_path_within_mounts,
+            )
+
+            try:
+                assert_path_within_mounts(path, mounts)
+            except SandboxEscapeError as exc:
+                raise CliFlagPolicyError(
+                    f"Caller workdir {value!r} is outside the allowed "
+                    "project mount"
+                ) from exc
+        elif normalized.startswith("/"):
+            # Without declared mounts, refuse absolute paths (e.g. ``/``).
+            raise CliFlagPolicyError(
+                f"Caller workdir {value!r} is outside the allowed project mount"
+            )
+
+
+def _assert_no_caller_bypass(
+    extra_args: Sequence[str],
+    *,
+    sandbox: SandboxContext | None = None,
+) -> None:
+    """Reject bypass flags, unknown extras, and unsafe allowlisted values."""
     i = 0
     args = list(extra_args)
     while i < len(args):
@@ -140,22 +235,19 @@ def _assert_no_caller_bypass(extra_args: Sequence[str]) -> None:
                 raise CliFlagPolicyError(
                     f"Caller flag {token!r} is not on the Phase 0 allowlist"
                 )
-            # Consume optional value argv when not embedded via '='.
-            if "=" not in token and i + 1 < len(args) and not args[i + 1].startswith("-"):
-                # Values must not themselves be bypass tokens.
-                if is_bypass_flag_token(args[i + 1]):
-                    raise CliFlagPolicyError(
-                        f"Caller must not pass approval-bypass value "
-                        f"{args[i + 1]!r}"
-                    )
-                i += 2
-                continue
-        else:
-            # Bare values only valid as a previous flag's argument — reject orphans.
-            raise CliFlagPolicyError(
-                f"Unexpected bare argument {token!r} in extra_args"
-            )
-        i += 1
+            nxt = args[i + 1] if i + 1 < len(args) else None
+            flag_name, value, consumed = _flag_value_pair(token, nxt)
+            if value is not None and is_bypass_flag_token(value):
+                raise CliFlagPolicyError(
+                    f"Caller must not pass approval-bypass value {value!r}"
+                )
+            _validate_extra_flag_value(flag_name, value, sandbox=sandbox)
+            i += consumed
+            continue
+        # Bare values only valid as a previous flag's argument — reject orphans.
+        raise CliFlagPolicyError(
+            f"Unexpected bare argument {token!r} in extra_args"
+        )
 
 
 def build_cli_command(  # noqa: C901
@@ -174,7 +266,7 @@ def build_cli_command(  # noqa: C901
         raise CliFlagPolicyError(f"Unsupported mode: {mode}")
 
     extra = list(extra_args or ())
-    _assert_no_caller_bypass(extra)
+    _assert_no_caller_bypass(extra, sandbox=sandbox)
 
     exe = binary or cli
     cmd: list[str] = [exe, "-p", prompt]
