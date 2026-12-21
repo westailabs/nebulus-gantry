@@ -504,6 +504,8 @@ class TestLoginClientIp:
         compose = (root / "docker-compose.yml").read_text()
         assert "--forwarded-allow-ips 127.0.0.1" in dockerfile
         assert "--forwarded-allow-ips 127.0.0.1" in compose
+        assert "--forwarded-allow-ips *" not in dockerfile
+        assert "--forwarded-allow-ips *" not in compose
 
     def test_trusted_proxy_spoofed_left_entries_are_ignored(self, monkeypatch):
         """The right-most untrusted entry wins, so a client-supplied prefix is harmless."""

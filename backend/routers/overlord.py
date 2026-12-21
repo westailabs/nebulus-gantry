@@ -7,13 +7,17 @@ from __future__ import annotations
 
 import logging
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from sqlalchemy.orm import Session as DBSession
 
+from backend.dependencies import get_db
 from backend.routers.admin import require_admin
 from backend.schemas.overlord import (
     ActiveDispatchListResponse,
+    ApproveProposalRequest,
     ApproveProposalResponse,
     BudgetResponse,
+    CreateDispatchPreviewRequest,
     CreateMemoryRequest,
     CreateMemoryResponse,
     DashboardResponse,
@@ -21,7 +25,9 @@ from backend.schemas.overlord import (
     DenyProposalRequest,
     DenyProposalResponse,
     DetectionListResponse,
+    DispatchPreviewResponse,
     DispatchResultSchema,
+    ExecuteTaskRequest,
     GraphResponse,
     MemoryListResponse,
     NotificationStatsSchema,
@@ -29,9 +35,16 @@ from backend.schemas.overlord import (
     PlanSchema,
     ProjectStatusSchema,
     ProposalListResponse,
-    ExecuteTaskRequest,
 )
-from backend.services.overlord_service import get_overlord_service, OverlordService
+from backend.services.audit_service import AuditService, AuditWriteError, client_ip
+from backend.services.overlord_service import OverlordService, get_overlord_service
+from backend.services.preview_store import (
+    PreviewAlreadyApplied,
+    PreviewError,
+    PreviewExpired,
+    PreviewHashMismatch,
+    PreviewNotFound,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -148,17 +161,64 @@ def parse_task(
         raise HTTPException(status_code=400, detail=str(exc))
 
 
+@router.post("/dispatch/preview", response_model=DispatchPreviewResponse)
+def create_dispatch_preview(
+    body: CreateDispatchPreviewRequest,
+    request: Request,
+    admin=Depends(require_admin),
+    svc: OverlordService = Depends(_get_service),
+    db: DBSession = Depends(get_db),
+):
+    """Freeze a dispatch plan (payload + content hash + preview id)."""
+    try:
+        preview = svc.create_dispatch_preview(
+            body.task, created_by=getattr(admin, "id", None)
+        )
+        AuditService(db).record_required(
+            "overlord.preview_create",
+            user=admin,
+            ip_address=client_ip(request),
+            detail={
+                "preview_id": preview["preview_id"],
+                "content_hash": preview["content_hash"],
+            },
+        )
+        return preview
+    except AuditWriteError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except (ValueError, KeyError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
 @router.post("/dispatch/execute", response_model=DispatchResultSchema)
 def execute_task(
     body: ExecuteTaskRequest,
+    request: Request,
     admin=Depends(require_admin),
     svc: OverlordService = Depends(_get_service),
+    db: DBSession = Depends(get_db),
 ):
-    """Parse and execute a task."""
+    """Apply an approved dispatch preview (exact content-hash match)."""
     try:
-        return svc.execute_task(body.task, auto_approve=body.auto_approve)
-    except (ValueError, KeyError) as exc:
-        raise HTTPException(status_code=400, detail=str(exc))
+        AuditService(db).record_required(
+            "overlord.execute",
+            user=admin,
+            ip_address=client_ip(request),
+            detail={"preview_id": body.preview_id},
+        )
+        return svc.execute_preview(
+            body.preview_id, content_hash=body.content_hash
+        )
+    except AuditWriteError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except PreviewNotFound as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except PreviewExpired as exc:
+        raise HTTPException(status_code=410, detail=str(exc)) from exc
+    except PreviewAlreadyApplied as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except (PreviewHashMismatch, PreviewError, ValueError, KeyError, PermissionError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 @router.get("/proposals", response_model=ProposalListResponse)
@@ -171,17 +231,78 @@ def list_proposals(
     return {"proposals": svc.list_proposals(state=state)}
 
 
+@router.post(
+    "/proposals/{proposal_id}/preview",
+    response_model=DispatchPreviewResponse,
+)
+def create_proposal_preview(
+    proposal_id: str,
+    request: Request,
+    admin=Depends(require_admin),
+    svc: OverlordService = Depends(_get_service),
+    db: DBSession = Depends(get_db),
+):
+    """Freeze a proposal's current task as a dispatch preview."""
+    try:
+        preview = svc.create_proposal_preview(
+            proposal_id, created_by=getattr(admin, "id", None)
+        )
+        AuditService(db).record_required(
+            "overlord.proposal_preview_create",
+            user=admin,
+            ip_address=client_ip(request),
+            detail={
+                "proposal_id": proposal_id,
+                "preview_id": preview["preview_id"],
+                "content_hash": preview["content_hash"],
+            },
+        )
+        return preview
+    except AuditWriteError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except KeyError:
+        raise HTTPException(status_code=404, detail="Proposal not found")
+    except (ValueError, PreviewError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
 @router.post("/proposals/{proposal_id}/approve", response_model=ApproveProposalResponse)
 def approve_proposal(
     proposal_id: str,
+    body: ApproveProposalRequest,
+    request: Request,
     admin=Depends(require_admin),
     svc: OverlordService = Depends(_get_service),
+    db: DBSession = Depends(get_db),
 ):
-    """Approve a pending proposal and execute it."""
+    """Approve a pending proposal by applying its frozen preview id."""
     try:
-        return svc.approve_proposal(proposal_id)
+        AuditService(db).record_required(
+            "overlord.proposal_approve",
+            user=admin,
+            ip_address=client_ip(request),
+            detail={
+                "proposal_id": proposal_id,
+                "preview_id": body.preview_id,
+            },
+        )
+        return svc.approve_proposal(
+            proposal_id,
+            body.preview_id,
+            content_hash=body.content_hash,
+        )
+    except AuditWriteError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
     except KeyError:
         raise HTTPException(status_code=404, detail="Proposal not found")
+    except PreviewNotFound as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except PreviewExpired as exc:
+        raise HTTPException(status_code=410, detail=str(exc)) from exc
+    except PreviewAlreadyApplied as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except (PreviewHashMismatch, PreviewError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 @router.post("/proposals/{proposal_id}/deny", response_model=DenyProposalResponse)

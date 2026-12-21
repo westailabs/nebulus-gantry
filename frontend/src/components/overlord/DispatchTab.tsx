@@ -50,7 +50,11 @@ export function DispatchTab() {
     setError(null);
     setResult(null);
     try {
-      const data = await overlordApi.executeTask(taskInput, true);
+      const preview = await overlordApi.createDispatchPreview(taskInput);
+      const data = await overlordApi.executeTask(
+        preview.preview_id,
+        preview.content_hash,
+      );
       setResult(data);
       loadProposals();
     } catch (err) {
@@ -62,7 +66,12 @@ export function DispatchTab() {
 
   const handleApprove = async (id: string) => {
     try {
-      await overlordApi.approveProposal(id);
+      const preview = await overlordApi.createProposalPreview(id);
+      await overlordApi.approveProposal(
+        id,
+        preview.preview_id,
+        preview.content_hash,
+      );
       loadProposals();
     } catch (err) {
       setError((err as Error).message);

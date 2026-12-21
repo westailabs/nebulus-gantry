@@ -1,8 +1,11 @@
 """Audit trail service.
 
 Records who did what and when (logins, uploads, queries, source views,
-exports). Recording never raises: an audit failure is logged but must not
-break the user's request.
+exports). Best-effort :meth:`AuditService.record` never raises: an audit
+failure is logged but must not break the user's request.
+
+Gated Phase 0 actions use :meth:`AuditService.record_required` (or
+``fail_closed=True``): if the audit write fails, the action is refused.
 
 Query text is stored *in the audit table* only when
 ``GANTRY_AUDIT_STORE_QUERY_TEXT`` is truthy (default off); with it off only
@@ -24,6 +27,11 @@ from sqlalchemy.orm import Session as DBSession
 from backend.models.audit_event import AuditEvent
 
 logger = logging.getLogger(__name__)
+
+
+class AuditWriteError(RuntimeError):
+    """Raised when a fail-closed audit write cannot be persisted."""
+
 
 CSV_COLUMNS = [
     "id", "timestamp", "user_id", "user_email", "action", "resource_type",
@@ -79,7 +87,7 @@ class AuditService:
     def __init__(self, db: DBSession):
         self.db = db
 
-    def record(
+    def record(  # noqa: C901
         self,
         action: str,
         user=None,
@@ -91,7 +99,14 @@ class AuditService:
         query_text: str | None = None,
         detail: dict | None = None,
         ip_address: str | None = None,
-    ) -> None:
+        fail_closed: bool = False,
+    ) -> bool:
+        """Persist an audit event.
+
+        Returns True on success. When ``fail_closed`` is False (default),
+        failures are counted and logged but never raised. When True, failures
+        raise :class:`AuditWriteError` so gated actions can refuse to run.
+        """
         global write_failures
         try:
             detail = dict(detail or {})
@@ -101,10 +116,15 @@ class AuditService:
                     stored_query = redact(query_text) if _redact_enabled() else query_text
                 else:
                     detail["query_chars"] = len(query_text)
-        except Exception:  # never break the request because of auditing
+        except Exception:
             write_failures += 1
-            logger.exception("AUDIT WRITE FAILED for %s (%d failures so far)", action, write_failures)
-            return
+            logger.exception(
+                "AUDIT WRITE FAILED for %s (%d failures so far)",
+                action, write_failures,
+            )
+            if fail_closed:
+                raise AuditWriteError(f"Audit write failed for {action}") from None
+            return False
         # A caller may have left the session failed (e.g. a swallowed flush error).
         # Roll back before touching ORM attributes: reading an expired user on a
         # failed session raises. Then try the write, rolling back and retrying once.
@@ -124,16 +144,51 @@ class AuditService:
                     ip_address=ip_address,
                 ))
                 self.db.commit()
-                return
-            except Exception:  # never break the request because of auditing
+                return True
+            except Exception:
                 try:
                     self.db.rollback()
                 except Exception:  # noqa: S110 -- best effort
                     pass
                 if attempt == 2:
                     write_failures += 1
-                    logger.exception("AUDIT WRITE FAILED for %s (%d failures so far)",
-                                     action, write_failures)
+                    logger.exception(
+                        "AUDIT WRITE FAILED for %s (%d failures so far)",
+                        action, write_failures,
+                    )
+                    if fail_closed:
+                        raise AuditWriteError(
+                            f"Audit write failed for {action}"
+                        ) from None
+                    return False
+        return False
+
+    def record_required(
+        self,
+        action: str,
+        user=None,
+        *,
+        user_email: str | None = None,
+        resource_type: str | None = None,
+        resource_id: int | None = None,
+        doc_ids: list[int] | None = None,
+        query_text: str | None = None,
+        detail: dict | None = None,
+        ip_address: str | None = None,
+    ) -> None:
+        """Fail-closed audit write for gated Phase 0 actions."""
+        self.record(
+            action,
+            user,
+            user_email=user_email,
+            resource_type=resource_type,
+            resource_id=resource_id,
+            doc_ids=doc_ids,
+            query_text=query_text,
+            detail=detail,
+            ip_address=ip_address,
+            fail_closed=True,
+        )
 
     def list_events(
         self,

@@ -504,10 +504,26 @@ export const overlordApi = {
       body: JSON.stringify({ task }),
     }),
 
-  executeTask: (task: string, autoApprove = false) =>
+  createDispatchPreview: (task: string) =>
+    fetchApi<{
+      preview_id: string;
+      content_hash: string;
+      action_type: string;
+      payload: Record<string, unknown>;
+      expires_at: string;
+      plan?: OverlordPlan;
+    }>('/api/overlord/dispatch/preview', {
+      method: 'POST',
+      body: JSON.stringify({ task }),
+    }),
+
+  executeTask: (previewId: string, contentHash?: string) =>
     fetchApi<OverlordDispatchResult>('/api/overlord/dispatch/execute', {
       method: 'POST',
-      body: JSON.stringify({ task, auto_approve: autoApprove }),
+      body: JSON.stringify({
+        preview_id: previewId,
+        ...(contentHash ? { content_hash: contentHash } : {}),
+      }),
     }),
 
   listProposals: (state?: string) => {
@@ -515,10 +531,27 @@ export const overlordApi = {
     return fetchApi<{ proposals: OverlordProposal[] }>(`/api/overlord/proposals${qs}`);
   },
 
-  approveProposal: (id: string) =>
+  createProposalPreview: (id: string) =>
+    fetchApi<{
+      preview_id: string;
+      content_hash: string;
+      action_type: string;
+      payload: Record<string, unknown>;
+      expires_at: string;
+    }>(`/api/overlord/proposals/${encodeURIComponent(id)}/preview`, {
+      method: 'POST',
+    }),
+
+  approveProposal: (id: string, previewId: string, contentHash?: string) =>
     fetchApi<{ message: string; result?: OverlordDispatchResult }>(
       `/api/overlord/proposals/${encodeURIComponent(id)}/approve`,
-      { method: 'POST' }
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          preview_id: previewId,
+          ...(contentHash ? { content_hash: contentHash } : {}),
+        }),
+      }
     ),
 
   denyProposal: (id: string, reason = '') =>

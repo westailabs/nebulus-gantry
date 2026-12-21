@@ -21,12 +21,18 @@ class DispatchContext(BaseModel):
 
 
 class DispatchRequest(BaseModel):
-    """Incoming message from the Gantry chat interface."""
+    """Incoming message from the Gantry chat interface.
+
+    Write intents (dispatch / halt) require ``preview_id`` of an approved
+    frozen preview. Questions and status queries do not.
+    """
 
     user_message: str
     conversation_history: list[dict] = Field(default_factory=list)
     context: DispatchContext = Field(default_factory=DispatchContext)
     role: str = "default"  # "default" | "pm"
+    preview_id: str | None = None
+    content_hash: str | None = None
 
 
 # ── Response (SSE stream events) ─────────────────────────────────────────────

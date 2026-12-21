@@ -231,7 +231,7 @@ class TestDispatchFromChat:
         mock_disp_cls.assert_not_called()
 
     def test_fallback_to_legacy_when_imports_fail(self):
-        """If Dispatcher imports fail, should fall back to execute_task."""
+        """If Dispatcher imports fail, ungated execute_task fallback is refused."""
         # Setting sys.modules[key] = None causes Python to raise ImportError
         # on subsequent imports, even if the package is installed.
         blocked_keys = [
@@ -249,21 +249,14 @@ class TestDispatchFromChat:
         try:
             request = DispatchRequest(user_message="build something")
             mock_svc = _make_mock_service()
-            mock_svc.execute_task.return_value = {
-                "status": "success",
-                "steps": [],
-                "reason": "Legacy fallback",
-            }
 
             from backend.services.overlord_service import OverlordService
 
             result = OverlordService.dispatch_from_chat(mock_svc, request)
 
-            assert result["status"] == "success"
-            assert result["reason"] == "Legacy fallback"
-            mock_svc.execute_task.assert_called_once_with(
-                request.user_message, auto_approve=False
-            )
+            assert result["status"] == "failed"
+            assert "Phase 0" in result["reason"]
+            mock_svc.execute_task.assert_not_called()
         finally:
             for key in blocked_keys:
                 if key in removed:

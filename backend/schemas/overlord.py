@@ -119,9 +119,30 @@ class ParseTaskRequest(BaseModel):
     task: str
 
 
-class ExecuteTaskRequest(BaseModel):
+class CreateDispatchPreviewRequest(BaseModel):
+    """Freeze a dispatch plan for later apply-by-preview-id."""
+
     task: str
-    auto_approve: bool = False
+
+
+class DispatchPreviewResponse(BaseModel):
+    preview_id: str
+    content_hash: str
+    action_type: str
+    payload: dict
+    expires_at: str
+    plan: PlanSchema | None = None
+
+
+class ExecuteTaskRequest(BaseModel):
+    """Apply a previously approved dispatch preview.
+
+    ``task`` + ``auto_approve`` are rejected: execution must match the
+    frozen preview payload exactly (Phase 0).
+    """
+
+    preview_id: str
+    content_hash: str | None = None
 
 
 class StepResultSchema(BaseModel):
@@ -155,9 +176,18 @@ class ProposalListResponse(BaseModel):
     proposals: list[ProposalSchema] = Field(default_factory=list)
 
 
+class ApproveProposalRequest(BaseModel):
+    """Confirm a proposal by its frozen preview id only."""
+
+    preview_id: str
+    content_hash: str | None = None
+
+
 class ApproveProposalResponse(BaseModel):
     message: str = "Proposal approved"
     result: DispatchResultSchema | None = None
+    preview_id: str | None = None
+    content_hash: str | None = None
 
 
 class DenyProposalRequest(BaseModel):

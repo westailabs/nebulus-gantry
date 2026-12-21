@@ -484,8 +484,8 @@ async def send_message(  # noqa: C901
     if not conversation:
         raise HTTPException(status_code=404, detail="Conversation not found")
 
-    # Save user message
-    user_msg = chat.add_message(conversation_id, "user", request.content)
+    # Save user message (Phase 0: no LTM embed side effect after the reply)
+    chat.add_message(conversation_id, "user", request.content)
 
     # --- LTM: Query long-term memory for context ---
     memory_service = None
@@ -712,46 +712,9 @@ async def send_message(  # noqa: C901
         if outcome != "completed":
             return
 
-        # --- LTM: Update long-term memory asynchronously ---
-        # Embed user message into ChromaDB
-        if memory_service is not None:
-            try:
-                await memory_service.embed_message(
-                    message_id=user_msg.id,
-                    content=request.content,
-                    metadata={
-                        "conversation_id": str(conversation_id),
-                        "role": "user",
-                    },
-                )
-            except Exception as e:
-                logger.warning(f"Failed to embed user message: {e}")
-
-            # Embed assistant message into ChromaDB
-            try:
-                await memory_service.embed_message(
-                    message_id=assistant_msg.id,
-                    content=full_response,
-                    metadata={
-                        "conversation_id": str(conversation_id),
-                        "role": "assistant",
-                    },
-                )
-            except Exception as e:
-                logger.warning(f"Failed to embed assistant message: {e}")
-
-        # Extract entities and update knowledge graph
-        if graph_service is not None:
-            try:
-                for entity in graph_service.extract_entities(full_response):
-                    graph_service.add_fact(
-                        entity1=entity["value"],
-                        relationship="mentioned_in",
-                        entity2=f"conversation_{conversation_id}",
-                    )
-                graph_service.save()
-            except Exception as e:
-                logger.warning(f"Failed to update knowledge graph: {e}")
+        # Phase 0: questions must not write to LTM or the graph as a side
+        # effect. Reads above (search_similar / get_related) remain enabled.
+        # Memory/graph writes require an explicit approved preview (future).
 
     return StreamingResponse(generate(), media_type="text/event-stream")
 

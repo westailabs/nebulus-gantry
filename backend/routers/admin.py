@@ -86,6 +86,15 @@ class GuardedStreamingResponse(StreamingResponse):
         finally:
             if self._on_done is not None:
                 self._on_done()
+            # Starlette may leave the body iterator open when response start
+            # fails; always close it so generators/slots release promptly.
+            iterator = getattr(self, "body_iterator", None)
+            aclose = getattr(iterator, "aclose", None)
+            if aclose is not None:
+                try:
+                    await aclose()
+                except Exception:
+                    pass
 
 
 def _unavailable_detail() -> str:
@@ -378,7 +387,9 @@ async def _sse_log_events(
             watch.cancel()
             try:
                 await watch
-            except asyncio.CancelledError:
+            except Exception:
+                # CancelledError on 3.11+ is a BaseException; also swallow
+                # unexpected watch failures so slot release still runs.
                 pass
         if lines is not None:
             try:

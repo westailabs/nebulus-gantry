@@ -231,7 +231,7 @@ def _mock_overlord_service() -> MagicMock:
         "requires_approval": False,
     }
 
-    svc.execute_task.return_value = {
+    svc.execute_preview.return_value = {
         "status": "success",
         "steps": [
             {
@@ -243,6 +243,16 @@ def _mock_overlord_service() -> MagicMock:
             },
         ],
         "reason": "",
+        "preview_id": "prev-1",
+        "content_hash": "abc",
+    }
+    svc.create_dispatch_preview.return_value = {
+        "preview_id": "prev-1",
+        "content_hash": "abc",
+        "action_type": "overlord.dispatch",
+        "payload": {"task": "run tests in core"},
+        "expires_at": "2099-01-01T00:00:00+00:00",
+        "plan": svc.parse_task.return_value,
     }
 
     svc.list_proposals.return_value = [
@@ -479,12 +489,13 @@ class TestDispatchEndpoints:
         _, token = admin_user
         response = client.post(
             "/api/overlord/dispatch/execute",
-            json={"task": "run tests in core", "auto_approve": True},
+            json={"preview_id": "prev-1", "content_hash": "abc"},
             cookies={"session_token": token},
         )
         assert response.status_code == 200
         data = response.json()
         assert data["status"] == "success"
+        mock_service.execute_preview.assert_called_once()
 
     def test_list_proposals(self, client, admin_user, mock_service):
         _, token = admin_user
@@ -500,6 +511,7 @@ class TestDispatchEndpoints:
         _, token = admin_user
         response = client.post(
             "/api/overlord/proposals/prop-1/approve",
+            json={"preview_id": "prev-1", "content_hash": "abc"},
             cookies={"session_token": token},
         )
         assert response.status_code == 200
@@ -511,6 +523,7 @@ class TestDispatchEndpoints:
         mock_service.approve_proposal.side_effect = KeyError("Not found")
         response = client.post(
             "/api/overlord/proposals/nonexistent/approve",
+            json={"preview_id": "prev-1"},
             cookies={"session_token": token},
         )
         assert response.status_code == 404

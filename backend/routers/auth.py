@@ -135,14 +135,34 @@ def change_password(
 ):
     """Change the current user's password.
 
-    Requires the current password for verification.
+    Requires the current password for verification. Failed attempts go through
+    the same login throttle as ``/login`` (per email and per client IP).
     """
+    ip = client_ip(request)
+    limited = settings.login_rate_limit_enabled
+    if limited:
+        try:
+            reserve_login_attempt(user.email, ip)
+        except LoginRateLimited as exc:
+            if exc.new_lockout:
+                _record_lockout(db, user.email, ip, exc)
+            raise
     if not verify_password(data.current_password, user.password_hash):
+        AuditService(db).record(
+            "auth.password_change_failed",
+            user=user,
+            resource_type="user",
+            resource_id=user.id,
+            ip_address=ip,
+        )
         raise HTTPException(status_code=400, detail="Current password is incorrect")
+    if limited:
+        reset_attempts(user.email)
+        release_ip_slot(ip)
     user.password_hash = hash_password(data.new_password)
     db.commit()
     AuditService(db).record(
         "auth.password_change", user=user, resource_type="user", resource_id=user.id,
-        ip_address=client_ip(request),
+        ip_address=ip,
     )
     return {"message": "Password changed successfully"}
