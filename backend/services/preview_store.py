@@ -1,8 +1,12 @@
 """Frozen action-preview store for Phase 0 write gates.
 
-Lifecycle: ``created`` → ``approved`` → ``consumed``.
-Execute/consume requires ``approved``. Ownership is bound at create time;
-consume requires the same user, or an admin approver role.
+Lifecycle: ``created`` → ``approved`` → ``consumed``, or ``created`` → ``denied``.
+Execute/consume requires ``approved``; a denied preview can never be approved.
+Ownership is bound at create time; consume requires the same user, or an
+admin approver role.
+
+TTL: ``DEFAULT_PREVIEW_TTL_SECONDS`` (900) is the safe default; operators
+override it with ``GANTRY_PREVIEW_TTL_SECONDS`` (see :func:`get_preview_ttl_seconds`).
 """
 from __future__ import annotations
 
@@ -14,14 +18,21 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import Any, Literal
 
-DEFAULT_PREVIEW_TTL_SECONDS = 3600
+from backend.config import DEFAULT_PREVIEW_TTL_SECONDS, settings
 
-PreviewState = Literal["created", "approved", "consumed"]
+PreviewState = Literal["created", "approved", "consumed", "denied"]
 ActorRole = Literal["admin", "user"]
 
 STATE_CREATED: PreviewState = "created"
 STATE_APPROVED: PreviewState = "approved"
 STATE_CONSUMED: PreviewState = "consumed"
+STATE_DENIED: PreviewState = "denied"
+
+
+def get_preview_ttl_seconds() -> int:
+    """Configured preview lifetime in seconds (``GANTRY_PREVIEW_TTL_SECONDS``, default 900)."""
+    ttl = int(getattr(settings, "preview_ttl_seconds", DEFAULT_PREVIEW_TTL_SECONDS))
+    return ttl if ttl >= 1 else DEFAULT_PREVIEW_TTL_SECONDS
 
 
 def utcnow() -> datetime:
@@ -62,6 +73,10 @@ class PreviewNotApproved(PreviewError):
     """Execute/consume attempted while still in ``created`` state."""
 
 
+class PreviewDenied(PreviewNotApproved):
+    """Preview was denied; it can no longer be approved or consumed."""
+
+
 class PreviewOwnerMismatch(PreviewError):
     """Caller is neither the creator nor an admin approver."""
 
@@ -95,6 +110,8 @@ class ActionPreview:
     state: PreviewState = STATE_CREATED
     approved_by: int | None = None
     approved_at: datetime | None = None
+    denied_by: int | None = None
+    denied_at: datetime | None = None
     applied_at: datetime | None = None
     metadata: dict[str, Any] = field(default_factory=dict)
 
@@ -118,6 +135,8 @@ class ActionPreview:
             "state": self.state,
             "approved_by": self.approved_by,
             "approved_at": self.approved_at.isoformat() if self.approved_at else None,
+            "denied_by": self.denied_by,
+            "denied_at": self.denied_at.isoformat() if self.denied_at else None,
             "applied_at": self.applied_at.isoformat() if self.applied_at else None,
             "metadata": self.metadata,
         }
@@ -141,7 +160,7 @@ class PreviewStore:
         *,
         created_by: int | None = None,
         created_by_role: str | None = None,
-        ttl_seconds: int = DEFAULT_PREVIEW_TTL_SECONDS,
+        ttl_seconds: int | None = None,
         metadata: dict[str, Any] | None = None,
         now: datetime | None = None,
     ) -> ActionPreview:
@@ -149,6 +168,8 @@ class PreviewStore:
             raise PreviewError("payload must be a dict")
         frozen = json.loads(canonical_json(payload))
         now = now or utcnow()
+        if ttl_seconds is None:
+            ttl_seconds = get_preview_ttl_seconds()
         preview = ActionPreview(
             preview_id=str(uuid.uuid4()),
             action_type=action_type,
@@ -212,6 +233,8 @@ class PreviewStore:
             raise PreviewExpired(f"Preview expired: {preview_id}")
         if preview.state == STATE_CONSUMED:
             raise PreviewAlreadyApplied(f"Preview already applied: {preview_id}")
+        if preview.state == STATE_DENIED:
+            raise PreviewDenied(f"Preview was denied: {preview_id}")
         if expected_hash is not None and expected_hash != preview.content_hash:
             raise PreviewHashMismatch(
                 f"Preview content hash mismatch: {preview_id}"
@@ -250,6 +273,69 @@ class PreviewStore:
             preview.state = STATE_APPROVED
             preview.approved_by = actor_id
             preview.approved_at = now
+            return preview
+
+    def deny(
+        self,
+        preview_id: str,
+        *,
+        actor_id: int | None,
+        actor_role: str | None = None,
+        now: datetime | None = None,
+    ) -> ActionPreview:
+        """Transition ``created`` → ``denied``. Idempotent when already denied.
+
+        Only the creator or an admin may deny. Consumed, approved, and expired
+        previews cannot be denied.
+        """
+        now = now or utcnow()
+        with self._lock:
+            preview = self._previews.get(preview_id)
+            if preview is None:
+                raise PreviewNotFound(f"Preview not found: {preview_id}")
+            if not _can_act(preview, actor_id, actor_role):
+                raise PreviewOwnerMismatch(
+                    "Preview may only be denied by its creator or an admin"
+                )
+            if preview.state == STATE_DENIED:
+                return preview
+            if preview.state == STATE_CONSUMED:
+                raise PreviewAlreadyApplied(f"Preview already applied: {preview_id}")
+            if preview.is_expired(now):
+                raise PreviewExpired(f"Preview expired: {preview_id}")
+            if preview.state != STATE_CREATED:
+                raise PreviewError(f"Preview cannot be denied (state={preview.state})")
+            preview.state = STATE_DENIED
+            preview.denied_by = actor_id
+            preview.denied_at = now
+            return preview
+
+    def validate_for_deny(
+        self,
+        preview_id: str,
+        *,
+        actor_id: int | None,
+        actor_role: str | None = None,
+        now: datetime | None = None,
+    ) -> ActionPreview:
+        """Raise if deny would fail; does not mutate state (audit-before-change)."""
+        now = now or utcnow()
+        with self._lock:
+            preview = self._previews.get(preview_id)
+            if preview is None:
+                raise PreviewNotFound(f"Preview not found: {preview_id}")
+            if not _can_act(preview, actor_id, actor_role):
+                raise PreviewOwnerMismatch(
+                    "Preview may only be denied by its creator or an admin"
+                )
+            if preview.state == STATE_DENIED:
+                return preview
+            if preview.state == STATE_CONSUMED:
+                raise PreviewAlreadyApplied(f"Preview already applied: {preview_id}")
+            if preview.is_expired(now):
+                raise PreviewExpired(f"Preview expired: {preview_id}")
+            if preview.state != STATE_CREATED:
+                raise PreviewError(f"Preview cannot be denied (state={preview.state})")
             return preview
 
     def revert_approval(
@@ -291,6 +377,8 @@ class PreviewStore:
                 raise PreviewAlreadyApplied(
                     f"Preview already applied: {preview_id}"
                 )
+            if preview.state == STATE_DENIED:
+                raise PreviewDenied(f"Preview was denied: {preview_id}")
             if preview.is_expired(now):
                 raise PreviewExpired(f"Preview expired: {preview_id}")
             if require_approved and preview.state != STATE_APPROVED:

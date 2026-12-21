@@ -1,0 +1,278 @@
+"""Runner task API: plan -> frozen preview -> approve/deny -> apply once.
+
+All routes require a logged-in user; a task or preview is visible to its creator
+and to admins. Approve/deny follow the same rule (enforced by the preview store).
+Gated state changes write ``record_required`` audit events first and fail closed.
+"""
+from __future__ import annotations
+
+import json
+import logging
+from typing import Any
+
+from fastapi import APIRouter, Depends, HTTPException, Request
+from sqlalchemy.orm import Session as DBSession
+
+from backend.dependencies import get_db
+from backend.models.audit_event import AuditEvent
+from backend.routers.auth import get_current_user
+from backend.schemas.tasks import ApprovePreviewRequest, CreateTaskRequest
+from backend.services.audit_service import AuditService, AuditWriteError, client_ip, event_to_dict
+from backend.services.preview_store import (
+    ActionPreview,
+    PreviewAlreadyApplied,
+    PreviewDenied,
+    PreviewError,
+    PreviewExpired,
+    PreviewNotApproved,
+    PreviewNotFound,
+    PreviewOwnerMismatch,
+)
+from backend.services.runner.errors import (
+    ApplyError,
+    InvalidDiffError,
+    RemoteServiceError,
+    RunnerBinaryNotFound,
+    RunnerError,
+    TaskNotFound,
+)
+from backend.services.runner.service import RunnerService, get_runner_service
+from backend.services.runner.task_store import Task
+
+logger = logging.getLogger(__name__)
+
+router = APIRouter(prefix="/api/tasks", tags=["tasks"])
+
+RESOURCE_TYPE = "runner_task"
+
+
+def _is_admin(user) -> bool:
+    return getattr(user, "role", None) == "admin"
+
+
+def _can_access(user, owner_id: int | None) -> bool:
+    return _is_admin(user) or (owner_id is not None and owner_id == getattr(user, "id", None))
+
+
+def _load_task(svc: RunnerService, task_id: str, user) -> Task:
+    try:
+        task = svc.get_task(task_id)
+    except TaskNotFound as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    if not _can_access(user, task.created_by):
+        raise HTTPException(status_code=403, detail="Not allowed to access this task")
+    return task
+
+
+def _preview_view(preview: ActionPreview) -> dict[str, Any]:
+    data = preview.to_dict()
+    payload = preview.payload
+    data["task_id"] = payload.get("task_id")
+    data["diff"] = payload.get("diff", "")
+    data["plan"] = payload.get("plan", {})
+    data["expired"] = preview.is_expired()
+    return data
+
+
+def _audit_hook(db: DBSession, request: Request, user, task_id: str | None):
+    def hook(action: str, detail: dict[str, Any]) -> None:
+        AuditService(db).record_required(
+            action,
+            user=user,
+            resource_type=RESOURCE_TYPE,
+            ip_address=client_ip(request),
+            detail={**detail, "task_id": task_id},
+        )
+    return hook
+
+
+def _preview_http_error(exc: Exception) -> HTTPException:
+    if isinstance(exc, AuditWriteError):
+        return HTTPException(status_code=503, detail=str(exc))
+    if isinstance(exc, PreviewNotFound):
+        return HTTPException(status_code=404, detail=str(exc))
+    if isinstance(exc, PreviewExpired):
+        return HTTPException(status_code=410, detail=str(exc))
+    if isinstance(exc, (PreviewAlreadyApplied, PreviewDenied)):
+        return HTTPException(status_code=409, detail=str(exc))
+    if isinstance(exc, (PreviewNotApproved, PreviewOwnerMismatch)):
+        return HTTPException(status_code=403, detail=str(exc))
+    if isinstance(exc, (ApplyError, InvalidDiffError)):
+        return HTTPException(status_code=422, detail=str(exc))
+    if isinstance(exc, RemoteServiceError):
+        return HTTPException(status_code=502, detail=str(exc))
+    return HTTPException(status_code=400, detail=str(exc))
+
+
+def _load_preview(svc: RunnerService, preview_id: str, user) -> ActionPreview:
+    try:
+        preview = svc.get_preview(preview_id)
+    except PreviewNotFound as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    if not _can_access(user, preview.created_by):
+        raise HTTPException(status_code=403, detail="Not allowed to access this preview")
+    return preview
+
+
+@router.post("", status_code=201, include_in_schema=False)
+@router.post("/", status_code=201)
+def create_task(
+    body: CreateTaskRequest,
+    user=Depends(get_current_user),
+    svc: RunnerService = Depends(get_runner_service),
+):
+    try:
+        task = svc.create_task(body.prompt, created_by=user.id)
+    except RunnerError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return task.to_dict()
+
+
+@router.get("/previews/{preview_id}")
+def get_preview(
+    preview_id: str,
+    user=Depends(get_current_user),
+    svc: RunnerService = Depends(get_runner_service),
+):
+    return _preview_view(_load_preview(svc, preview_id, user))
+
+
+@router.post("/previews/{preview_id}/deny")
+def deny_preview(
+    preview_id: str,
+    request: Request,
+    user=Depends(get_current_user),
+    svc: RunnerService = Depends(get_runner_service),
+    db: DBSession = Depends(get_db),
+):
+    preview = _load_preview(svc, preview_id, user)
+    try:
+        denied = svc.deny_preview(
+            preview_id,
+            actor_id=user.id,
+            actor_role=user.role,
+            audit=_audit_hook(db, request, user, preview.payload.get("task_id")),
+        )
+    except (PreviewError, AuditWriteError) as exc:
+        raise _preview_http_error(exc) from exc
+    return _preview_view(denied)
+
+
+@router.post("/previews/{preview_id}/approve")
+def approve_preview(
+    preview_id: str,
+    body: ApprovePreviewRequest,
+    request: Request,
+    user=Depends(get_current_user),
+    svc: RunnerService = Depends(get_runner_service),
+    db: DBSession = Depends(get_db),
+):
+    """Approve and apply the frozen diff once. Requires ``confirm: true`` (separate confirm step)."""
+    if body.confirm is not True:
+        raise HTTPException(status_code=400, detail="Approval requires confirm=true")
+    preview = _load_preview(svc, preview_id, user)
+    task_id = preview.payload.get("task_id")
+    try:
+        consumed, result = svc.approve_and_apply(
+            preview_id,
+            actor_id=user.id,
+            actor_role=user.role,
+            content_hash=body.content_hash,
+            audit=_audit_hook(db, request, user, task_id),
+        )
+    except (PreviewError, AuditWriteError, RunnerError) as exc:
+        if isinstance(exc, (ApplyError, InvalidDiffError, RemoteServiceError)):
+            AuditService(db).record(
+                "runner.apply_result",
+                user,
+                resource_type=RESOURCE_TYPE,
+                ip_address=client_ip(request),
+                detail={"preview_id": preview_id, "task_id": task_id, "outcome": "error", "error": str(exc)[:300]},
+            )
+        raise _preview_http_error(exc) from exc
+    AuditService(db).record(
+        "runner.apply_result",
+        user,
+        resource_type=RESOURCE_TYPE,
+        ip_address=client_ip(request),
+        detail={
+            "preview_id": preview_id,
+            "task_id": task_id,
+            "outcome": "applied" if result.applied else "noop",
+            "post_hash": result.post_hash,
+            "paths": result.paths,
+        },
+    )
+    return {"preview": _preview_view(consumed), "result": result.to_dict(), "task": svc.get_task(task_id).to_dict()}
+
+
+@router.get("/{task_id}")
+def get_task(
+    task_id: str,
+    user=Depends(get_current_user),
+    svc: RunnerService = Depends(get_runner_service),
+):
+    return _load_task(svc, task_id, user).to_dict()
+
+
+@router.post("/{task_id}/plan")
+def plan_task(
+    task_id: str,
+    request: Request,
+    user=Depends(get_current_user),
+    svc: RunnerService = Depends(get_runner_service),
+    db: DBSession = Depends(get_db),
+):
+    """Run the adapter in plan mode and freeze its diff as a preview. Does not approve."""
+    task = _load_task(svc, task_id, user)
+    hook = _audit_hook(db, request, user, task.id)
+    try:
+        hook("runner.plan", {"adapter": _adapter_name()})
+        task, preview = svc.run_plan(task.id, actor_id=user.id, actor_role=user.role)
+        try:
+            hook("runner.preview", {"preview_id": preview.preview_id, "content_hash": preview.content_hash})
+        except AuditWriteError:
+            svc.previews.deny(preview.preview_id, actor_id=user.id, actor_role=user.role)
+            raise
+    except AuditWriteError as exc:
+        raise _preview_http_error(exc) from exc
+    except RunnerBinaryNotFound as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except InvalidDiffError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except RemoteServiceError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+    except RunnerError as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+    return {"task": task.to_dict(), "preview": _preview_view(preview)}
+
+
+@router.get("/{task_id}/audit")
+def task_audit(
+    task_id: str,
+    user=Depends(get_current_user),
+    svc: RunnerService = Depends(get_runner_service),
+    db: DBSession = Depends(get_db),
+):
+    task = _load_task(svc, task_id, user)
+    rows = (
+        db.query(AuditEvent)
+        .filter(AuditEvent.action.like("runner.%"), AuditEvent.detail.contains(task.id))
+        .order_by(AuditEvent.id.asc())
+        .all()
+    )
+    events = []
+    for row in rows:
+        try:
+            detail = json.loads(row.detail or "{}")
+        except ValueError:
+            continue
+        if detail.get("task_id") == task.id:
+            events.append(event_to_dict(row))
+    return {"task_id": task.id, "events": events}
+
+
+def _adapter_name() -> str:
+    from backend.config import settings
+
+    return "remote" if settings.runner_url else settings.runner_adapter

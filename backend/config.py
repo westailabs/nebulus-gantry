@@ -9,6 +9,9 @@ logger = logging.getLogger(__name__)
 
 DATA_DIR = Path(os.getenv("GANTRY_DATA_DIR", "data"))
 
+# Safe default lifetime of a frozen preview; override with GANTRY_PREVIEW_TTL_SECONDS.
+DEFAULT_PREVIEW_TTL_SECONDS = 900
+
 
 def _get_database_url() -> str:
     return os.getenv("DATABASE_URL", f"sqlite:///./{DATA_DIR}/gantry.db")
@@ -179,6 +182,48 @@ def _get_demo_firm_name() -> str:
     return (os.getenv("GANTRY_DEMO_FIRM_NAME") or "").strip()
 
 
+def _get_bool_env(name: str, default: bool = False) -> bool:
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return default
+    return raw.strip().lower() in ("true", "1", "yes", "on")
+
+
+def _get_runner_adapter() -> str:
+    """Runner adapter (GANTRY_RUNNER_ADAPTER): ``mock`` (default, offline) or ``grok``."""
+    return (os.getenv("GANTRY_RUNNER_ADAPTER") or "mock").strip().lower()
+
+
+def _get_worktree_root() -> str:
+    """Writable root for per-task worktrees (GANTRY_WORKTREE_ROOT).
+
+    Defaults to ``/worktrees`` inside a container and ``<data dir>/worktrees`` otherwise.
+    Workspace source mounts stay read-only; only this volume is written.
+    """
+    explicit = (os.getenv("GANTRY_WORKTREE_ROOT") or "").strip()
+    if explicit:
+        return explicit
+    if Path("/.dockerenv").exists():
+        return "/worktrees"
+    return str(DATA_DIR / "worktrees")
+
+
+def _get_url_env(name: str) -> str:
+    return (os.getenv(name) or "").strip().rstrip("/")
+
+
+def _get_projects_allowed() -> list[str]:
+    """Project names the runner may touch (GANTRY_PROJECTS_ALLOWED). Empty/false means none."""
+    values = _csv_env("GANTRY_PROJECTS_ALLOWED")
+    return [v for v in values if v.lower() not in ("false", "0", "no", "off", "none")]
+
+
+def _get_preview_ttl_seconds() -> int:
+    """Preview lifetime (GANTRY_PREVIEW_TTL_SECONDS). Default 900s; invalid or <1 falls back to default."""
+    value = _get_int_env("GANTRY_PREVIEW_TTL_SECONDS", DEFAULT_PREVIEW_TTL_SECONDS)
+    return value if value >= 1 else DEFAULT_PREVIEW_TTL_SECONDS
+
+
 @dataclass
 class Settings:
     database_url: str = field(default_factory=_get_database_url)
@@ -197,6 +242,19 @@ class Settings:
     atom_base_url: str = field(default_factory=_get_atom_base_url)
     demo_mode: bool = field(default_factory=_get_demo_mode)
     demo_firm_name: str = field(default_factory=_get_demo_firm_name)
+    # Phase 1A runner (plan -> frozen preview -> approve/deny -> apply once).
+    runner_adapter: str = field(default_factory=_get_runner_adapter)
+    worktree_root: str = field(default_factory=_get_worktree_root)
+    grok_binary: str = field(default_factory=lambda: (os.getenv("GANTRY_GROK_BINARY") or "grok").strip() or "grok")
+    # Empty URL means in-process; set to proxy plan/apply to the runner/apply services.
+    runner_url: str = field(default_factory=lambda: _get_url_env("GANTRY_RUNNER_URL"))
+    apply_url: str = field(default_factory=lambda: _get_url_env("GANTRY_APPLY_URL"))
+    internal_token: str = field(default_factory=lambda: (os.getenv("GANTRY_INTERNAL_TOKEN") or "").strip(), repr=False)
+    runner_tasks_file: str = field(default_factory=lambda: (os.getenv("GANTRY_RUNNER_TASKS_FILE") or "").strip())
+    preview_ttl_seconds: int = field(default_factory=_get_preview_ttl_seconds)
+    connectors_enabled: bool = field(default_factory=lambda: _get_bool_env("GANTRY_CONNECTORS_ENABLED"))
+    projects_allowed: list[str] = field(default_factory=_get_projects_allowed)
+    openrouter_enabled: bool = field(default_factory=lambda: _get_bool_env("GANTRY_OPENROUTER_ENABLED"))
     # Failed-login rate limiting (see backend/utils/rate_limit.py).
     login_rate_limit_enabled: bool = field(
         default_factory=lambda: _get_flag_default_on("LOGIN_RATE_LIMIT_ENABLED")
