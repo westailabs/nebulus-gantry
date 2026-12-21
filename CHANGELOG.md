@@ -9,6 +9,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
+- Admin service restart and log routes (and the services list) are limited to Gantry's own containers: an exact-name allowlist or a Docker Compose project label, deny by default with `403`. `shared-*` containers (the shared LTM) are always denied. See `docs/admin-docker-access.md`.
+- The Docker connection is now explicit (`GANTRY_DOCKER_HOST` only, `unix://` only) and no longer falls back to `DOCKER_HOST` or the Docker CLI context. If it is unset, Docker management is disabled with a clear error; leaving it unset keeps the admin buttons off.
+- `docker` is pinned to `>=7.0.0,<8`.
+- Admin list, restart and log routes never fall back to the platform adapter; they return `503` when Docker is not configured, even if an adapter is loaded.
+- Exact container names are the default allowlist; `GANTRY_DOCKER_ALLOWED_PROJECTS` defaults to empty.
+- Log streams are capped by line count, duration and concurrency. Idle streams end at the duration deadline (not only when a chunk arrives), and a full concurrent-stream cap returns `503` before SSE headers. Invalid `GANTRY_DOCKER_LOG_MAX_LINES` / `GANTRY_DOCKER_LOG_MAX_SECONDS` fail at config load.
+- A failed container inspect returns `503`, not `404`.
 - Login now throttles failed attempts: after 5 failures per email in 5 minutes, or 20 per client IP, POST /api/auth/login returns 429 with Retry-After. Lockouts last 15 minutes and double on repeat, capped by LOGIN_MAX_ESCALATION (default 2: 15, 30, 60 minutes), and repeat lockouts are remembered for 24 hours (LOGIN_ESCALATION_DECAY_SECONDS). Attempts are reserved atomically before the password check, so parallel guesses cannot exceed the limit. A success clears the email bucket and gives back its one IP slot but does not clear the IP bucket. Each lockout is written to the audit log (auth.login_locked) and logged without the email or password, and an admin password reset clears that user's lockout. LOGIN_RATE_LIMIT_ENABLED fails closed: only false, 0, no or off disable it. Also tunable with LOGIN_MAX_ATTEMPTS, LOGIN_WINDOW_SECONDS, LOGIN_LOCKOUT_SECONDS and LOGIN_IP_MAX_ATTEMPTS (0 disables the IP bucket). The run config pins --forwarded-allow-ips 127.0.0.1. See docs/login-rate-limiting.md.
 - Startup refuses to run (`InsecureConfigError`) when CORS credentials are on and `CORS_ORIGINS` contains `*`
   or `null`, has a non-loopback `https://` origin while `HTTPS_ENABLED` is not true, or (with

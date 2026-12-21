@@ -120,8 +120,9 @@ def get_service_manager_type() -> str:
     indicates PM2 (e.g. Edge/macOS), or 'none'.
     """
     try:
-        import docker
-        docker.from_env()
+        from backend.services.docker_service import create_docker_client
+
+        create_docker_client().close()
         return "docker"
     except Exception:
         pass

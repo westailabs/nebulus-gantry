@@ -1,7 +1,7 @@
 """Tests for backend.platform env var resolution and backward compatibility."""
 
 import os
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import pytest
 
@@ -91,14 +91,17 @@ class TestGetServiceManagerType:
     """Test get_service_manager_type helper."""
 
     def test_returns_docker_when_available(self):
-        import docker as docker_mod
-        with patch.object(docker_mod, "from_env", return_value=object()):
+        with patch("backend.services.docker_service.create_docker_client", return_value=MagicMock()):
             assert platform_mod.get_service_manager_type() == "docker"
 
     def test_returns_none_without_docker_or_adapter(self):
-        import docker as docker_mod
-        with patch.object(docker_mod, "from_env", side_effect=Exception("no docker")):
+        with patch("backend.services.docker_service.create_docker_client", side_effect=Exception("no docker")):
             assert platform_mod.get_service_manager_type() == "none"
+
+    def test_returns_none_when_docker_host_not_configured(self, monkeypatch):
+        """No explicit Docker host means no Docker, never a CLI-context fallback."""
+        monkeypatch.setattr("backend.services.docker_service.settings.docker_host", "")
+        assert platform_mod.get_service_manager_type() == "none"
 
 
 # ── get_mcp_settings ──────────────────────────────────────────────────────
