@@ -235,10 +235,46 @@ class TestConversationRouterStatus:
 
 class TestConversationRouterHalt:
     @pytest.mark.asyncio
-    async def test_halt_command(self):
-        """Halt should call halt_all and return status event."""
+    async def test_halt_without_preview_is_gated(self):
+        """Halt without preview_id must not call halt_all (Phase 0)."""
         router = ConversationRouter()
         request = DispatchRequest(user_message="stop everything")
+        mock_svc = MagicMock()
+        with patch(
+            "backend.services.overlord_service.get_overlord_service",
+            return_value=mock_svc,
+        ):
+            events = []
+            async for event in router.route_message(request):
+                events.append(event)
+        mock_svc.halt_all.assert_not_called()
+        assert any(e.type == "error" for e in events)
+
+    @pytest.mark.asyncio
+    async def test_halt_command(self):
+        """Halt with approved preview should call halt_all and return status."""
+        from types import SimpleNamespace
+
+        from backend.services.preview_store import get_preview_store, reset_preview_store
+
+        reset_preview_store()
+        actor = SimpleNamespace(id=1, role="admin")
+        store = get_preview_store()
+        preview = store.create(
+            "overlord.halt",
+            {"command": "halt"},
+            created_by=actor.id,
+            created_by_role=actor.role,
+        )
+        store.approve(
+            preview.preview_id, actor_id=actor.id, actor_role=actor.role
+        )
+        router = ConversationRouter()
+        request = DispatchRequest(
+            user_message="stop everything",
+            preview_id=preview.preview_id,
+            content_hash=preview.content_hash,
+        )
 
         mock_svc = MagicMock()
         mock_svc.halt_all.return_value = {
@@ -252,21 +288,58 @@ class TestConversationRouterHalt:
             return_value=mock_svc,
         ):
             events = []
-            async for event in router.route_message(request):
+            async for event in router.route_message(request, actor=actor):
                 events.append(event)
 
         status_events = [e for e in events if e.type == "status"]
         assert len(status_events) >= 1
         assert "Halted" in status_events[0].content
+        reset_preview_store()
 
 
 class TestConversationRouterDispatch:
     @pytest.mark.asyncio
-    async def test_dispatch_command_runs_governance_and_dispatches(self):
-        """Dispatch commands should run governance then call dispatch_from_chat."""
+    async def test_dispatch_without_preview_is_gated(self):
         router = ConversationRouter()
         request = DispatchRequest(
             user_message="build auth feature for nebulus-core"
+        )
+        mock_svc = MagicMock()
+        with patch(
+            "backend.services.overlord_service.get_overlord_service",
+            return_value=mock_svc,
+        ):
+            events = []
+            async for event in router.route_message(request):
+                events.append(event)
+        mock_svc.dispatch_from_chat.assert_not_called()
+        assert any(e.type == "error" for e in events)
+
+    @pytest.mark.asyncio
+    async def test_dispatch_command_runs_governance_and_dispatches(self):
+        """Dispatch with preview runs governance then dispatch_from_chat."""
+        from types import SimpleNamespace
+
+        from backend.services.preview_store import get_preview_store, reset_preview_store
+
+        reset_preview_store()
+        actor = SimpleNamespace(id=1, role="admin")
+        frozen_task = "build auth feature for nebulus-core"
+        store = get_preview_store()
+        preview = store.create(
+            "overlord.dispatch",
+            {"task": frozen_task},
+            created_by=actor.id,
+            created_by_role=actor.role,
+        )
+        store.approve(
+            preview.preview_id, actor_id=actor.id, actor_role=actor.role
+        )
+        router = ConversationRouter()
+        request = DispatchRequest(
+            user_message=frozen_task,
+            preview_id=preview.preview_id,
+            content_hash=preview.content_hash,
         )
 
         mock_svc = MagicMock()
@@ -290,22 +363,42 @@ class TestConversationRouterDispatch:
             return_value=mock_svc,
         ):
             events = []
-            async for event in router.route_message(request):
+            async for event in router.route_message(request, actor=actor):
                 events.append(event)
 
-        # Should have called governance and dispatch_from_chat
-        mock_svc.run_governance_check.assert_called_once()
-        mock_svc.dispatch_from_chat.assert_called_once_with(request)
+        mock_svc.run_governance_check.assert_called_once_with(frozen_task, None)
+        mock_svc.dispatch_from_chat.assert_called_once()
+        dispatched = mock_svc.dispatch_from_chat.call_args[0][0]
+        assert dispatched.user_message == frozen_task
 
         result_events = [e for e in events if e.type == "result"]
         assert len(result_events) >= 1
+        reset_preview_store()
 
     @pytest.mark.asyncio
     async def test_dispatch_governance_rejection(self):
         """When governance rejects, should yield error event and NOT dispatch."""
+        from types import SimpleNamespace
+
+        from backend.services.preview_store import get_preview_store, reset_preview_store
+
+        reset_preview_store()
+        actor = SimpleNamespace(id=1, role="admin")
+        store = get_preview_store()
+        preview = store.create(
+            "overlord.dispatch",
+            {"task": "deploy feature to production"},
+            created_by=actor.id,
+            created_by_role=actor.role,
+        )
+        store.approve(
+            preview.preview_id, actor_id=actor.id, actor_role=actor.role
+        )
         router = ConversationRouter()
         request = DispatchRequest(
-            user_message="deploy feature to production"
+            user_message="deploy feature to production",
+            preview_id=preview.preview_id,
+            content_hash=preview.content_hash,
         )
 
         mock_svc = MagicMock()
@@ -325,15 +418,15 @@ class TestConversationRouterDispatch:
             return_value=mock_svc,
         ):
             events = []
-            async for event in router.route_message(request):
+            async for event in router.route_message(request, actor=actor):
                 events.append(event)
 
         error_events = [e for e in events if e.type == "error"]
         assert len(error_events) >= 1
         assert "Governance" in error_events[0].content
 
-        # dispatch_from_chat should NOT have been called
         mock_svc.dispatch_from_chat.assert_not_called()
+        reset_preview_store()
 
 
 # ── Helpers ──────────────────────────────────────────────────────────────────

@@ -17,7 +17,12 @@ from backend.routers.auth import get_current_user
 from backend.models.audit_event import AuditEvent
 from backend.models.conversation import Conversation
 from backend.models.message import Message
-from backend.services.audit_service import AuditService, client_ip, event_to_dict
+from backend.services.audit_service import (
+    AuditService,
+    AuditWriteError,
+    client_ip,
+    event_to_dict,
+)
 from backend.services.chat_service import ChatService
 from backend.services.document_service import (
     RetrievalError,
@@ -484,8 +489,8 @@ async def send_message(  # noqa: C901
     if not conversation:
         raise HTTPException(status_code=404, detail="Conversation not found")
 
-    # Save user message
-    user_msg = chat.add_message(conversation_id, "user", request.content)
+    # Save user message (Phase 0: no LTM embed side effect after the reply)
+    chat.add_message(conversation_id, "user", request.content)
 
     # --- LTM: Query long-term memory for context ---
     memory_service = None
@@ -712,46 +717,9 @@ async def send_message(  # noqa: C901
         if outcome != "completed":
             return
 
-        # --- LTM: Update long-term memory asynchronously ---
-        # Embed user message into ChromaDB
-        if memory_service is not None:
-            try:
-                await memory_service.embed_message(
-                    message_id=user_msg.id,
-                    content=request.content,
-                    metadata={
-                        "conversation_id": str(conversation_id),
-                        "role": "user",
-                    },
-                )
-            except Exception as e:
-                logger.warning(f"Failed to embed user message: {e}")
-
-            # Embed assistant message into ChromaDB
-            try:
-                await memory_service.embed_message(
-                    message_id=assistant_msg.id,
-                    content=full_response,
-                    metadata={
-                        "conversation_id": str(conversation_id),
-                        "role": "assistant",
-                    },
-                )
-            except Exception as e:
-                logger.warning(f"Failed to embed assistant message: {e}")
-
-        # Extract entities and update knowledge graph
-        if graph_service is not None:
-            try:
-                for entity in graph_service.extract_entities(full_response):
-                    graph_service.add_fact(
-                        entity1=entity["value"],
-                        relationship="mentioned_in",
-                        entity2=f"conversation_{conversation_id}",
-                    )
-                graph_service.save()
-            except Exception as e:
-                logger.warning(f"Failed to update knowledge graph: {e}")
+        # Phase 0: questions must not write to LTM or the graph as a side
+        # effect. Reads above (search_similar / get_related) remain enabled.
+        # Memory/graph writes require an explicit approved preview (future).
 
     return StreamingResponse(generate(), media_type="text/event-stream")
 
@@ -836,15 +804,37 @@ async def dispatch_message(  # noqa: C901
     Falls back to direct LLM if Overlord routing is disabled.
     Every call is audited as ``chat.dispatch`` (outcome recorded in finally).
     """
+    from backend.services.conversation_router import Intent, classify_intent
+
     audit = AuditService(db)
     ip = client_ip(http_request)
+    intent = classify_intent(request.user_message)
+    write_intent = intent in (Intent.DISPATCH_COMMAND, Intent.HALT_COMMAND)
 
     def _audit(outcome: str, error_type: str | None, routed: str, start: float) -> None:
-        audit.record(
+        # Fail closed: audit failure refuses / surfaces as error for gated paths.
+        audit.record_required(
             "chat.dispatch", user=user, query_text=request.user_message, ip_address=ip,
             detail={"outcome": outcome, "error_type": error_type, "route": routed,
+                    "intent": intent,
                     "generation_time_ms": int((time.monotonic() - start) * 1000)},
         )
+
+    if write_intent:
+        try:
+            audit.record_required(
+                "chat.dispatch",
+                user=user,
+                query_text=request.user_message,
+                ip_address=ip,
+                detail={
+                    "phase": "preflight",
+                    "intent": intent,
+                    "preview_id": request.preview_id,
+                },
+            )
+        except AuditWriteError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
 
     if not settings.overlord_routing_enabled:
         # Fallback: route directly to LLM without Overlord
@@ -896,7 +886,7 @@ async def dispatch_message(  # noqa: C901
         start_time = time.monotonic()
         outcome, error_type = "client_aborted", None
         try:
-            async for event in router_svc.route_message(request):
+            async for event in router_svc.route_message(request, actor=user):
                 yield event.to_sse()
             yield "data: [DONE]\n\n"
             outcome = "completed"
@@ -906,6 +896,12 @@ async def dispatch_message(  # noqa: C901
             outcome, error_type = "error", type(e).__name__
             raise
         finally:
-            _audit(outcome, error_type, "overlord", start_time)
+            try:
+                _audit(outcome, error_type, "overlord", start_time)
+            except AuditWriteError:
+                logger.exception("Fail-closed audit write failed after chat.dispatch")
+                if write_intent and outcome == "completed":
+                    # Stream already finished; surface as trailing error event if possible.
+                    pass
 
     return StreamingResponse(generate(), media_type="text/event-stream")

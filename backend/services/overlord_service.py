@@ -199,6 +199,10 @@ class OverlordService:
     def parse_task(self, task: str) -> dict[str, Any]:
         """Parse a natural-language task into a dispatch plan."""
         plan: DispatchPlan = self._task_parser.parse(task)
+        return self._plan_to_dict(plan)
+
+    @staticmethod
+    def _plan_to_dict(plan: DispatchPlan) -> dict[str, Any]:
         return {
             "task": plan.task,
             "steps": [asdict(s) for s in plan.steps],
@@ -207,17 +211,211 @@ class OverlordService:
             "requires_approval": plan.requires_approval,
         }
 
-    def execute_task(
-        self, task: str, auto_approve: bool = False
+    @staticmethod
+    def _plan_from_frozen_payload(payload: dict[str, Any]) -> DispatchPlan:
+        """Rebuild a DispatchPlan from the frozen preview payload only.
+
+        Execute must never re-parse the task for hashing — gated fields
+        (``active_project``, ``token_budget``) live on the payload and would
+        not match a plan rebuilt from the task string alone.
+        """
+        from nebulus_swarm.overlord.action_scope import ActionScope
+        from nebulus_swarm.overlord.dispatch import DispatchStep
+
+        steps = [
+            DispatchStep(
+                id=str(s["id"]),
+                action=str(s["action"]),
+                project=str(s["project"]),
+                dependencies=list(s.get("dependencies") or []),
+                model_tier=s.get("model_tier"),
+                timeout=int(s.get("timeout") or 300),
+            )
+            for s in (payload.get("steps") or [])
+        ]
+        scope_raw = payload.get("scope") or {}
+        scope = ActionScope(
+            projects=list(scope_raw.get("projects") or []),
+            branches=list(scope_raw.get("branches") or []),
+            destructive=bool(scope_raw.get("destructive", False)),
+            reversible=bool(scope_raw.get("reversible", True)),
+            affects_remote=bool(scope_raw.get("affects_remote", False)),
+            estimated_impact=str(scope_raw.get("estimated_impact") or "low"),
+        )
+        return DispatchPlan(
+            task=str(payload["task"]),
+            steps=steps,
+            scope=scope,
+            estimated_duration=int(payload.get("estimated_duration") or 0),
+            requires_approval=bool(payload.get("requires_approval", False)),
+        )
+
+    @staticmethod
+    def _project_from_plan(plan: DispatchPlan) -> str | None:
+        """First scoped project from a parsed plan (UI/proposal freeze source)."""
+        projects = getattr(getattr(plan, "scope", None), "projects", None) or []
+        if not projects:
+            return None
+        return str(projects[0])
+
+    def create_dispatch_preview(
+        self,
+        task: str,
+        *,
+        created_by: int | None = None,
+        created_by_role: str | None = None,
+        proposal_id: str | None = None,
+        active_project: str | None = None,
+        token_budget: int | None = 50000,
     ) -> dict[str, Any]:
-        """Parse and execute a task. Returns dispatch result."""
+        """Parse once and freeze the plan as an action preview (state=created).
+
+        ``active_project`` and ``token_budget`` are part of the frozen payload
+        (and therefore the content hash). Execute uses only these values.
+        When the caller omits ``active_project`` (UI / proposal create), the
+        parsed plan's first scoped project is frozen so chat governance can
+        resolve the project.
+        """
+        from backend.services.preview_store import get_preview_store
+
         plan = self._task_parser.parse(task)
-        result = self._dispatch.execute(plan, auto_approve=auto_approve)
+        payload = self._plan_to_dict(plan)
+        if active_project is None:
+            active_project = self._project_from_plan(plan)
+        payload["active_project"] = active_project
+        payload["token_budget"] = (
+            50000 if token_budget is None else int(token_budget)
+        )
+        meta: dict[str, Any] = {}
+        if proposal_id:
+            meta["proposal_id"] = proposal_id
+        preview = get_preview_store().create(
+            "overlord.dispatch",
+            payload,
+            created_by=created_by,
+            created_by_role=created_by_role,
+            metadata=meta,
+        )
+        return {
+            "preview_id": preview.preview_id,
+            "content_hash": preview.content_hash,
+            "action_type": preview.action_type,
+            "payload": preview.payload,
+            "expires_at": preview.expires_at.isoformat(),
+            "state": preview.state,
+            "created_by": preview.created_by,
+            "plan": {
+                k: v
+                for k, v in payload.items()
+                if k not in ("active_project", "token_budget")
+            },
+        }
+
+    def create_halt_preview(
+        self,
+        *,
+        created_by: int | None = None,
+        created_by_role: str | None = None,
+        reason: str = "halt",
+    ) -> dict[str, Any]:
+        """Freeze a halt command as an action preview (state=created)."""
+        from backend.services.preview_store import get_preview_store
+
+        payload = {"command": "halt", "reason": reason}
+        preview = get_preview_store().create(
+            "overlord.halt",
+            payload,
+            created_by=created_by,
+            created_by_role=created_by_role,
+        )
+        return {
+            "preview_id": preview.preview_id,
+            "content_hash": preview.content_hash,
+            "action_type": preview.action_type,
+            "payload": preview.payload,
+            "expires_at": preview.expires_at.isoformat(),
+            "state": preview.state,
+            "created_by": preview.created_by,
+        }
+
+    def approve_preview(
+        self,
+        preview_id: str,
+        *,
+        actor_id: int | None,
+        actor_role: str | None = None,
+        content_hash: str | None = None,
+    ) -> dict[str, Any]:
+        """Explicit approve step: created → approved."""
+        from backend.services.preview_store import get_preview_store
+
+        preview = get_preview_store().approve(
+            preview_id,
+            actor_id=actor_id,
+            actor_role=actor_role,
+            expected_hash=content_hash,
+        )
+        return preview.to_dict()
+
+    def execute_preview(
+        self,
+        preview_id: str,
+        *,
+        actor_id: int | None = None,
+        actor_role: str | None = None,
+        content_hash: str | None = None,
+    ) -> dict[str, Any]:
+        """Apply a frozen dispatch preview (must be approved; hash must match)."""
+        from backend.services.preview_store import get_preview_store
+
+        preview = get_preview_store().consume(
+            preview_id,
+            actor_id=actor_id,
+            actor_role=actor_role,
+            expected_action_type="overlord.dispatch",
+            expected_hash=content_hash,
+        )
+        # Execute the frozen payload only — never re-parse the task for a
+        # secondary hash. Consume already verified content_hash against the
+        # stored payload (including active_project / token_budget).
+        plan = self._plan_from_frozen_payload(preview.payload)
+        result = self._dispatch.execute(plan, auto_approve=True)
         return {
             "status": result.status,
             "steps": [asdict(s) for s in result.steps],
             "reason": result.reason,
+            "preview_id": preview_id,
+            "content_hash": preview.content_hash,
         }
+
+    def execute_halt_preview(
+        self,
+        preview_id: str,
+        *,
+        actor_id: int | None = None,
+        actor_role: str | None = None,
+        content_hash: str | None = None,
+    ) -> dict[str, Any]:
+        """Consume an approved halt preview and run halt_all."""
+        from backend.services.preview_store import get_preview_store
+
+        get_preview_store().consume(
+            preview_id,
+            actor_id=actor_id,
+            actor_role=actor_role,
+            expected_action_type="overlord.halt",
+            expected_hash=content_hash,
+        )
+        return self.halt_all()
+
+    def execute_task(
+        self, task: str, auto_approve: bool = False
+    ) -> dict[str, Any]:
+        """Ungated execute is disabled (Phase 0). Use :meth:`execute_preview`."""
+        raise PermissionError(
+            "Ungated execute_task is disabled; create a dispatch preview "
+            "and call execute_preview(preview_id)"
+        )
 
     def list_proposals(self, state: str | None = None) -> list[dict[str, Any]]:
         """List proposals, optionally filtered by state."""
@@ -247,30 +445,76 @@ class OverlordService:
             for p in proposals
         ]
 
-    def approve_proposal(self, proposal_id: str) -> dict[str, Any]:
-        """Approve a proposal and execute it."""
+    def create_proposal_preview(
+        self,
+        proposal_id: str,
+        *,
+        created_by: int | None = None,
+        created_by_role: str | None = None,
+    ) -> dict[str, Any]:
+        """Freeze the current proposal task as a dispatch preview."""
+        proposal = self._proposal_store.get(proposal_id)
+        if not proposal:
+            raise KeyError(f"Proposal not found: {proposal_id}")
+        return self.create_dispatch_preview(
+            proposal.task,
+            created_by=created_by,
+            created_by_role=created_by_role,
+            proposal_id=proposal_id,
+        )
+
+    def approve_proposal(
+        self,
+        proposal_id: str,
+        preview_id: str,
+        *,
+        actor_id: int | None = None,
+        actor_role: str | None = None,
+        content_hash: str | None = None,
+    ) -> dict[str, Any]:
+        """Approve a proposal by applying its frozen preview (no re-parse of live text)."""
+        from backend.services.preview_store import get_preview_store
+
         proposal = self._proposal_store.get(proposal_id)
         if not proposal:
             raise KeyError(f"Proposal not found: {proposal_id}")
 
+        stored = get_preview_store().get(preview_id)
+        if stored.metadata.get("proposal_id") != proposal_id:
+            raise ValueError(
+                "Preview is not bound to this proposal; create a proposal preview first"
+            )
+
+        # Require a separate explicit approve step — never auto-approve here.
+        if stored.state != "approved":
+            raise PermissionError(
+                "Proposal preview must be approved before proposal execute "
+                f"(state={stored.state})"
+            )
+
         self._proposal_store.update_state(proposal_id, ProposalState.APPROVED)
 
-        # Try to execute the approved proposal
         try:
-            plan = self._task_parser.parse(proposal.task)
-            result = self._dispatch.execute(plan, auto_approve=True)
+            result = self.execute_preview(
+                preview_id,
+                actor_id=actor_id,
+                actor_role=actor_role,
+                content_hash=content_hash,
+            )
             self._proposal_store.update_state(
                 proposal_id,
-                ProposalState.COMPLETED if result.status == "success" else ProposalState.FAILED,
-                result_summary=result.reason or result.status,
+                ProposalState.COMPLETED if result.get("status") == "success" else ProposalState.FAILED,
+                result_summary=result.get("reason") or result.get("status"),
             )
             return {
                 "message": "Proposal approved and executed",
                 "result": {
-                    "status": result.status,
-                    "steps": [asdict(s) for s in result.steps],
-                    "reason": result.reason,
+                    "status": result.get("status"),
+                    "steps": result.get("steps") or [],
+                    "reason": result.get("reason") or "",
                 },
+                "preview_id": preview_id,
+                "content_hash": result.get("content_hash"),
             }
         except Exception as exc:
             self._proposal_store.update_state(
@@ -336,9 +580,16 @@ class OverlordService:
             from nebulus_swarm.overlord.governance import GovernanceEngine
         except ImportError:
             logger.warning(
-                "Dispatcher modules not available, falling back to legacy dispatch"
+                "Dispatcher modules not available; refusing ungated fallback"
             )
-            return self.execute_task(request.user_message, auto_approve=False)
+            return {
+                "status": "failed",
+                "task_id": "",
+                "reason": (
+                    "Dispatcher unavailable; ungated execute_task fallback "
+                    "is disabled (Phase 0)"
+                ),
+            }
 
         # Infer project from context or task parser
         project = None
@@ -375,11 +626,19 @@ class OverlordService:
         # Transition backlog → active (required before dispatch)
         queue.transition(task_id, "active", changed_by="gantry-chat")
 
-        # Run governance check
+        # Run governance check — missing/None/error fails closed (Phase 0).
         gov_result = self.run_governance_check(request.user_message, project)
-        if not gov_result.get("approved", True):
-            violations = gov_result.get("violations", [])
-            reason = violations[0]["message"] if violations else "Governance rejected"
+        if not isinstance(gov_result, dict) or not gov_result.get("approved"):
+            violations = (
+                gov_result.get("violations", [])
+                if isinstance(gov_result, dict)
+                else []
+            )
+            reason = (
+                violations[0]["message"]
+                if violations
+                else "Governance rejected (missing or failed check)"
+            )
             queue.transition(
                 task_id, "failed", changed_by="gantry-chat",
                 reason=f"Governance: {reason}",
@@ -579,8 +838,19 @@ class OverlordService:
 
             pc = self._config.projects.get(project_name) if project_name else None
             if pc is None:
-                # No project config — skip governance
-                return {"approved": True, "violations": []}
+                # Phase 0: unknown project fails closed (no silent skip).
+                return {
+                    "approved": False,
+                    "violations": [
+                        {
+                            "rule": "unknown_project",
+                            "severity": "block",
+                            "message": (
+                                "Governance: unknown or missing project config"
+                            ),
+                        }
+                    ],
+                }
 
             result = engine.pre_dispatch_check(task, pc)
             return {
@@ -595,11 +865,29 @@ class OverlordService:
                 ],
             }
         except ImportError:
-            logger.info("Governance modules not available, skipping check")
-            return {"approved": True, "violations": []}
+            logger.info("Governance modules not available; failing closed")
+            return {
+                "approved": False,
+                "violations": [
+                    {
+                        "rule": "governance_unavailable",
+                        "severity": "block",
+                        "message": "Governance modules unavailable",
+                    }
+                ],
+            }
         except Exception as exc:
-            logger.warning("Governance check failed: %s", exc)
-            return {"approved": True, "violations": []}
+            logger.warning("Governance check failed (fail closed): %s", exc)
+            return {
+                "approved": False,
+                "violations": [
+                    {
+                        "rule": "governance_error",
+                        "severity": "block",
+                        "message": f"Governance check error: {exc}",
+                    }
+                ],
+            }
 
 
 # ── Singleton with lazy init ────────────────────────────────────────────────

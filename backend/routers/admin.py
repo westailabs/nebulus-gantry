@@ -86,6 +86,15 @@ class GuardedStreamingResponse(StreamingResponse):
         finally:
             if self._on_done is not None:
                 self._on_done()
+            # Starlette may leave the body iterator open when response start
+            # fails; always close it so generators/slots release promptly.
+            iterator = getattr(self, "body_iterator", None)
+            aclose = getattr(iterator, "aclose", None)
+            if aclose is not None:
+                try:
+                    await aclose()
+                except Exception:
+                    pass
 
 
 def _unavailable_detail() -> str:
@@ -373,19 +382,26 @@ async def _sse_log_events(
         if not yielded and not stop_event.is_set():
             yield "data: [No service found]\n\n"
     finally:
+        # Nested finally so CancelledError from ``await watch`` cannot skip
+        # lines.close() / release_once(). Catch CancelledError + Exception only
+        # — never BaseException (would swallow SystemExit/KeyboardInterrupt).
         stop_event.set()
-        if watch is not None:
-            watch.cancel()
-            try:
-                await watch
-            except asyncio.CancelledError:
-                pass
-        if lines is not None:
-            try:
-                lines.close()
-            except Exception:
-                pass
-        release_once()
+        try:
+            if watch is not None:
+                watch.cancel()
+                try:
+                    await watch
+                except asyncio.CancelledError:
+                    pass
+                except Exception:
+                    pass
+        finally:
+            if lines is not None:
+                try:
+                    lines.close()
+                except Exception:
+                    pass
+            release_once()
 
 
 @router.get("/logs/{service_name}")

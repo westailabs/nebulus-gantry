@@ -1,4 +1,3 @@
-import React from 'react';
 import {
   BarChart,
   Bar,
@@ -119,10 +118,14 @@ export function ChartBlock({ chartData, className = '' }: ChartBlockProps) {
                 cx="50%"
                 cy="50%"
                 outerRadius={100}
-                label={(entry) => `${entry[xKey || 'name']}: ${entry[yKey || 'value']}`}
-                labelStyle={{ fontSize: '12px', fill: '#D1D5DB' }}
+                label={(entry) => {
+                  const row = entry as unknown as Record<string, unknown>;
+                  const name = String(row[xKey || 'name'] ?? '');
+                  const value = String(row[yKey || 'value'] ?? '');
+                  return `${name}: ${value}`;
+                }}
               >
-                {data.map((entry, index) => (
+                {data.map((_entry, index) => (
                   <Cell key={`cell-${index}`} fill={COLORS[index % COLORS.length]} />
                 ))}
               </Pie>

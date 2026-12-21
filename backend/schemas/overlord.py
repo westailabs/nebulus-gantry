@@ -119,9 +119,56 @@ class ParseTaskRequest(BaseModel):
     task: str
 
 
-class ExecuteTaskRequest(BaseModel):
+class CreateDispatchPreviewRequest(BaseModel):
+    """Freeze a dispatch plan for later apply-by-preview-id.
+
+    ``active_project`` and ``token_budget`` are frozen into the payload/hash
+    at create time; execute ignores live client context for those fields.
+    """
+
     task: str
-    auto_approve: bool = False
+    active_project: str | None = None
+    token_budget: int = 50000
+
+
+class DispatchPreviewResponse(BaseModel):
+    preview_id: str
+    content_hash: str
+    action_type: str
+    payload: dict
+    expires_at: str
+    state: str = "created"
+    created_by: int | None = None
+    plan: PlanSchema | None = None
+
+
+class ApprovePreviewRequest(BaseModel):
+    """Explicit approve step for a frozen preview (created → approved)."""
+
+    content_hash: str | None = None
+
+
+class CreateHaltPreviewRequest(BaseModel):
+    reason: str = "halt"
+
+
+class HaltRequest(BaseModel):
+    """Halt requires an approved overlord.halt preview id."""
+
+    preview_id: str
+    content_hash: str | None = None
+
+
+class ExecuteTaskRequest(BaseModel):
+    """Apply a previously approved dispatch preview.
+
+    ``task`` + ``auto_approve`` are rejected: execution must match the
+    frozen preview payload exactly (Phase 0). Preview must be in
+    ``approved`` state (separate approve step).
+    """
+
+    preview_id: str
+    content_hash: str | None = None
 
 
 class StepResultSchema(BaseModel):
@@ -155,9 +202,18 @@ class ProposalListResponse(BaseModel):
     proposals: list[ProposalSchema] = Field(default_factory=list)
 
 
+class ApproveProposalRequest(BaseModel):
+    """Confirm a proposal by its frozen preview id only."""
+
+    preview_id: str
+    content_hash: str | None = None
+
+
 class ApproveProposalResponse(BaseModel):
     message: str = "Proposal approved"
     result: DispatchResultSchema | None = None
+    preview_id: str | None = None
+    content_hash: str | None = None
 
 
 class DenyProposalRequest(BaseModel):

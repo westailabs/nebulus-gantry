@@ -586,3 +586,13 @@ Not scheduled. Intent-driven task intake, plan decomposition, multi-agent execut
 - Prime services (tabby, dozzle, chromadb, mcp-server): already had restart policy ✅
 - Gantry services (backend, frontend): added restart policy ✅
 - Open WebUI: explicitly disabled ✅
+
+## 16. Session Notes — Phase 0 write gates
+
+- **Frozen previews**: mutating Overlord/MCP actions go through `backend/services/preview_store.py` (payload + SHA-256 + preview id). Execute/approve take preview id only; expiry and replay are rejected.
+- **Chat dispatch**: halt/dispatch intents require `preview_id`; questions/status do not. Governance fails closed on import/error/unknown project.
+- **Chat LTM/graph**: `send_message` no longer embeds or writes graph facts after a reply (reads for context injection remain).
+- **Orchestrator**: client `workflow_yaml` is rejected; named templates only.
+- **CLI builder**: `build_cli_command` is the only argv path; bypass flags need sandboxed worktree with no write credentials; `--deny-tool` always added.
+- **Audit**: gated paths use `record_required` (fail closed). Best-effort `record()` remains for ordinary chat/query.
+- **Docs**: `docs/phase-0-gates.md`.

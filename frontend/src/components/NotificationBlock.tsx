@@ -102,7 +102,14 @@ function ApprovalBlock({ event }: { event: DispatchEvent }) {
     if (!proposalId) return;
     setLoading(true);
     try {
-      await overlordApi.approveProposal(proposalId);
+      // Create → explicit Approve → Execute (never auto-approve on execute).
+      const preview = await overlordApi.createProposalPreview(proposalId);
+      await overlordApi.approvePreview(preview.preview_id, preview.content_hash);
+      await overlordApi.approveProposal(
+        proposalId,
+        preview.preview_id,
+        preview.content_hash,
+      );
       setResolved('approved');
     } catch {
       // Approval failed — keep buttons visible

@@ -6,13 +6,22 @@ import type {
   OverlordProposal,
 } from '../../types/api';
 
+type FrozenPreview = {
+  preview_id: string;
+  content_hash: string;
+  state?: string;
+};
+
 export function DispatchTab() {
   const [taskInput, setTaskInput] = useState('');
   const [plan, setPlan] = useState<OverlordPlan | null>(null);
   const [result, setResult] = useState<OverlordDispatchResult | null>(null);
   const [proposals, setProposals] = useState<OverlordProposal[]>([]);
   const [parsing, setParsing] = useState(false);
+  const [previewBusy, setPreviewBusy] = useState(false);
+  const [approving, setApproving] = useState(false);
   const [executing, setExecuting] = useState(false);
+  const [frozenPreview, setFrozenPreview] = useState<FrozenPreview | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   const loadProposals = useCallback(async () => {
@@ -44,14 +53,62 @@ export function DispatchTab() {
     }
   };
 
-  const handleExecute = async () => {
+  const handleCreatePreview = async () => {
     if (!taskInput.trim()) return;
+    setPreviewBusy(true);
+    setError(null);
+    setResult(null);
+    try {
+      const preview = await overlordApi.createDispatchPreview(taskInput);
+      setFrozenPreview({
+        preview_id: preview.preview_id,
+        content_hash: preview.content_hash,
+        state: preview.state ?? 'created',
+      });
+      if (preview.plan) setPlan(preview.plan);
+    } catch (err) {
+      setError((err as Error).message);
+    } finally {
+      setPreviewBusy(false);
+    }
+  };
+
+  const handleApprovePreview = async () => {
+    if (!frozenPreview) return;
+    setApproving(true);
+    setError(null);
+    try {
+      const approved = await overlordApi.approvePreview(
+        frozenPreview.preview_id,
+        frozenPreview.content_hash,
+      );
+      setFrozenPreview({
+        preview_id: approved.preview_id,
+        content_hash: approved.content_hash,
+        state: approved.state,
+      });
+    } catch (err) {
+      setError((err as Error).message);
+    } finally {
+      setApproving(false);
+    }
+  };
+
+  const handleExecute = async () => {
+    if (!frozenPreview || frozenPreview.state !== 'approved') {
+      setError('Create and Approve a preview before Execute');
+      return;
+    }
     setExecuting(true);
     setError(null);
     setResult(null);
     try {
-      const data = await overlordApi.executeTask(taskInput, true);
+      const data = await overlordApi.executeTask(
+        frozenPreview.preview_id,
+        frozenPreview.content_hash,
+      );
       setResult(data);
+      setFrozenPreview(null);
       loadProposals();
     } catch (err) {
       setError((err as Error).message);
@@ -62,7 +119,13 @@ export function DispatchTab() {
 
   const handleApprove = async (id: string) => {
     try {
-      await overlordApi.approveProposal(id);
+      const preview = await overlordApi.createProposalPreview(id);
+      await overlordApi.approvePreview(preview.preview_id, preview.content_hash);
+      await overlordApi.approveProposal(
+        id,
+        preview.preview_id,
+        preview.content_hash,
+      );
       loadProposals();
     } catch (err) {
       setError((err as Error).message);
@@ -90,7 +153,7 @@ export function DispatchTab() {
           placeholder='e.g. "run tests in Core", "merge develop to main in Prime"'
           className="w-full px-3 py-2 text-sm text-gray-200 bg-gray-700 border border-gray-600 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500 placeholder-gray-500 resize-none"
         />
-        <div className="flex gap-2">
+        <div className="flex flex-wrap gap-2">
           <button
             onClick={handleParse}
             disabled={parsing || !taskInput.trim()}
@@ -99,8 +162,22 @@ export function DispatchTab() {
             {parsing ? 'Parsing...' : 'Parse Plan'}
           </button>
           <button
+            onClick={handleCreatePreview}
+            disabled={previewBusy || !taskInput.trim()}
+            className="flex items-center gap-1.5 px-4 py-2 text-sm font-medium text-gray-200 bg-gray-700 hover:bg-gray-600 rounded-lg transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
+          >
+            {previewBusy ? 'Creating...' : 'Create Preview'}
+          </button>
+          <button
+            onClick={handleApprovePreview}
+            disabled={approving || !frozenPreview || frozenPreview.state === 'approved'}
+            className="flex items-center gap-1.5 px-4 py-2 text-sm font-medium text-yellow-100 bg-yellow-800/80 hover:bg-yellow-700 rounded-lg transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
+          >
+            {approving ? 'Approving...' : 'Approve Preview'}
+          </button>
+          <button
             onClick={handleExecute}
-            disabled={executing || !taskInput.trim()}
+            disabled={executing || frozenPreview?.state !== 'approved'}
             className="flex items-center gap-1.5 px-4 py-2 text-sm font-medium text-white bg-blue-600 hover:bg-blue-700 rounded-lg transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
           >
             <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
@@ -109,6 +186,12 @@ export function DispatchTab() {
             {executing ? 'Executing...' : 'Execute'}
           </button>
         </div>
+        {frozenPreview && (
+          <p className="text-xs text-gray-400">
+            Preview {frozenPreview.preview_id.slice(0, 8)}… — state:{' '}
+            <span className="text-gray-200">{frozenPreview.state ?? 'created'}</span>
+          </p>
+        )}
       </div>
 
       {/* Error */}

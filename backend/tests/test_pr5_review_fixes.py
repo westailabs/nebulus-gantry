@@ -305,7 +305,7 @@ class TestItem4Dispatch:
     def test_overlord_abort(self, db, alice):
         from backend.schemas.dispatch import content_event
 
-        async def route(request):
+        async def route(request, **_kwargs):
             yield content_event("x", source="local")
             yield content_event("y", source="local")
         _dispatch_direct(db, alice[0], overlord=True, route=route, steps=1, close=True)
@@ -313,7 +313,7 @@ class TestItem4Dispatch:
         assert d["outcome"] == "client_aborted" and d["route"] == "overlord"
 
     def test_overlord_error(self, db, alice):
-        async def route(request):
+        async def route(request, **_kwargs):
             raise RuntimeError("overlord down")
             yield  # pragma: no cover
         out = _dispatch_direct(db, alice[0], overlord=True, route=route, steps=1, close=False)
@@ -324,7 +324,7 @@ class TestItem4Dispatch:
     def test_overlord_completed(self, db, alice):
         from backend.schemas.dispatch import content_event
 
-        async def route(request):
+        async def route(request, **_kwargs):
             yield content_event("x", source="local")
         _dispatch_direct(db, alice[0], overlord=True, route=route, steps=1, close=False)
         assert _query_detail(db, "chat.dispatch")["outcome"] == "completed"
