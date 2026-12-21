@@ -16,6 +16,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Exact container names are the default allowlist; `GANTRY_DOCKER_ALLOWED_PROJECTS` defaults to empty.
 - Log streams are capped by line count, duration and concurrency.
 - A failed container inspect returns `503`, not `404`.
+- Startup refuses to run (`InsecureConfigError`) when CORS credentials are on and `CORS_ORIGINS` contains `*`
+  or `null`, has a non-loopback `https://` origin while `HTTPS_ENABLED` is not true, or (with
+  `HTTPS_ENABLED=true`) a non-loopback `http://` origin. Set `CORS_ORIGINS` to the exact https origin(s).
+- The session cookie is `Secure` when `HTTPS_ENABLED=true` or when the request scheme is https (trusted
+  proxy headers), on login and logout. It was hard-coded off.
+- Bind to loopback by default: `python -m backend`, the backend Dockerfile and `docker-compose.yml` honor
+  `BIND_HOST` (default `127.0.0.1`). `BIND_HOST` is **not** read by a service that runs
+  `uvicorn backend.main:app` directly (for example a LaunchDaemon); that service must pass `--host`. The
+  compose frontend is published on loopback only. A warning is logged when the bind is not loopback.
+- Proxy trust is explicit: `--proxy-headers --forwarded-allow-ips 127.0.0.1` (never `*`), one worker.
+- Added `docs/tls-front.md`, sample (not applied) Caddy and nginx TLS front configs in `deploy/tls/`, and
+  `GANTRY_ALLOWED_HOSTS` for the Vite dev server.
 
 ## [2.3.1] - 2026-11-21
 
