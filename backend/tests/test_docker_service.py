@@ -487,6 +487,47 @@ class TestStreamLogs:
         container.logs.return_value = [b"after-idle\n"]
         assert list(svc.stream_logs(OWN, max_lines=10, max_seconds=5)) == ["after-idle"]
 
+    def test_stream_logs_stop_event_ends_idle_stream_promptly(self):
+        """stop_event must end a quiet stream without waiting for max_seconds."""
+        client = MagicMock()
+        container = _make_container(OWN)
+        client.containers.get.return_value = container
+
+        class IdleLogStream:
+            def __init__(self):
+                self._closed = threading.Event()
+
+            def __iter__(self):
+                return self
+
+            def __next__(self):
+                self._closed.wait(timeout=30)
+                raise StopIteration
+
+            def close(self):
+                self._closed.set()
+
+        container.logs.return_value = IdleLogStream()
+        svc = _service(client)
+        stop_event = threading.Event()
+
+        def consume():
+            return list(
+                svc.stream_logs(
+                    OWN, max_lines=10, max_seconds=60, stop_event=stop_event
+                )
+            )
+
+        thread = threading.Thread(target=consume)
+        thread.start()
+        time.sleep(0.1)
+        t0 = time.monotonic()
+        stop_event.set()
+        thread.join(timeout=2.0)
+        elapsed = time.monotonic() - t0
+        assert not thread.is_alive()
+        assert elapsed < 2.0
+
 
 # ── Log stream config ────────────────────────────────────────────────────────
 
@@ -513,3 +554,9 @@ class TestDockerLogStreamConfig:
             _get_docker_log_max_seconds()
         with pytest.raises(ValueError, match="GANTRY_DOCKER_LOG_MAX_SECONDS"):
             Settings()
+
+    def test_non_finite_log_max_seconds_fails_at_config_time(self, monkeypatch):
+        for raw in ("inf", "Infinity", "-inf", "nan", "1e400"):
+            monkeypatch.setenv("GANTRY_DOCKER_LOG_MAX_SECONDS", raw)
+            with pytest.raises(ValueError, match="GANTRY_DOCKER_LOG_MAX_SECONDS"):
+                _get_docker_log_max_seconds()

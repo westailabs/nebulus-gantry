@@ -1,11 +1,14 @@
+import asyncio
 import logging
+import threading
 from datetime import datetime, timezone
-from typing import Generator
+from typing import AsyncGenerator, Callable, Generator, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import StreamingResponse, Response
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session as DBSession
+from starlette.types import Receive, Scope, Send
 
 from backend.dependencies import get_db
 from backend.models.session import Session
@@ -47,6 +50,41 @@ _service_manager = ServiceManager()
 _model_service = ModelService()
 
 router = APIRouter(prefix="/api/admin", tags=["admin"])
+
+
+def make_one_shot_releaser(release: Callable[[], None]) -> Callable[[], None]:
+    """Return a releaser that runs ``release`` at most once (thread-safe)."""
+    lock = threading.Lock()
+    done = False
+
+    def release_once() -> None:
+        nonlocal done
+        with lock:
+            if done:
+                return
+            done = True
+        release()
+
+    return release_once
+
+
+class GuardedStreamingResponse(StreamingResponse):
+    """StreamingResponse that always runs ``on_done`` when the ASGI call ends.
+
+    Needed so a concurrency slot reserved before headers are sent is released
+    even when ``http.response.start`` fails and the body generator never runs.
+    """
+
+    def __init__(self, *args, on_done: Optional[Callable[[], None]] = None, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._on_done = on_done
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            if self._on_done is not None:
+                self._on_done()
 
 
 def _unavailable_detail() -> str:
@@ -273,16 +311,8 @@ async def unload_model(admin=Depends(require_admin)):
 # ── Log Streaming ─────────────────────────────────────────────────────────────
 
 
-@router.get("/logs/{service_name}")
-async def stream_logs(
-    service_name: str,
-    admin=Depends(require_admin),
-):
-    """Stream service logs via SSE.
-
-    Returns real-time log output from the named service.
-    Returns 503 if service management is not available.
-    """
+def _authorize_log_stream(service_name: str) -> None:
+    """Raise HTTPException unless the named service may be streamed."""
     if not _service_manager.available:
         raise HTTPException(status_code=503, detail=_unavailable_detail())
     try:
@@ -295,6 +325,80 @@ async def stream_logs(
             detail=f"Service management is not available: {exc}",
         ) from exc
 
+
+async def _watch_client_disconnect(
+    request: Request, stop_event: threading.Event
+) -> None:
+    while not stop_event.is_set():
+        if await request.is_disconnected():
+            stop_event.set()
+            return
+        await asyncio.sleep(0.1)
+
+
+def _next_log_line(gen: Generator[str, None, None], exhausted: object):
+    # StopIteration cannot cross asyncio.to_thread / Future boundaries.
+    try:
+        return next(gen)
+    except StopIteration:
+        return exhausted
+
+
+async def _sse_log_events(
+    request: Request,
+    service_name: str,
+    stop_event: threading.Event,
+    release_once: Callable[[], None],
+) -> AsyncGenerator[str, None]:
+    """Yield SSE log lines; stop promptly on client disconnect."""
+    watch: Optional[asyncio.Task] = None
+    lines: Optional[Generator[str, None, None]] = None
+    exhausted = object()
+    try:
+        watch = asyncio.create_task(_watch_client_disconnect(request, stop_event))
+        lines = _service_manager.stream_logs(
+            service_name,
+            slot_reserved=True,
+            stop_event=stop_event,
+        )
+        yielded = False
+        while not stop_event.is_set():
+            line = await asyncio.to_thread(_next_log_line, lines, exhausted)
+            if line is exhausted:
+                break
+            yielded = True
+            yield f"data: {line}\n\n"
+        if not yielded and not stop_event.is_set():
+            yield "data: [No service found]\n\n"
+    finally:
+        stop_event.set()
+        if watch is not None:
+            watch.cancel()
+            try:
+                await watch
+            except asyncio.CancelledError:
+                pass
+        if lines is not None:
+            try:
+                lines.close()
+            except Exception:
+                pass
+        release_once()
+
+
+@router.get("/logs/{service_name}")
+async def stream_logs(
+    service_name: str,
+    request: Request,
+    admin=Depends(require_admin),
+):
+    """Stream service logs via SSE.
+
+    Returns real-time log output from the named service.
+    Returns 503 if service management is not available.
+    """
+    _authorize_log_stream(service_name)
+
     # Reserve the concurrency slot before SSE headers so a full cap is 503, not
     # a truncated 200 after StreamingResponse has already started.
     if not try_acquire_log_stream_slot():
@@ -303,20 +407,13 @@ async def stream_logs(
             detail="Too many log streams are already active",
         )
 
-    def generate() -> Generator[str, None, None]:
-        try:
-            yielded = False
-            for line in _service_manager.stream_logs(
-                service_name, slot_reserved=True
-            ):
-                yielded = True
-                yield f"data: {line}\n\n"
-            if not yielded:
-                yield "data: [No service found]\n\n"
-        finally:
-            release_log_stream_slot()
-
-    return StreamingResponse(generate(), media_type="text/event-stream")
+    release_once = make_one_shot_releaser(release_log_stream_slot)
+    stop_event = threading.Event()
+    return GuardedStreamingResponse(
+        _sse_log_events(request, service_name, stop_event, release_once),
+        media_type="text/event-stream",
+        on_done=release_once,
+    )
 
 
 # ── Data Export ─────────────────────────────────────────────────────────────

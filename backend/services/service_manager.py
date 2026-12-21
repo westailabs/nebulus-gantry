@@ -7,6 +7,7 @@ Docker is not configured, they raise DockerNotConfigured (HTTP 503).
 """
 
 import logging
+import threading
 from typing import Generator, Optional
 
 from backend.services.docker_service import (
@@ -94,14 +95,22 @@ class ServiceManager:
         return self._docker.restart_service(name)
 
     def stream_logs(
-        self, name: str, tail: int = 100, *, slot_reserved: bool = False
+        self,
+        name: str,
+        tail: int = 100,
+        *,
+        slot_reserved: bool = False,
+        stop_event: Optional[threading.Event] = None,
     ) -> Generator[str, None, None]:
         """Stream log lines from a Gantry container. Never falls back to the adapter."""
         if is_protected_name(name):
             raise ServiceAccessDenied("Service is not permitted")
         self._require_docker()
         yield from self._docker.stream_logs(
-            name, tail=tail, slot_reserved=slot_reserved
+            name,
+            tail=tail,
+            slot_reserved=slot_reserved,
+            stop_event=stop_event,
         )
 
     def close(self) -> None:

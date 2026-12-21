@@ -57,6 +57,9 @@ DEFAULT_LOG_MAX_SECONDS = 60.0
 MAX_CONCURRENT_LOG_STREAMS = 3
 _LOG_STREAM_SLOTS = threading.BoundedSemaphore(MAX_CONCURRENT_LOG_STREAMS)
 _LOG_STREAM_SENTINEL = object()
+# Poll interval so stop_event / disconnect is noticed without waiting for deadline.
+_LOG_STREAM_POLL_SECONDS = 0.25
+_LOG_STREAM_JOIN_SECONDS = 0.2
 
 
 def try_acquire_log_stream_slot() -> bool:
@@ -256,7 +259,10 @@ class DockerService:
 
     @staticmethod
     def _iter_capped_log_lines(
-        log_iter: object, max_lines: int, max_seconds: float
+        log_iter: object,
+        max_lines: int,
+        max_seconds: float,
+        stop_event: Optional[threading.Event] = None,
     ) -> Generator[str, None, None]:
         """Yield decoded log lines until line/time caps; works for idle streams."""
         deadline = time.monotonic() + max_seconds
@@ -276,13 +282,17 @@ class DockerService:
         try:
             yielded = 0
             while yielded < max_lines:
+                if stop_event is not None and stop_event.is_set():
+                    break
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     break
                 try:
-                    item = chunks.get(timeout=remaining)
+                    item = chunks.get(
+                        timeout=min(remaining, _LOG_STREAM_POLL_SECONDS)
+                    )
                 except queue.Empty:
-                    break
+                    continue
                 if item is _LOG_STREAM_SENTINEL:
                     break
                 yield item.decode("utf-8", errors="replace").rstrip("\n")
@@ -294,7 +304,7 @@ class DockerService:
                 chunks.get_nowait()
             except queue.Empty:
                 pass
-            reader.join(timeout=1.0)
+            reader.join(timeout=_LOG_STREAM_JOIN_SECONDS)
 
     def stream_logs(
         self,
@@ -304,6 +314,7 @@ class DockerService:
         max_seconds: Optional[float] = None,
         *,
         slot_reserved: bool = False,
+        stop_event: Optional[threading.Event] = None,
     ) -> Generator[str, None, None]:
         """Stream log lines from one of Gantry's own containers by exact name.
 
@@ -317,6 +328,7 @@ class DockerService:
 
         Pass ``slot_reserved=True`` when the caller already holds a stream slot
         (for example the admin route, so it can return 503 before SSE headers).
+        Pass ``stop_event`` to end the stream promptly on client disconnect.
 
         Raises:
             ServiceAccessDenied: when the container is not one of Gantry's own.
@@ -337,7 +349,9 @@ class DockerService:
             except Exception:
                 logger.warning("Failed to stream logs for a container")
                 return
-            yield from self._iter_capped_log_lines(log_iter, max_lines, max_seconds)
+            yield from self._iter_capped_log_lines(
+                log_iter, max_lines, max_seconds, stop_event=stop_event
+            )
         except DockerUnavailable:
             raise
         except Exception:

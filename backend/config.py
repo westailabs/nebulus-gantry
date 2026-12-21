@@ -1,4 +1,5 @@
 import logging
+import math
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -111,6 +112,10 @@ def _get_docker_log_max_seconds() -> float:
         raise ValueError(
             "GANTRY_DOCKER_LOG_MAX_SECONDS must be a number"
         ) from exc
+    if not math.isfinite(value):
+        raise ValueError(
+            "GANTRY_DOCKER_LOG_MAX_SECONDS must be a finite number"
+        )
     return max(1.0, value)
 
 

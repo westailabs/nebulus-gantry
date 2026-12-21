@@ -343,6 +343,103 @@ class TestAdminAccess:
             assert "Too many log streams" in response.json()["detail"]
             mock_ds.stream_logs.assert_not_called()
 
+    def test_stream_slot_released_when_response_start_fails(self):
+        """S2: slot must free even if the body generator never runs."""
+        import asyncio
+
+        from backend.routers.admin import (
+            GuardedStreamingResponse,
+            make_one_shot_releaser,
+        )
+        from backend.services.docker_service import (
+            release_log_stream_slot,
+            try_acquire_log_stream_slot,
+        )
+
+        assert try_acquire_log_stream_slot()
+        release_once = make_one_shot_releaser(release_log_stream_slot)
+
+        def body():
+            yield "data: never\n\n"
+
+        response = GuardedStreamingResponse(
+            body(),
+            media_type="text/event-stream",
+            on_done=release_once,
+        )
+
+        async def receive():
+            return {"type": "http.disconnect"}
+
+        async def send(message):
+            if message["type"] == "http.response.start":
+                raise RuntimeError("client gone before body")
+
+        scope = {"type": "http", "asgi": {"version": "3.0", "spec_version": "2.4"}}
+
+        async def run():
+            with pytest.raises(RuntimeError, match="client gone"):
+                await response(scope, receive, send)
+
+        asyncio.run(run())
+
+        # Slot is free again.
+        assert try_acquire_log_stream_slot()
+        release_log_stream_slot()
+
+        # One-shot: a second release must not raise ValueError on BoundedSemaphore.
+        release_once()
+        release_once()
+
+    def test_stream_logs_stops_promptly_on_disconnect(self, client, admin_user):
+        """S3: client disconnect must end the stream well before the 60s deadline."""
+        import threading
+        import time
+
+        _, token = admin_user
+        started = threading.Event()
+        stop_seen = threading.Event()
+
+        def fake_stream(name, tail=100, **kwargs):
+            stop_event = kwargs.get("stop_event")
+            started.set()
+            deadline = time.monotonic() + 60
+            try:
+                while time.monotonic() < deadline:
+                    if stop_event is not None and stop_event.is_set():
+                        return
+                    time.sleep(0.05)
+                    yield "idle-line"
+            finally:
+                if stop_event is not None and stop_event.is_set():
+                    stop_seen.set()
+
+        with patch("backend.routers.admin._service_manager") as mock_ds:
+            mock_ds.available = True
+            mock_ds.stream_logs = fake_stream
+
+            disconnect_after = {"n": 0}
+
+            async def is_disconnected(_self=None):
+                disconnect_after["n"] += 1
+                return disconnect_after["n"] > 1
+
+            with patch(
+                "starlette.requests.Request.is_disconnected",
+                new=is_disconnected,
+            ):
+                t0 = time.monotonic()
+                response = client.get(
+                    "/api/admin/logs/gantry-api",
+                    cookies={"session_token": token},
+                )
+                elapsed = time.monotonic() - t0
+
+        assert response.status_code == 200
+        assert started.is_set()
+        assert stop_seen.wait(timeout=2.0), "stop_event was never set on disconnect"
+        assert elapsed < 5.0, f"disconnect took too long: {elapsed:.2f}s"
+
 
 # ── Gantry-only container access (Docker client fully mocked) ───────────────
 
