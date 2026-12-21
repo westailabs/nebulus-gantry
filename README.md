@@ -79,34 +79,33 @@ Coding agents should read [AGENTS.md](AGENTS.md).
 git clone git@github.com:westailabs/nebulus-gantry.git
 cd nebulus-gantry
 
-# Create environment file
-cat > .env << 'EOF'
-DATABASE_URL=sqlite:///./data/gantry.db
-NEBULUS_CHROMA_URL=http://127.0.0.1:8001
-NEBULUS_LLM_URL=http://127.0.0.1:5000
-SECRET_KEY=            # blank: a random key is generated in data/.secret_key
-SESSION_EXPIRE_HOURS=24
-VITE_API_URL=http://localhost:8000
-EOF
+# Optional: names-only template; every variable has a safe default in docker-compose.yml
+cp .env.example .env
 ```
+
+Set `NEBULUS_LLM_URL` for your model server (see `.env.example`). Never commit `.env`.
 
 ### 2. Run with Docker
 
 ```bash
-bin/gantry start          # or: docker compose up --build
-# detached: docker compose up -d
+bin/gantry start                # or: docker compose up --build
+bin/gantry start --ollama       # also start the bundled Ollama (profile "ollama")
+# detached: docker compose up -d --build
 ```
 
 **Access Points:**
 
-- 🌐 **Frontend**: <http://localhost:3002>
-- 🔧 **Backend API**: <http://localhost:8000>
-- 📖 **API Docs**: <http://localhost:8000/docs> (interactive Swagger UI)
+- 🌐 **Web UI**: <http://127.0.0.1:3002> (the only published port; change with `GANTRY_HOST_PORT`, bind with `GANTRY_HOST_BIND`)
+- 🔧 The API, runner and apply services run on an internal Docker network and are not published. The API is reachable through the web proxy under `/api/`.
+
+The stack uses no host networking and no Docker socket. To use an Ollama already running on the host, set
+`NEBULUS_LLM_URL=http://host.docker.internal:11434` in `.env`. The previous host-network stack is kept for
+reference in `docker-compose.legacy-host.yml`.
 
 ### 3. Create Admin User
 
 ```bash
-docker compose exec backend python -c "
+docker compose exec gantry-api python -c "
 from backend.services.auth_service import AuthService
 from backend.database import get_engine, get_session_maker
 engine = get_engine()
@@ -126,7 +125,7 @@ db.close()
 
 ### 4. Start Chatting
 
-Navigate to <http://localhost:3002>, log in with your admin credentials, and start your first conversation. The AI will remember context across sessions and you can upload documents for RAG-powered answers.
+Navigate to <http://127.0.0.1:3002>, log in with your admin credentials, and start your first conversation. The AI will remember context across sessions and you can upload documents for RAG-powered answers.
 
 ---
 
@@ -283,7 +282,7 @@ docker compose up -d
 docker compose logs -f
 
 # Restart services
-docker compose restart backend frontend
+docker compose restart gantry-api gantry-web
 ```
 
 ### Production Checklist
@@ -292,12 +291,12 @@ Before deploying to production:
 
 - [ ] **Change `SECRET_KEY`** to a random 32+ character string
 - [ ] **Configure HTTPS** via reverse proxy (nginx, Caddy, Traefik)
-- [ ] **Set up backups** for `./data` directory (SQLite, knowledge graphs)
+- [ ] **Set up backups** for the `gantry-data` Docker volume (SQLite, knowledge graphs)
 - [ ] **Review CORS settings** in `backend/main.py`
 - [ ] **Create strong admin password** (min 12 chars, mixed case, symbols)
 - [ ] **Configure ChromaDB persistence** with external volume
 - [ ] **Set `SESSION_EXPIRE_HOURS`** to appropriate value (default: 24)
-- [ ] **Enable firewall** rules (allow 80/443, block 8000/3001 externally)
+- [ ] **Enable firewall** rules (allow 80/443, only `GANTRY_HOST_PORT` is published; keep it on loopback behind the TLS proxy)
 - [ ] **Set up monitoring** (uptime, logs, resource usage)
 
 See [Production Deployment Guide](../../wiki/Deployment) for detailed instructions.

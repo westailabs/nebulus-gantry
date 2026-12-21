@@ -29,3 +29,9 @@ data/
 **/*.db
 .env*
 **/.env*
+
+# Web image build context is the repo root (deploy/web/Dockerfile)
+node_modules/
+**/node_modules/
+frontend/dist/
+workspaces/
