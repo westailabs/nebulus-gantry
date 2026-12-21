@@ -57,7 +57,7 @@ memory, PWA, raw-Cypher tools, always-approve/allow-all CLI flags.
 - [ ] R5-2 frozen-step semantic validation
 - [ ] Configurable preview TTL with shorter safe default
 - [ ] W1/R6-1 allow internal spaces on specific flags; W3 reject whitespace in flag names
-- [ ] W2 docs N4 label; log-stream byte cap, limit upper bounds, redact, stop readers
+- [x] W2 docs N4 label; log-stream byte cap, limit upper bounds, redact, stop readers
 
 ## 3. Technical Implementation
 

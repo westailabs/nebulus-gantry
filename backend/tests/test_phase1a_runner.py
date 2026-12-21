@@ -356,18 +356,15 @@ class TestAudit:
         events = client.get(f"/api/tasks/{task_id}/audit").json()["events"]
         actions_seq = [e["action"] for e in events]
         assert actions_seq[0:2] == ["runner.plan", "runner.preview"]
-        # Pending apply_result is recorded before approve/apply; finalize after.
-        assert actions_seq.count("runner.apply_result") == 2
-        pending = next(
-            e for e in events
-            if e["action"] == "runner.apply_result" and e["detail"].get("outcome") == "pending"
-        )
+        # Pending apply_result is written before approve, then updated in place (R4-3).
+        assert actions_seq.count("runner.apply_result") == 1
         final = next(
             e for e in events
-            if e["action"] == "runner.apply_result" and e["detail"].get("outcome") in ("applied", "noop")
+            if e["action"] == "runner.apply_result"
         )
-        assert events.index(pending) < actions_seq.index("runner.approve")
-        assert events.index(final) > actions_seq.index("runner.apply")
+        assert final["detail"].get("outcome") in ("applied", "noop")
+        assert actions_seq.index("runner.apply_result") < actions_seq.index("runner.approve")
+        assert actions_seq.index("runner.approve") < actions_seq.index("runner.apply")
         assert all(e["detail"]["task_id"] == task_id for e in events)
 
     def test_deny_is_audited(self, owner, db):
@@ -421,31 +418,69 @@ class TestAudit:
         client = _client(owner[1])
         _, data = _plan(client)
         preview = data["preview"]
-        required_calls: list[str] = []
-        degraded: list[str] = []
+        calls = {"n": 0}
 
-        def flaky(self, action, *args, **kwargs):
-            required_calls.append(action)
-            detail = (kwargs.get("detail") or {})
-            # Allow pending; fail the finalize after apply.
-            if action == "runner.apply_result" and detail.get("outcome") != "pending":
+        def flaky_finalize(db_arg, event, *, detail, fail_closed=True):
+            calls["n"] += 1
+            if fail_closed:
                 raise AuditWriteError("result audit down")
-            return object()
+            # Best-effort path: still update in place.
+            from backend.services.audit_service import finalize_apply_result as real
 
-        def best_effort(self, action, user, **kwargs):
-            degraded.append(action)
-            return object()
+            return real(db_arg, event, detail=detail, fail_closed=False)
 
-        with patch(
-            "backend.routers.tasks.AuditService.record_required", flaky
-        ), patch("backend.routers.tasks.AuditService.record", best_effort):
+        with patch("backend.routers.tasks.finalize_apply_result", flaky_finalize):
             resp = _approve(client, preview)
         assert resp.status_code == 200
         body = resp.json()
         assert body.get("audit_incomplete") is True
         assert _mock_file(preview).exists()
-        assert "runner.apply_result" in required_calls
-        assert "runner.apply_result" in degraded
+        assert calls["n"] >= 2
+        rows = [
+            e for e in db.query(AuditEvent).order_by(AuditEvent.id).all()
+            if e.action == "runner.apply_result"
+        ]
+        assert len(rows) == 1
+
+    def test_409_before_pending_leaves_no_apply_result(self, owner, db):
+        """Plumb R4-2: validation failures must not write a pending apply_result."""
+        client = _client(owner[1])
+        _, data = _plan(client)
+        preview = data["preview"]
+        client.post(f"/api/tasks/previews/{preview['preview_id']}/deny")
+        resp = _approve(client, preview)
+        assert resp.status_code == 409
+        assert db.query(AuditEvent).filter_by(action="runner.apply_result").count() == 0
+
+    def test_retry_reuses_pending_apply_result_row(self, owner, db):
+        """Lookout R4-3: pre-existing pending for preview_id is reused → one final row."""
+        from backend.services.audit_service import ensure_pending_apply_result
+
+        client = _client(owner[1])
+        task_id, data = _plan(client)
+        preview = data["preview"]
+        orphan = ensure_pending_apply_result(
+            db,
+            detail={
+                "preview_id": preview["preview_id"],
+                "task_id": task_id,
+                "outcome": "pending",
+            },
+        )
+        orphan_id = orphan.id
+        resp = _approve(client, preview)
+        assert resp.status_code == 200
+        db.expire_all()
+        rows = (
+            db.query(AuditEvent)
+            .filter_by(action="runner.apply_result")
+            .order_by(AuditEvent.id)
+            .all()
+        )
+        assert len(rows) == 1
+        assert rows[0].id == orphan_id
+        detail = json.loads(rows[0].detail)
+        assert detail["outcome"] in ("applied", "noop")
 
     def test_plan_fails_closed_when_audit_fails(self, owner):
         client = _client(owner[1])

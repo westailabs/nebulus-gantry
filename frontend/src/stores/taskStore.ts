@@ -9,6 +9,7 @@ interface TaskState {
   loading: boolean;
   error: string | null;
   confirmApprove: boolean;
+  auditIncomplete: boolean;
   loadTasks: () => Promise<void>;
   selectTask: (taskId: string) => Promise<void>;
   createTask: (prompt: string) => Promise<RunnerTask>;
@@ -18,6 +19,7 @@ interface TaskState {
   setConfirmApprove: (value: boolean) => void;
   approvePreview: () => Promise<void>;
   clearError: () => void;
+  clearAuditIncomplete: () => void;
 }
 
 export const useTaskStore = create<TaskState>((set, get) => ({
@@ -27,8 +29,10 @@ export const useTaskStore = create<TaskState>((set, get) => ({
   loading: false,
   error: null,
   confirmApprove: false,
+  auditIncomplete: false,
 
   clearError: () => set({ error: null }),
+  clearAuditIncomplete: () => set({ auditIncomplete: false }),
 
   loadTasks: async () => {
     set({ loading: true, error: null });
@@ -41,7 +45,12 @@ export const useTaskStore = create<TaskState>((set, get) => ({
   },
 
   selectTask: async (taskId: string) => {
-    set({ loading: true, error: null, confirmApprove: false });
+    set({
+      loading: true,
+      error: null,
+      confirmApprove: false,
+      auditIncomplete: false,
+    });
     try {
       const task = await tasksApi.get(taskId);
       let preview: RunnerPreview | null = null;
@@ -55,7 +64,12 @@ export const useTaskStore = create<TaskState>((set, get) => ({
   },
 
   createTask: async (prompt: string) => {
-    set({ loading: true, error: null, confirmApprove: false });
+    set({
+      loading: true,
+      error: null,
+      confirmApprove: false,
+      auditIncomplete: false,
+    });
     try {
       const task = await tasksApi.create(prompt);
       const { tasks } = get();
@@ -73,7 +87,12 @@ export const useTaskStore = create<TaskState>((set, get) => ({
   },
 
   runPlan: async (taskId: string) => {
-    set({ loading: true, error: null, confirmApprove: false });
+    set({
+      loading: true,
+      error: null,
+      confirmApprove: false,
+      auditIncomplete: false,
+    });
     try {
       const task = await tasksApi.runPlan(taskId);
       let preview: RunnerPreview | null = null;
@@ -131,14 +150,19 @@ export const useTaskStore = create<TaskState>((set, get) => ({
       set({ error: 'Confirm the approve step before applying the preview.' });
       return;
     }
-    set({ loading: true, error: null });
+    set({ loading: true, error: null, auditIncomplete: false });
     try {
-      const task = await tasksApi.approvePreview(
+      const { task, auditIncomplete } = await tasksApi.approvePreview(
         preview.preview_id,
         preview.content_hash,
         true,
       );
-      set({ selected: task, confirmApprove: false, loading: false });
+      set({
+        selected: task,
+        confirmApprove: false,
+        loading: false,
+        auditIncomplete,
+      });
       if (task.preview_id) {
         await get().loadPreview(task.preview_id);
       }

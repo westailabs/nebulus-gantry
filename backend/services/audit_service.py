@@ -242,3 +242,158 @@ def client_ip(request) -> str | None:
         return request.client.host if request and request.client else None
     except Exception:
         return None
+
+
+APPLY_RESULT_ACTION = "runner.apply_result"
+
+
+def _detail_dict(event: AuditEvent) -> dict:
+    try:
+        return json.loads(event.detail) if event.detail else {}
+    except (TypeError, ValueError, json.JSONDecodeError):
+        return {}
+
+
+def find_pending_apply_result(
+    db: DBSession,
+    preview_id: str,
+) -> AuditEvent | None:
+    """Return the open pending apply_result row for ``preview_id``, if any."""
+    rows = (
+        db.query(AuditEvent)
+        .filter(AuditEvent.action == APPLY_RESULT_ACTION)
+        .order_by(AuditEvent.id.asc())
+        .all()
+    )
+    for row in rows:
+        detail = _detail_dict(row)
+        if detail.get("preview_id") == preview_id and detail.get("outcome") == "pending":
+            return row
+    return None
+
+
+def ensure_pending_apply_result(
+    db: DBSession,
+    *,
+    user=None,
+    resource_type: str | None = None,
+    ip_address: str | None = None,
+    detail: dict | None = None,
+) -> AuditEvent:
+    """Create or reuse a pending ``runner.apply_result`` row (Lookout R4-3).
+
+    Fail-closed: raises :class:`AuditWriteError` if the row cannot be persisted.
+    """
+    detail = dict(detail or {})
+    detail.setdefault("outcome", "pending")
+    preview_id = detail.get("preview_id")
+    if preview_id:
+        existing = find_pending_apply_result(db, str(preview_id))
+        if existing is not None:
+            return existing
+    svc = AuditService(db)
+    svc.record_required(
+        APPLY_RESULT_ACTION,
+        user=user,
+        resource_type=resource_type,
+        ip_address=ip_address,
+        detail=detail,
+    )
+    if not preview_id:
+        raise AuditWriteError("pending apply_result requires preview_id")
+    row = find_pending_apply_result(db, str(preview_id))
+    if row is None:
+        raise AuditWriteError("pending apply_result row missing after write")
+    return row
+
+
+def finalize_apply_result(
+    db: DBSession,
+    event: AuditEvent,
+    *,
+    detail: dict,
+    fail_closed: bool = True,
+) -> bool:
+    """Update a pending apply_result row in place to its final outcome.
+
+    Returns True on success. When ``fail_closed`` is True, raises
+    :class:`AuditWriteError` on failure; otherwise returns False.
+    """
+    global write_failures
+    merged = {**_detail_dict(event), **detail}
+    try:
+        if not db.is_active:
+            db.rollback()
+        event.detail = json.dumps(merged)
+        # Bump timestamp so abandoned/final rows show when they closed.
+        from datetime import datetime, timezone
+
+        event.timestamp = datetime.now(timezone.utc)
+        db.add(event)
+        db.commit()
+        return True
+    except Exception:
+        try:
+            db.rollback()
+        except Exception:  # noqa: S110 -- best effort
+            pass
+        write_failures += 1
+        logger.exception(
+            "AUDIT FINALIZE FAILED for %s (%d failures so far)",
+            APPLY_RESULT_ACTION,
+            write_failures,
+        )
+        if fail_closed:
+            raise AuditWriteError(
+                f"Audit finalize failed for {APPLY_RESULT_ACTION}"
+            ) from None
+        return False
+
+
+def abandon_stale_pending_apply_results(
+    db: DBSession,
+    *,
+    older_than_seconds: int = 0,
+) -> int:
+    """Mark orphan pending apply_result rows as ``abandoned`` (Plumb R4-2).
+
+    A pending row is stale when its outcome is still ``pending``. When
+    ``older_than_seconds`` > 0, only rows older than that age are closed.
+    Returns the number of rows abandoned.
+    """
+    from datetime import datetime, timedelta, timezone
+
+    now = datetime.now(timezone.utc)
+    cutoff = now - timedelta(seconds=max(0, older_than_seconds))
+    rows = (
+        db.query(AuditEvent)
+        .filter(AuditEvent.action == APPLY_RESULT_ACTION)
+        .order_by(AuditEvent.id.asc())
+        .all()
+    )
+    abandoned = 0
+    for row in rows:
+        detail = _detail_dict(row)
+        if detail.get("outcome") != "pending":
+            continue
+        ts = row.timestamp
+        if ts is not None:
+            if ts.tzinfo is None:
+                ts = ts.replace(tzinfo=timezone.utc)
+            if older_than_seconds > 0 and ts > cutoff:
+                continue
+        detail["outcome"] = "abandoned"
+        detail["abandoned_at"] = now.isoformat()
+        try:
+            row.detail = json.dumps(detail)
+            row.timestamp = now
+            db.add(row)
+            db.commit()
+            abandoned += 1
+        except Exception:
+            try:
+                db.rollback()
+            except Exception:  # noqa: S110
+                pass
+            logger.exception("Failed to abandon pending apply_result id=%s", row.id)
+    return abandoned

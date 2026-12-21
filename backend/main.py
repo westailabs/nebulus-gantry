@@ -8,7 +8,7 @@ from backend.routers import (
     admin, auth, chat, config, csv, documents, health, mcp, models, orchestrator, overlord, personas, suggestions, tasks,
 )
 from backend.services.chroma_pool import close_chroma_client
-from backend.services.runner.internal_auth import (
+from backend.services.token_pair import (
     MissingInternalTokenError,
     validate_token_pair,
 )
@@ -25,6 +25,18 @@ async def lifespan(app: FastAPI):
 
         if (os.getenv("GANTRY_RUNNER_TOKEN") or os.getenv("GANTRY_APPLY_TOKEN") or "").strip():
             raise
+    # Plumb R4-2: close orphan pending apply_result rows left by crashes / old bugs.
+    try:
+        from backend.dependencies import SessionLocal
+        from backend.services.audit_service import abandon_stale_pending_apply_results
+
+        db = SessionLocal()
+        try:
+            abandon_stale_pending_apply_results(db)
+        finally:
+            db.close()
+    except Exception:  # pragma: no cover - startup best-effort
+        pass
     yield
     close_chroma_client()
     admin.shutdown_docker_service()

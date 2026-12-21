@@ -806,6 +806,7 @@ export const tasksApi = {
       task: Record<string, unknown>;
       preview: RunnerPreview;
       result: Record<string, unknown>;
+      audit_incomplete?: boolean;
     }>(`/api/tasks/previews/${encodeURIComponent(previewId)}/approve`, {
       method: 'POST',
       body: JSON.stringify({
@@ -813,6 +814,9 @@ export const tasksApi = {
         confirm,
       }),
     });
-    return normalizeTask(data.task);
+    return {
+      task: normalizeTask(data.task),
+      auditIncomplete: Boolean(data.audit_incomplete),
+    };
   },
 };

@@ -18,7 +18,14 @@ from backend.models.audit_event import AuditEvent
 from backend.routers.admin import require_admin
 from backend.routers.auth import get_current_user
 from backend.schemas.tasks import ApprovePreviewRequest, CreateTaskRequest
-from backend.services.audit_service import AuditService, AuditWriteError, client_ip, event_to_dict
+from backend.services.audit_service import (
+    AuditService,
+    AuditWriteError,
+    client_ip,
+    ensure_pending_apply_result,
+    event_to_dict,
+    finalize_apply_result,
+)
 from backend.services.preview_store import (
     ActionPreview,
     PreviewAlreadyApplied,
@@ -173,6 +180,57 @@ def deny_preview(
     return _preview_view(denied)
 
 
+def _finalize_apply_error(
+    db: DBSession,
+    pending_event,
+    *,
+    preview_id: str,
+    task_id: str | None,
+    exc: Exception,
+) -> None:
+    """Update pending apply_result to error; raise 503 if audit finalize fails."""
+    try:
+        finalize_apply_result(
+            db,
+            pending_event,
+            detail={
+                "preview_id": preview_id,
+                "task_id": task_id,
+                "outcome": "error",
+                "error": str(exc)[:300],
+            },
+            fail_closed=True,
+        )
+    except AuditWriteError as audit_exc:
+        raise HTTPException(
+            status_code=503,
+            detail=f"Apply failed ({exc}); audit write also failed: {audit_exc}",
+        ) from audit_exc
+
+
+def _finalize_apply_success(
+    db: DBSession,
+    pending_event,
+    *,
+    result_detail: dict[str, Any],
+) -> bool:
+    """Update pending to final outcome. Returns True when audit is incomplete."""
+    try:
+        finalize_apply_result(
+            db, pending_event, detail=result_detail, fail_closed=True
+        )
+        return False
+    except AuditWriteError:
+        # Apply already succeeded — best-effort finalize same row (R2-7 / R4-3).
+        finalize_apply_result(
+            db,
+            pending_event,
+            detail={**result_detail, "audit_degraded": True},
+            fail_closed=False,
+        )
+        return True
+
+
 @router.post("/previews/{preview_id}/approve")
 def approve_preview(
     preview_id: str,
@@ -187,19 +245,29 @@ def approve_preview(
         raise HTTPException(status_code=400, detail="Approval requires confirm=true")
     preview = _load_preview(svc, preview_id, user)
     task_id = preview.payload.get("task_id")
-    pending_detail = {
-        "preview_id": preview_id,
-        "task_id": task_id,
-        "outcome": "pending",
-    }
-    # Pending row before mutate (P20-10 / R2-7); fail closed if we cannot record intent.
+    # Plumb R4-2: validate before writing pending so 409s leave no orphan row.
     try:
-        AuditService(db).record_required(
-            "runner.apply_result",
+        svc.previews.validate_for_approve(
+            preview_id,
+            actor_id=user.id,
+            actor_role=user.role,
+            expected_hash=body.content_hash,
+        )
+    except PreviewError as exc:
+        raise _preview_http_error(exc) from exc
+
+    # Pending row before mutate (P20-10 / R2-7); reuse open pending on retry (R4-3).
+    try:
+        pending_event = ensure_pending_apply_result(
+            db,
             user=user,
             resource_type=RESOURCE_TYPE,
             ip_address=client_ip(request),
-            detail=pending_detail,
+            detail={
+                "preview_id": preview_id,
+                "task_id": task_id,
+                "outcome": "pending",
+            },
         )
     except AuditWriteError as audit_exc:
         raise HTTPException(
@@ -216,27 +284,9 @@ def approve_preview(
         )
     except (PreviewError, AuditWriteError, RunnerError) as exc:
         if isinstance(exc, (ApplyError, InvalidDiffError, RemoteServiceError)):
-            # Finalize pending as error; do not swallow audit failures.
-            try:
-                AuditService(db).record_required(
-                    "runner.apply_result",
-                    user=user,
-                    resource_type=RESOURCE_TYPE,
-                    ip_address=client_ip(request),
-                    detail={
-                        "preview_id": preview_id,
-                        "task_id": task_id,
-                        "outcome": "error",
-                        "error": str(exc)[:300],
-                    },
-                )
-            except AuditWriteError as audit_exc:
-                raise HTTPException(
-                    status_code=503,
-                    detail=(
-                        f"Apply failed ({exc}); audit write also failed: {audit_exc}"
-                    ),
-                ) from audit_exc
+            _finalize_apply_error(
+                db, pending_event, preview_id=preview_id, task_id=task_id, exc=exc
+            )
         raise _preview_http_error(exc) from exc
     result_detail = {
         "preview_id": preview_id,
@@ -245,25 +295,9 @@ def approve_preview(
         "post_hash": result.post_hash,
         "paths": result.paths,
     }
-    audit_incomplete = False
-    try:
-        AuditService(db).record_required(
-            "runner.apply_result",
-            user=user,
-            resource_type=RESOURCE_TYPE,
-            ip_address=client_ip(request),
-            detail=result_detail,
-        )
-    except AuditWriteError:
-        # Apply already succeeded — best-effort finalize, return 200 with flag (R2-7).
-        AuditService(db).record(
-            "runner.apply_result",
-            user,
-            resource_type=RESOURCE_TYPE,
-            ip_address=client_ip(request),
-            detail={**result_detail, "audit_degraded": True},
-        )
-        audit_incomplete = True
+    audit_incomplete = _finalize_apply_success(
+        db, pending_event, result_detail=result_detail
+    )
     payload = {
         "preview": _preview_view(consumed),
         "result": result.to_dict(),

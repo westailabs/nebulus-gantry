@@ -9,6 +9,7 @@ export function Tasks() {
     loading,
     error,
     confirmApprove,
+    auditIncomplete,
     loadTasks,
     selectTask,
     createTask,
@@ -87,6 +88,17 @@ export function Tasks() {
           role="alert"
         >
           {error}
+        </div>
+      )}
+
+      {auditIncomplete && (
+        <div
+          className="mt-4 rounded border border-amber-700/60 bg-amber-950/40 px-3 py-2 text-sm text-amber-100"
+          role="status"
+          data-testid="audit-incomplete-warning"
+        >
+          Apply succeeded, but the audit trail could not be finalized
+          (audit incomplete). Check admin audit logs.
         </div>
       )}
 

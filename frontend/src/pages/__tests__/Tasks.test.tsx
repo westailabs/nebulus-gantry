@@ -25,6 +25,7 @@ describe('Tasks page', () => {
       loading: false,
       error: null,
       confirmApprove: false,
+      auditIncomplete: false,
     });
     vi.stubGlobal(
       'fetch',
@@ -136,11 +137,41 @@ describe('Tasks page', () => {
       loading: false,
       error: null,
       confirmApprove: false,
+      auditIncomplete: false,
       loadTasks: async () => undefined,
     });
     render(<Tasks />);
     await waitFor(() => {
       expect(screen.getByRole('button', { name: /^deny$/i })).toBeEnabled();
     });
+  });
+
+  it('shows audit incomplete warning on apply result', async () => {
+    useTaskStore.setState({
+      tasks: [],
+      selected: {
+        task_id: 't1',
+        prompt: 'x',
+        status: 'applied',
+        preview_id: 'p1',
+      },
+      preview: {
+        preview_id: 'p1',
+        content_hash: 'h',
+        state: 'consumed',
+        action_type: 'runner.plan_apply',
+        expires_at: new Date().toISOString(),
+        payload: { diff: '+x\n' },
+      },
+      loading: false,
+      error: null,
+      confirmApprove: false,
+      auditIncomplete: true,
+      loadTasks: async () => undefined,
+    });
+    render(<Tasks />);
+    expect(screen.getByTestId('audit-incomplete-warning')).toHaveTextContent(
+      /audit incomplete/i,
+    );
   });
 });

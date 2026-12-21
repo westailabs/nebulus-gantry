@@ -169,8 +169,9 @@ def main(argv: list[str] | None = None) -> int:
         print("dry-run: not starting containers")
         return 0
 
+    # Stdlib-only pair check (R4-1) — must not import FastAPI/internal_auth.
     try:
-        from backend.services.runner.internal_auth import (
+        from backend.services.token_pair import (
             MissingInternalTokenError,
             validate_token_pair,
         )
@@ -178,22 +179,6 @@ def main(argv: list[str] | None = None) -> int:
         validate_token_pair()
     except MissingInternalTokenError as exc:
         print(f"error: {exc}", file=sys.stderr)
-        return 2
-    except Exception as exc:  # pragma: no cover - import path for bare script
-        missing = [
-            name
-            for name in ("GANTRY_RUNNER_TOKEN", "GANTRY_APPLY_TOKEN")
-            if not (os.environ.get(name) or "").strip()
-        ]
-        if missing:
-            print(
-                "error: set "
-                + " and ".join(missing)
-                + " before compose up (blank tokens are refused)",
-                file=sys.stderr,
-            )
-            return 2
-        print(f"error: token validation failed: {exc}", file=sys.stderr)
         return 2
 
     cmd = ["docker", "compose", "-f", str(COMPOSE_FILE)]

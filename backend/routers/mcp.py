@@ -67,8 +67,18 @@ _ZERO_WIDTH_CHARS = (
     "\u200b", "\u200c", "\u200d", "\ufeff", "\u2060", "\u180e",
     "\u200e", "\u200f", "\u00ad",
 )
-# Tilde lookalikes (R3-2) — refuse as home-relative.
-_TILDE_LOOKALIKES = ("~", "\u02d8", "\u223c", "\u301c")  # ˘ ∼ 〜
+# Tilde lookalikes (R3-2 / Lookout R4-2) — refuse as home-relative.
+# Include forms that survive NFKC and forms that NFKC to ASCII '~'.
+_TILDE_LOOKALIKES = (
+    "~",
+    "\u02d8",  # ˘ BREVE
+    "\u02dc",  # ˜ SMALL TILDE
+    "\u2053",  # ⁓ SWUNG DASH
+    "\u223c",  # ∼ TILDE OPERATOR
+    "\u223d",  # ∽ REVERSED TILDE
+    "\u301c",  # 〜 WAVE DASH
+    "\uff5e",  # ～ FULLWIDTH TILDE (NFKC → ~)
+)
 _PATH_LIKE_VALUE_RE = re.compile(
     r"(?:^~)|(?:[/\\])|(?:\.\.)|(?:^[a-zA-Z]:)|(?:^\.{1,2}$)"
 )
@@ -138,16 +148,21 @@ def _strip_invisible(text: str) -> str:
     return "".join(cleaned)
 
 
-def _decode_path_value(raw: str) -> str:
-    """Percent-decode (including nested encodings) and normalize a path-ish arg."""
+def _normalize_pathish(raw: str) -> str:
+    """Percent-decode until stable, then NFKC (Lookout R4-2).
+
+    Raises ValueError on nested-encoding bombs, NULs, invisible/format chars,
+    or other control characters. Does not strip lookalikes — callers decide.
+    """
     if "\x00" in raw:
         raise ValueError("Invalid path")
     text = raw
     for _ in range(_MAX_DECODE_ROUNDS):
         decoded = unquote(text)
-        if decoded == text:
+        nfkc = unicodedata.normalize("NFKC", decoded)
+        if nfkc == text:
             break
-        text = decoded
+        text = nfkc
     else:
         raise ValueError("Invalid path encoding")
     text = unicodedata.normalize("NFKC", text)
@@ -160,14 +175,52 @@ def _decode_path_value(raw: str) -> str:
     return text.replace("\\", "/")
 
 
+def _decode_path_value(raw: str) -> str:
+    """Percent-decode (including nested encodings) and normalize a path-ish arg."""
+    return _normalize_pathish(raw)
+
+
 def _looks_path_like_value(text: str) -> bool:
-    """True when a free-form string should be treated as a path argument."""
+    """True when a free-form string should be treated as a path argument.
+
+    ``text`` should already be normalized (NFKC + percent-decoded) when possible;
+    raw values are also accepted for key-side heuristics.
+    """
     s = text.strip()
     if not s:
         return False
     if any(s.startswith(t) for t in _TILDE_LOOKALIKES):
         return True
     return bool(_PATH_LIKE_VALUE_RE.search(s))
+
+
+def _is_home_relative(text: str) -> bool:
+    """True for ``~`` / tilde-lookalike home paths (before or after NFKC)."""
+    s = text.lstrip()
+    if any(s.startswith(t) for t in _TILDE_LOOKALIKES):
+        return True
+    # NFKC maps SMALL TILDE / BREVE to space + combining mark — still home-ish.
+    if s.startswith(("\u0303", "\u0306")):  # combining tilde / breve
+        return True
+    if s[:1] == "~":
+        return True
+    return False
+
+
+def _assert_traversal_and_home(text: str) -> None:
+    """Refuse home-relative and ``..`` traversal on every string (Lookout R4-2)."""
+    if _is_home_relative(text):
+        raise ValueError("Home-relative paths (~) rejected for MCP reads")
+    scheme = _SCHEME_RE.match(text)
+    check = text
+    if scheme and scheme.group(1).lower() == "file":
+        check = text[scheme.end():]
+        if not check.startswith("/"):
+            check = "/" + check
+        if _is_home_relative(check):
+            raise ValueError("Home-relative paths (~) rejected for MCP reads")
+    for seg in check.split("/"):
+        _assert_segment_safe(seg)
 
 
 def _mcp_read_roots() -> list:
@@ -233,10 +286,8 @@ def _assert_realpath_in_roots(candidate: str) -> None:
 
 
 def _assert_one_path_safe(raw: str) -> None:
-    text = _decode_path_value(raw).strip()
-    # Home / ~user / tilde-lookalike paths are always refused.
-    if any(text.startswith(t) for t in _TILDE_LOOKALIKES):
-        raise ValueError("Home-relative paths (~) rejected for MCP reads")
+    text = _normalize_pathish(raw).strip()
+    _assert_traversal_and_home(text)
     scheme = _SCHEME_RE.match(text)
     if scheme:
         scheme_name = scheme.group(1).lower()
@@ -247,8 +298,7 @@ def _assert_one_path_safe(raw: str) -> None:
         # ``file:/etc/x`` and ``file:///etc/x`` are both absolute.
         if not text.startswith("/"):
             text = "/" + text
-        if any(text.startswith(t) for t in _TILDE_LOOKALIKES):
-            raise ValueError("Home-relative paths (~) rejected for MCP reads")
+        _assert_traversal_and_home(text)
     for seg in text.split("/"):
         _assert_segment_safe(seg)
     # Absolute, drive, or relative — always confine via roots (fail closed).
@@ -278,20 +328,30 @@ def _walk_path_args(value: Any, *, in_path_key: bool) -> None:
         for child in value:
             _walk_path_args(child, in_path_key=in_path_key)
     elif value is not None:
-        text = str(value)
-        if in_path_key or _looks_path_like_value(text):
-            _assert_one_path_safe(text)
+        raw = str(value)
+        # Lookout R4-2: catch tilde lookalikes on the raw value (some NFKC away),
+        # then normalize every string before traversal / home checks.
+        if _is_home_relative(raw.strip()):
+            raise ValueError("Home-relative paths (~) rejected for MCP reads")
+        try:
+            normalized = _normalize_pathish(raw).strip()
+        except ValueError:
+            # Control / invisible / encoding bombs are always refused.
+            raise
+        _assert_traversal_and_home(normalized)
+        if in_path_key or _looks_path_like_value(normalized) or _looks_path_like_value(raw):
+            _assert_one_path_safe(raw)
 
 
 def assert_mcp_read_path_safe(args: dict[str, Any] | None) -> None:
     """Reject path-traversal, absolute escapes, non-file URIs, and invisible chars.
 
-    Values are percent-decoded (repeatedly), NFKC-normalized, and checked for
-    zero-width / soft-hyphen / format characters (refused, not stripped).
+    Every string value is percent-decoded until stable and NFKC-normalized before
+    traversal / home checks (Lookout R4-2), including under unknown keys.
     Path-like keys are matched after stripping non-alphanumerics; unrecognized
-    path-like keys are denied. Path-like string values are checked even under
-    non-path keys. Non-file URIs are refused. ``GANTRY_MCP_READ_ROOTS`` must be
-    absolute (not ``/``); empty fails closed.
+    path-like keys are denied. Path-like (or percent-encoded path-like) values
+    are fully confined under ``GANTRY_MCP_READ_ROOTS``. Non-file URIs are refused.
+    Empty roots fail closed.
     """
     _walk_path_args(args or {}, in_path_key=False)
 

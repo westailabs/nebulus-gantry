@@ -186,12 +186,22 @@ services:
       - gantry-internal
 
   # One-shot: named volumes mount as root-owned; create dir + chown for uid 10001 (R2-1).
+  # Lookout R4-1: drop all caps except what chown needs; no-new-privileges; read-only root.
   ollama-init:
     profiles:
       - ollama
     image: busybox:1.36.1
     user: "0:0"
     restart: "no"
+    read_only: true
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN
+      - DAC_OVERRIDE
+      - FOWNER
+    security_opt:
+      - no-new-privileges:true
     volumes:
       - ollama-models:/var/lib/ollama
     command:
