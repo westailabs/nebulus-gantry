@@ -24,7 +24,7 @@ Security model (deny by default):
 
 import docker
 import logging
-import os
+import queue
 import re
 import threading
 import time
@@ -56,6 +56,17 @@ DEFAULT_LOG_MAX_LINES = 1000
 DEFAULT_LOG_MAX_SECONDS = 60.0
 MAX_CONCURRENT_LOG_STREAMS = 3
 _LOG_STREAM_SLOTS = threading.BoundedSemaphore(MAX_CONCURRENT_LOG_STREAMS)
+_LOG_STREAM_SENTINEL = object()
+
+
+def try_acquire_log_stream_slot() -> bool:
+    """Reserve one concurrent log-stream slot. Returns False when the cap is hit."""
+    return _LOG_STREAM_SLOTS.acquire(blocking=False)
+
+
+def release_log_stream_slot() -> None:
+    """Release a slot previously taken by ``try_acquire_log_stream_slot``."""
+    _LOG_STREAM_SLOTS.release()
 
 
 class DockerUnavailable(RuntimeError):
@@ -224,19 +235,88 @@ class DockerService:
             logger.warning(f"Failed to restart {service_name}: {e}")
             return False
 
+    @staticmethod
+    def _log_stream_limits(
+        max_lines: Optional[int], max_seconds: Optional[float]
+    ) -> tuple[int, float]:
+        if max_lines is None:
+            max_lines = settings.docker_log_max_lines
+        if max_seconds is None:
+            max_seconds = settings.docker_log_max_seconds
+        return max(1, int(max_lines)), max(1.0, float(max_seconds))
+
+    @staticmethod
+    def _close_log_iterator(log_iter: object) -> None:
+        close = getattr(log_iter, "close", None)
+        if callable(close):
+            try:
+                close()
+            except Exception:
+                pass
+
+    @staticmethod
+    def _iter_capped_log_lines(
+        log_iter: object, max_lines: int, max_seconds: float
+    ) -> Generator[str, None, None]:
+        """Yield decoded log lines until line/time caps; works for idle streams."""
+        deadline = time.monotonic() + max_seconds
+        chunks: queue.Queue = queue.Queue(maxsize=1)
+
+        def _reader() -> None:
+            try:
+                for chunk in log_iter:  # type: ignore[attr-defined]
+                    chunks.put(chunk)
+            except Exception:
+                logger.warning("Failed to stream logs for a container")
+            finally:
+                chunks.put(_LOG_STREAM_SENTINEL)
+
+        reader = threading.Thread(target=_reader, name="gantry-docker-logs", daemon=True)
+        reader.start()
+        try:
+            yielded = 0
+            while yielded < max_lines:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                try:
+                    item = chunks.get(timeout=remaining)
+                except queue.Empty:
+                    break
+                if item is _LOG_STREAM_SENTINEL:
+                    break
+                yield item.decode("utf-8", errors="replace").rstrip("\n")
+                yielded += 1
+        finally:
+            DockerService._close_log_iterator(log_iter)
+            # Unblock a reader stuck in chunks.put when maxsize is full.
+            try:
+                chunks.get_nowait()
+            except queue.Empty:
+                pass
+            reader.join(timeout=1.0)
+
     def stream_logs(
         self,
         service_name: str,
         tail: int = 100,
         max_lines: Optional[int] = None,
         max_seconds: Optional[float] = None,
+        *,
+        slot_reserved: bool = False,
     ) -> Generator[str, None, None]:
         """Stream log lines from one of Gantry's own containers by exact name.
 
-        The stream is capped by line count and duration (defaults
-        DEFAULT_LOG_MAX_LINES and DEFAULT_LOG_MAX_SECONDS, overridable with
+        The stream is capped by line count and duration (defaults from settings /
         GANTRY_DOCKER_LOG_MAX_LINES / GANTRY_DOCKER_LOG_MAX_SECONDS). Concurrent
         streams are limited to MAX_CONCURRENT_LOG_STREAMS.
+
+        The duration deadline is enforced even when the container is quiet: a
+        reader thread feeds a queue, and the consumer waits with a timeout so an
+        idle stream still ends and releases its slot.
+
+        Pass ``slot_reserved=True`` when the caller already holds a stream slot
+        (for example the admin route, so it can return 503 before SSE headers).
 
         Raises:
             ServiceAccessDenied: when the container is not one of Gantry's own.
@@ -246,31 +326,22 @@ class DockerService:
         container = self.authorize(service_name)
         if container is None or not self.available:
             return
-        if max_lines is None:
-            max_lines = int(
-                os.getenv("GANTRY_DOCKER_LOG_MAX_LINES") or DEFAULT_LOG_MAX_LINES
-            )
-        if max_seconds is None:
-            max_seconds = float(
-                os.getenv("GANTRY_DOCKER_LOG_MAX_SECONDS") or DEFAULT_LOG_MAX_SECONDS
-            )
-        max_lines = max(1, max_lines)
-        max_seconds = max(1.0, float(max_seconds))
-        if not _LOG_STREAM_SLOTS.acquire(blocking=False):
+        max_lines, max_seconds = self._log_stream_limits(max_lines, max_seconds)
+        if not slot_reserved and not try_acquire_log_stream_slot():
             raise DockerUnavailable("Too many log streams are already active")
         try:
-            deadline = time.monotonic() + max_seconds
-            yielded = 0
-            for chunk in container.logs(
-                stream=True, follow=True, tail=tail, timestamps=True
-            ):
-                if yielded >= max_lines or time.monotonic() >= deadline:
-                    return
-                yield chunk.decode("utf-8", errors="replace").rstrip("\n")
-                yielded += 1
+            try:
+                log_iter = container.logs(
+                    stream=True, follow=True, tail=tail, timestamps=True
+                )
+            except Exception:
+                logger.warning("Failed to stream logs for a container")
+                return
+            yield from self._iter_capped_log_lines(log_iter, max_lines, max_seconds)
         except DockerUnavailable:
             raise
         except Exception:
             logger.warning("Failed to stream logs for a container")
         finally:
-            _LOG_STREAM_SLOTS.release()
+            if not slot_reserved:
+                release_log_stream_slot()

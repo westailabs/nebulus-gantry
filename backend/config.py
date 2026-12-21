@@ -86,6 +86,34 @@ def _get_docker_allowed_projects() -> list[str]:
     return _csv_env("GANTRY_DOCKER_ALLOWED_PROJECTS")
 
 
+def _get_docker_log_max_lines() -> int:
+    """Max lines per admin log stream (GANTRY_DOCKER_LOG_MAX_LINES)."""
+    raw = os.getenv("GANTRY_DOCKER_LOG_MAX_LINES")
+    if raw is None or not str(raw).strip():
+        return 1000
+    try:
+        value = int(str(raw).strip())
+    except ValueError as exc:
+        raise ValueError(
+            "GANTRY_DOCKER_LOG_MAX_LINES must be an integer"
+        ) from exc
+    return max(1, value)
+
+
+def _get_docker_log_max_seconds() -> float:
+    """Max seconds per admin log stream (GANTRY_DOCKER_LOG_MAX_SECONDS)."""
+    raw = os.getenv("GANTRY_DOCKER_LOG_MAX_SECONDS")
+    if raw is None or not str(raw).strip():
+        return 60.0
+    try:
+        value = float(str(raw).strip())
+    except ValueError as exc:
+        raise ValueError(
+            "GANTRY_DOCKER_LOG_MAX_SECONDS must be a number"
+        ) from exc
+    return max(1.0, value)
+
+
 def _get_atom_base_url() -> str:
     return os.getenv("ATOM_BASE_URL", "http://localhost:8010")
 
@@ -112,6 +140,8 @@ class Settings:
     docker_host: str = field(default_factory=_get_docker_host)
     docker_allowed_containers: list[str] = field(default_factory=_get_docker_allowed_containers)
     docker_allowed_projects: list[str] = field(default_factory=_get_docker_allowed_projects)
+    docker_log_max_lines: int = field(default_factory=_get_docker_log_max_lines)
+    docker_log_max_seconds: float = field(default_factory=_get_docker_log_max_seconds)
     atom_base_url: str = field(default_factory=_get_atom_base_url)
     demo_mode: bool = field(default_factory=_get_demo_mode)
     demo_firm_name: str = field(default_factory=_get_demo_firm_name)

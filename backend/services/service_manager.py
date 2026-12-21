@@ -32,8 +32,9 @@ def _load_adapter() -> Optional[object]:
 class ServiceManager:
     """Platform-agnostic service management.
 
-    Composes DockerService (kept intact) and falls back to the
-    nebulus-core platform adapter when Docker is unavailable.
+    Composes DockerService for admin list, restart and logs. Never falls back
+    to the nebulus-core platform adapter; those routes return 503 when Docker
+    is not configured.
     """
 
     def __init__(self) -> None:
@@ -93,13 +94,15 @@ class ServiceManager:
         return self._docker.restart_service(name)
 
     def stream_logs(
-        self, name: str, tail: int = 100
+        self, name: str, tail: int = 100, *, slot_reserved: bool = False
     ) -> Generator[str, None, None]:
         """Stream log lines from a Gantry container. Never falls back to the adapter."""
         if is_protected_name(name):
             raise ServiceAccessDenied("Service is not permitted")
         self._require_docker()
-        yield from self._docker.stream_logs(name, tail=tail)
+        yield from self._docker.stream_logs(
+            name, tail=tail, slot_reserved=slot_reserved
+        )
 
     def close(self) -> None:
         """Close underlying service clients."""

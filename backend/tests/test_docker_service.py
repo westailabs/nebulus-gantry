@@ -3,11 +3,14 @@
 The Docker client is mocked everywhere. Nothing here talks to a real Docker daemon.
 """
 
+import threading
+import time
 from unittest.mock import MagicMock, patch
 
 import docker
 import pytest
 
+from backend.config import Settings, _get_docker_log_max_lines, _get_docker_log_max_seconds
 from backend.services.docker_service import (
     COMPOSE_PROJECT_LABEL,
     DockerNotConfigured,
@@ -412,3 +415,101 @@ class TestStreamLogs:
         container.logs.side_effect = Exception("Connection lost")
         client.containers.get.return_value = container
         assert list(_service(client).stream_logs(OWN)) == []
+
+    def test_stream_logs_idle_deadline_releases_slot(self):
+        """Quiet streams must end at the deadline and free the concurrency slot.
+
+        Three idle streams used to hold all slots forever (deadline only checked
+        when a chunk arrived). After the deadline, a fourth stream must start.
+        """
+        client = MagicMock()
+        container = _make_container(OWN)
+        client.containers.get.return_value = container
+
+        class IdleLogStream:
+            """Blocks in __next__ until close() — no chunks ever arrive."""
+
+            def __init__(self):
+                self._closed = threading.Event()
+
+            def __iter__(self):
+                return self
+
+            def __next__(self):
+                # Wait until the producer is closed (or a long safety timeout).
+                self._closed.wait(timeout=30)
+                raise StopIteration
+
+            def close(self):
+                self._closed.set()
+
+        idle_streams = []
+
+        def make_idle(**_kwargs):
+            stream = IdleLogStream()
+            idle_streams.append(stream)
+            return stream
+
+        container.logs.side_effect = make_idle
+        svc = _service(client)
+        max_seconds = 1.0
+        errors: list[BaseException] = []
+        finished = threading.Event()
+
+        def consume_idle():
+            try:
+                assert list(svc.stream_logs(OWN, max_lines=10, max_seconds=max_seconds)) == []
+            except BaseException as exc:  # noqa: BLE001 — collect for main thread
+                errors.append(exc)
+            finally:
+                finished.set()
+
+        threads = [threading.Thread(target=consume_idle) for _ in range(3)]
+        for t in threads:
+            t.start()
+
+        # Wait until all three slots are held (or fail fast if they already timed out).
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline and len(idle_streams) < 3:
+            time.sleep(0.02)
+        assert len(idle_streams) == 3
+
+        with pytest.raises(DockerUnavailable, match="Too many log streams"):
+            list(svc.stream_logs(OWN, max_lines=10, max_seconds=max_seconds))
+
+        for t in threads:
+            t.join(timeout=max_seconds + 2.0)
+            assert not t.is_alive(), "idle stream did not end at the deadline"
+        assert errors == []
+
+        # Slots freed: a fourth stream can start and yield lines.
+        container.logs.side_effect = None
+        container.logs.return_value = [b"after-idle\n"]
+        assert list(svc.stream_logs(OWN, max_lines=10, max_seconds=5)) == ["after-idle"]
+
+
+# ── Log stream config ────────────────────────────────────────────────────────
+
+
+class TestDockerLogStreamConfig:
+    def test_log_max_lines_defaults(self, monkeypatch):
+        monkeypatch.delenv("GANTRY_DOCKER_LOG_MAX_LINES", raising=False)
+        assert _get_docker_log_max_lines() == 1000
+
+    def test_log_max_seconds_defaults(self, monkeypatch):
+        monkeypatch.delenv("GANTRY_DOCKER_LOG_MAX_SECONDS", raising=False)
+        assert _get_docker_log_max_seconds() == 60.0
+
+    def test_non_numeric_log_max_lines_fails_at_config_time(self, monkeypatch):
+        monkeypatch.setenv("GANTRY_DOCKER_LOG_MAX_LINES", "plenty")
+        with pytest.raises(ValueError, match="GANTRY_DOCKER_LOG_MAX_LINES"):
+            _get_docker_log_max_lines()
+        with pytest.raises(ValueError, match="GANTRY_DOCKER_LOG_MAX_LINES"):
+            Settings()
+
+    def test_non_numeric_log_max_seconds_fails_at_config_time(self, monkeypatch):
+        monkeypatch.setenv("GANTRY_DOCKER_LOG_MAX_SECONDS", "soon")
+        with pytest.raises(ValueError, match="GANTRY_DOCKER_LOG_MAX_SECONDS"):
+            _get_docker_log_max_seconds()
+        with pytest.raises(ValueError, match="GANTRY_DOCKER_LOG_MAX_SECONDS"):
+            Settings()

@@ -31,7 +31,12 @@ from backend.services.audit_service import AuditService, client_ip, event_to_dic
 from backend.services.auth_service import AuthService, hash_password
 from backend.services.model_service import ModelService
 from backend.services.persona_service import PersonaService
-from backend.services.docker_service import DockerUnavailable, ServiceAccessDenied
+from backend.services.docker_service import (
+    DockerUnavailable,
+    ServiceAccessDenied,
+    release_log_stream_slot,
+    try_acquire_log_stream_slot,
+)
 from backend.services.service_manager import ServiceManager
 from backend.schemas.persona import PersonaCreate, PersonaUpdate, PersonaResponse
 
@@ -290,13 +295,26 @@ async def stream_logs(
             detail=f"Service management is not available: {exc}",
         ) from exc
 
+    # Reserve the concurrency slot before SSE headers so a full cap is 503, not
+    # a truncated 200 after StreamingResponse has already started.
+    if not try_acquire_log_stream_slot():
+        raise HTTPException(
+            status_code=503,
+            detail="Too many log streams are already active",
+        )
+
     def generate() -> Generator[str, None, None]:
-        yielded = False
-        for line in _service_manager.stream_logs(service_name):
-            yielded = True
-            yield f"data: {line}\n\n"
-        if not yielded:
-            yield "data: [No service found]\n\n"
+        try:
+            yielded = False
+            for line in _service_manager.stream_logs(
+                service_name, slot_reserved=True
+            ):
+                yielded = True
+                yield f"data: {line}\n\n"
+            if not yielded:
+                yield "data: [No service found]\n\n"
+        finally:
+            release_log_stream_slot()
 
     return StreamingResponse(generate(), media_type="text/event-stream")
 

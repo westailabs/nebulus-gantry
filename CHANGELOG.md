@@ -14,7 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `docker` is pinned to `>=7.0.0,<8`.
 - Admin list, restart and log routes never fall back to the platform adapter; they return `503` when Docker is not configured, even if an adapter is loaded.
 - Exact container names are the default allowlist; `GANTRY_DOCKER_ALLOWED_PROJECTS` defaults to empty.
-- Log streams are capped by line count, duration and concurrency.
+- Log streams are capped by line count, duration and concurrency. Idle streams end at the duration deadline (not only when a chunk arrives), and a full concurrent-stream cap returns `503` before SSE headers. Invalid `GANTRY_DOCKER_LOG_MAX_LINES` / `GANTRY_DOCKER_LOG_MAX_SECONDS` fail at config load.
 - A failed container inspect returns `503`, not `404`.
 - Startup refuses to run (`InsecureConfigError`) when CORS credentials are on and `CORS_ORIGINS` contains `*`
   or `null`, has a non-loopback `https://` origin while `HTTPS_ENABLED` is not true, or (with

@@ -280,7 +280,7 @@ class TestAdminAccess:
         with patch("backend.routers.admin._service_manager") as mock_ds:
             mock_ds.available = True
 
-            def fake_stream(name, tail=100):
+            def fake_stream(name, tail=100, **_kwargs):
                 yield "test log line"
 
             mock_ds.stream_logs = fake_stream
@@ -298,7 +298,7 @@ class TestAdminAccess:
         with patch("backend.routers.admin._service_manager") as mock_ds:
             mock_ds.available = True
 
-            def fake_stream(name, tail=100):
+            def fake_stream(name, tail=100, **_kwargs):
                 yield "2026-02-03 INFO Starting server"
                 yield "2026-02-03 INFO Ready"
 
@@ -325,6 +325,23 @@ class TestAdminAccess:
                 cookies={"session_token": token},
             )
             assert response.status_code == 503
+
+    def test_stream_logs_cap_returns_503(self, client, admin_user):
+        """GET /admin/logs/{name} returns 503 when the concurrent stream cap is hit."""
+        _, token = admin_user
+        with patch("backend.routers.admin._service_manager") as mock_ds:
+            mock_ds.available = True
+            with patch(
+                "backend.routers.admin.try_acquire_log_stream_slot",
+                return_value=False,
+            ):
+                response = client.get(
+                    "/api/admin/logs/gantry-api",
+                    cookies={"session_token": token},
+                )
+            assert response.status_code == 503
+            assert "Too many log streams" in response.json()["detail"]
+            mock_ds.stream_logs.assert_not_called()
 
 
 # ── Gantry-only container access (Docker client fully mocked) ───────────────
