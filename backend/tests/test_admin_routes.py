@@ -653,3 +653,27 @@ class TestModelRoutes:
         assert response.status_code == 200
         data = response.json()
         assert "model" in data
+
+
+class TestAdminResetClearsLoginLockout:
+    def test_password_reset_clears_lockout(self, client, db, admin_user):
+        from backend.config import settings
+
+        target = AuthService(db).create_user(
+            email="locked@test.com", password="oldpass123", display_name="Locked", role="user"
+        )
+        for _ in range(settings.login_max_attempts):
+            r = client.post("/api/auth/login", json={"email": "locked@test.com", "password": "bad"})
+            assert r.status_code == 401
+        blocked = client.post("/api/auth/login", json={"email": "locked@test.com", "password": "newpass456"})
+        assert blocked.status_code == 429
+
+        _, token = admin_user
+        r = client.patch(
+            f"/api/admin/users/{target.id}",
+            json={"password": "newpass456"},
+            cookies={"session_token": token},
+        )
+        assert r.status_code == 200
+        ok = client.post("/api/auth/login", json={"email": "locked@test.com", "password": "newpass456"})
+        assert ok.status_code == 200
