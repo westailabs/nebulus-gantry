@@ -2,6 +2,7 @@ import logging
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
+from urllib.parse import urlparse
 
 logger = logging.getLogger(__name__)
 
@@ -49,10 +50,12 @@ def _get_cors_origins() -> list[str]:
 
 
 def _get_bind_host() -> str:
+    """Interface the server binds to. Loopback by default; put a TLS proxy in front (docs/tls-front.md)."""
     return os.getenv("BIND_HOST", "127.0.0.1")
 
 
 def _get_https_enabled() -> bool:
+    """True when users reach Gantry over https (TLS proxy). Makes the session cookie Secure."""
     return os.getenv("HTTPS_ENABLED", "false").lower() in ("true", "1", "yes")
 
 
@@ -85,3 +88,72 @@ class Settings:
 
 
 settings = Settings()
+
+# The CORS middleware is configured with credentials (the session cookie is cookie-only auth).
+CORS_ALLOW_CREDENTIALS = True
+
+
+class InsecureConfigError(RuntimeError):
+    """Raised at startup when the configuration would weaken the security posture."""
+
+
+LOOPBACK_HOSTS = ("127.0.0.1", "localhost", "::1")
+
+
+def _origin_host(origin: str) -> str:
+    return (urlparse(origin).hostname or "").lower()
+
+
+def validate_cors_config(
+    origins: list[str],
+    allow_credentials: bool = CORS_ALLOW_CREDENTIALS,
+    https_enabled: bool = False,
+) -> None:
+    """Refuse to start on a CORS/transport combination that weakens the cookie-only auth.
+
+    With credentials on, refuse:
+
+    - ``*``: Starlette answers it by reflecting the caller's Origin with
+      ``Access-Control-Allow-Credentials: true``, so any origin could make credentialed requests.
+    - ``null``: sandboxed iframes and ``file://`` pages send it.
+    - a non-loopback ``https://`` origin while ``HTTPS_ENABLED`` is false: the proxy and CORS say https
+      but the session cookie would not be marked Secure. Set ``HTTPS_ENABLED=true``.
+    - a non-loopback ``http://`` origin while ``HTTPS_ENABLED`` is true: plaintext origin next to a
+      Secure-only cookie. Use the https origin.
+    """
+    if not allow_credentials:
+        return
+    cleaned = [origin.strip() for origin in origins]
+    if any(origin == "*" for origin in cleaned):
+        raise InsecureConfigError(
+            "CORS_ORIGINS contains '*' while allow_credentials is enabled. "
+            "Set CORS_ORIGINS to the exact https origin(s) users browse to, e.g. https://gantry.example.com."
+        )
+    if any(origin.lower() == "null" for origin in cleaned):
+        raise InsecureConfigError(
+            "CORS_ORIGINS contains 'null' while allow_credentials is enabled. Remove it; list real origins only."
+        )
+    remote = [o for o in cleaned if _origin_host(o) not in LOOPBACK_HOSTS]
+    if not https_enabled and any(o.lower().startswith("https://") for o in remote):
+        raise InsecureConfigError(
+            "CORS_ORIGINS has an https:// origin but HTTPS_ENABLED is not true, so the session cookie "
+            "would not be Secure. Set HTTPS_ENABLED=true."
+        )
+    if https_enabled and any(o.lower().startswith("http://") for o in remote):
+        raise InsecureConfigError(
+            "HTTPS_ENABLED is true but CORS_ORIGINS has a non-loopback http:// origin. "
+            "Use the https:// origin only."
+        )
+
+
+def log_transport_warnings(current: "Settings") -> None:
+    """Warn (never fail) when the bind is not loopback, or is not loopback and not https."""
+    if current.bind_host not in LOOPBACK_HOSTS:
+        logger.warning(
+            "BIND_HOST is not loopback. Gantry should listen on loopback behind a TLS proxy (docs/tls-front.md)."
+        )
+        if not current.https_enabled:
+            logger.warning(
+                "Gantry is bound beyond loopback and HTTPS_ENABLED is false: the session cookie travels "
+                "in plaintext. Put a TLS proxy in front and set HTTPS_ENABLED=true."
+            )
