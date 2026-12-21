@@ -4,7 +4,6 @@ on:
   push:
     branches: [main, develop]
   pull_request:
-    branches: [main, develop]
 
 permissions:
   contents: read
@@ -23,11 +22,14 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           pip install -r backend/requirements.txt
+      - name: Checkout nebulus-atom (real Overlord TaskParser)
+        run: |
+          git clone --depth 1 https://github.com/westailabs/nebulus-atom.git /tmp/nebulus-atom
       - name: Lint with flake8
         run: flake8 backend
       - name: Test with pytest
         env:
-          PYTHONPATH: .
+          PYTHONPATH: .:/tmp/nebulus-atom
         run: pytest backend/tests -v --tb=short
 
   frontend:

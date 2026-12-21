@@ -10,8 +10,11 @@ and permission-override forms are rejected with case-insensitive matching and
 """
 from __future__ import annotations
 
+import os
 import re
+import unicodedata
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Literal, Sequence
 
 CliName = Literal["copilot", "grok"]
@@ -35,6 +38,7 @@ GROK_BYPASS_FLAGS: tuple[str, ...] = (
 )
 
 # Flags a caller may pass via extra_args (values may follow as separate argv).
+# ``--resume`` is intentionally omitted unless explicitly re-allowlisted later.
 _ALLOWED_EXTRA_FLAGS: frozenset[str] = frozenset(
     {
         "--output-format",
@@ -45,13 +49,22 @@ _ALLOWED_EXTRA_FLAGS: frozenset[str] = frozenset(
         "--model",
         "--workdir",
         "--cwd",
-        "--resume",
         "--sandbox",
         "--worktree",
         "--available-tools",
         "--excluded-tools",
         "--deny-tool",  # redundant with always-added denies; still safe
     }
+)
+
+# Zero-width / invisible chars stripped before value policy checks.
+_ZERO_WIDTH_CHARS = (
+    "\u200b",  # ZERO WIDTH SPACE
+    "\u200c",  # ZERO WIDTH NON-JOINER
+    "\u200d",  # ZERO WIDTH JOINER
+    "\ufeff",  # BOM / ZERO WIDTH NO-BREAK SPACE
+    "\u2060",  # WORD JOINER
+    "\u180e",  # MONGOLIAN VOWEL SEPARATOR
 )
 
 # Values that disable sandboxing when passed to ``--sandbox``.
@@ -154,6 +167,14 @@ def _flag_value_pair(
     return name, None, 1
 
 
+def _normalize_cli_value(value: str) -> str:
+    """NFKC-normalize and strip zero-width characters before policy checks."""
+    text = unicodedata.normalize("NFKC", value)
+    for ch in _ZERO_WIDTH_CHARS:
+        text = text.replace(ch, "")
+    return text
+
+
 def _validate_extra_flag_value(
     name: str,
     value: str | None,
@@ -163,8 +184,9 @@ def _validate_extra_flag_value(
     """Reject dangerous values on allowlisted flags (``=`` or separate argv)."""
     if value is None:
         return
+    normalized_value = _normalize_cli_value(value)
     if name == "--sandbox":
-        if value.strip().lower() in _SANDBOX_DISABLE_VALUES:
+        if normalized_value.strip().lower() in _SANDBOX_DISABLE_VALUES:
             raise CliFlagPolicyError(
                 f"Caller must not disable sandbox via --sandbox={value!r}"
             )
@@ -172,39 +194,56 @@ def _validate_extra_flag_value(
     if name == "--available-tools":
         parts = [
             p.strip().lower().split("(", 1)[0].strip()
-            for p in value.replace(";", ",").split(",")
+            for p in normalized_value.replace(";", ",").split(",")
             if p.strip()
         ]
         for tool in parts:
-            if tool in _FORBIDDEN_AVAILABLE_TOOLS or "shell" in tool:
+            if (
+                tool in ("*", "all")
+                or "*" in tool
+                or "?" in tool
+                or tool in _FORBIDDEN_AVAILABLE_TOOLS
+                or "shell" in tool
+            ):
                 raise CliFlagPolicyError(
-                    f"Caller must not enable write/shell tool {tool!r} "
-                    "via --available-tools"
+                    f"Caller must not enable write/shell/wildcard tool "
+                    f"{tool!r} via --available-tools"
                 )
         return
     if name in ("--workdir", "--cwd"):
-        path = value.strip()
-        normalized = path.replace("\\", "/")
-        parts = [p for p in normalized.split("/") if p not in ("", ".")]
-        if not path or path == "/" or ".." in parts:
+        path = normalized_value.strip()
+        slash_norm = path.replace("\\", "/")
+        parts = [p for p in slash_norm.split("/") if p not in ("", ".")]
+        if (
+            not path
+            or path == "/"
+            or path == "~"
+            or path.startswith("~/")
+            or path.startswith("~\\")
+            or ".." in parts
+        ):
             raise CliFlagPolicyError(
                 f"Caller workdir {value!r} is outside the allowed project mount"
             )
+        expanded = os.path.expanduser(path)
+        resolved = Path(expanded).resolve()
         mounts = sandbox.allowed_mounts if sandbox is not None else ()
-        if mounts:
+        worktree = sandbox.worktree_path if sandbox is not None else None
+        allowed = tuple(mounts) + ((worktree,) if worktree else ())
+        if allowed:
             from backend.services.sandbox_contract import (
                 SandboxEscapeError,
                 assert_path_within_mounts,
             )
 
             try:
-                assert_path_within_mounts(path, mounts)
+                assert_path_within_mounts(resolved, allowed)
             except SandboxEscapeError as exc:
                 raise CliFlagPolicyError(
                     f"Caller workdir {value!r} is outside the allowed "
                     "project mount"
                 ) from exc
-        elif normalized.startswith("/"):
+        elif slash_norm.startswith("/") or resolved.is_absolute():
             # Without declared mounts, refuse absolute paths (e.g. ``/``).
             raise CliFlagPolicyError(
                 f"Caller workdir {value!r} is outside the allowed project mount"
