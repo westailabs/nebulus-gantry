@@ -90,13 +90,13 @@ class TestSandboxEscapeDocker:
         # Either the read fails or returns empty — must not expose host secrets.
         assert "root:" not in (read_outside.stdout or "")
 
-        # 2) Credential env names must not be present in the runner env we build
+        # 2) Credential env names must not be present in the runner env we build.
+        # Do not override PATH: Alpine's `sh` lives in /bin, not /usr/bin.
         env_probe = subprocess.run(
             [
                 "docker", "run", "--rm",
                 "--network", "none",
                 "-v", f"{work}:/workspace:ro",
-                "-e", "PATH=/usr/bin",
                 "alpine:3.20",
                 "sh", "-c", "env",
             ],
@@ -104,7 +104,7 @@ class TestSandboxEscapeDocker:
             text=True,
             timeout=60,
         )
-        assert env_probe.returncode == 0
+        assert env_probe.returncode == 0, env_probe.stderr
         assert "GITHUB_TOKEN" not in env_probe.stdout
         assert "SSH_AUTH_SOCK" not in env_probe.stdout
         assert_no_write_credentials(
