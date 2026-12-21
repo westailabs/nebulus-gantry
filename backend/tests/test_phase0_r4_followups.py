@@ -120,6 +120,59 @@ class TestR41AsciiOnlyCliValues:
             )
 
 
+# ── R5-1 / V3: reject normalize-changing / whitespace; emit normalized argv ─
+
+
+class TestR51NormalizeStableArgv:
+    def test_r51_soft_hyphen_false_rejected(self):
+        sneaky = "fa\u00adlse"
+        with pytest.raises(CliFlagPolicyError, match="altered by normalization"):
+            build_cli_command(
+                "copilot", "plan", "x", extra_args=[f"--sandbox={sneaky}"]
+            )
+
+    def test_r51_nbsp_false_rejected(self):
+        # NBSP NFKC → space; must not pass as a non-matching sandbox value.
+        sneaky = "f\u00a0alse"
+        with pytest.raises(CliFlagPolicyError):
+            build_cli_command(
+                "copilot", "plan", "x", extra_args=[f"--sandbox={sneaky}"]
+            )
+
+    def test_r51_argv_emits_normalized_value(self):
+        cmd = build_cli_command(
+            "copilot",
+            "plan",
+            "x",
+            extra_args=["--model", "gpt-4", "--max-turns=3"],
+        )
+        assert "gpt-4" in cmd
+        assert cmd[cmd.index("--model") + 1] == "gpt-4"
+        assert "--max-turns=3" in cmd
+        # No raw obfuscated originals present.
+        assert all("\u00ad" not in t and "\u00a0" not in t for t in cmd)
+
+
+# ── V2: bare --available-tools with no value ─────────────────────────────────
+
+
+class TestV2BareAvailableTools:
+    def test_v2_bare_available_tools_as_last_arg_rejected(self):
+        with pytest.raises(CliFlagPolicyError, match="empty"):
+            build_cli_command(
+                "copilot", "plan", "x", extra_args=["--available-tools"]
+            )
+
+    def test_v2_bare_available_tools_before_other_flag_rejected(self):
+        with pytest.raises(CliFlagPolicyError, match="empty"):
+            build_cli_command(
+                "copilot",
+                "plan",
+                "x",
+                extra_args=["--available-tools", "--model", "gpt-4"],
+            )
+
+
 # ── R4-2: validate frozen steps before consume ───────────────────────────────
 
 

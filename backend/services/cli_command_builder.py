@@ -195,6 +195,28 @@ def _assert_ascii_only(normalized: str, *, original: str) -> None:
         )
 
 
+def _assert_value_stable_and_no_whitespace(
+    original: str, normalized: str
+) -> None:
+    """Reject values that change under normalize or contain whitespace.
+
+    Soft-hyphen / format chars and NBSP (NFKC → space) must not reach argv
+    as the raw original; callers either fail closed or emit the normalized
+    form only when original already equals normalized.
+    """
+    if any(ch.isspace() for ch in normalized) or any(
+        ch.isspace() for ch in original
+    ):
+        raise CliFlagPolicyError(
+            f"Caller flag value {original!r} contains whitespace"
+        )
+    if normalized != original:
+        raise CliFlagPolicyError(
+            f"Caller flag value {original!r} is altered by normalization "
+            f"(normalized={normalized!r}); refusing obfuscated input"
+        )
+
+
 def _split_tool_list(normalized_value: str) -> list[str]:
     return [
         p.strip().lower().split("(", 1)[0].strip()
@@ -288,38 +310,49 @@ def _validate_extra_flag_value(
     value: str | None,
     *,
     sandbox: SandboxContext | None,
-) -> None:
-    """Reject dangerous values on allowlisted flags (``=`` or separate argv)."""
+) -> str | None:
+    """Reject dangerous values; return the normalized value for argv emit.
+
+    Bare ``--available-tools`` (value ``None``) is treated like empty.
+    """
+    if name == "--available-tools" and value is None:
+        raise CliFlagPolicyError(
+            "Caller must not pass empty --available-tools"
+        )
     if value is None:
-        return
+        return None
     normalized_value = _normalize_cli_value(value)
+    _assert_value_stable_and_no_whitespace(value, normalized_value)
     _assert_ascii_only(normalized_value, original=value)
     if name == "--sandbox":
         if normalized_value.strip().lower() in _SANDBOX_DISABLE_VALUES:
             raise CliFlagPolicyError(
                 f"Caller must not disable sandbox via --sandbox={value!r}"
             )
-        return
+        return normalized_value
     if name == "--available-tools":
         _validate_available_tools_value(normalized_value)
-        return
+        return normalized_value
     if name == "--excluded-tools":
         _validate_excluded_tools_value(normalized_value)
-        return
+        return normalized_value
     if name in ("--workdir", "--cwd"):
         _validate_workdir_value(
             value, normalized_value, sandbox=sandbox
         )
+        return normalized_value
+    return normalized_value
 
 
-def _assert_no_caller_bypass(
+def _sanitize_extra_args(
     extra_args: Sequence[str],
     *,
     sandbox: SandboxContext | None = None,
-) -> None:
-    """Reject bypass flags, unknown extras, and unsafe allowlisted values."""
+) -> list[str]:
+    """Reject bypass/unsafe values; return argv with normalized flag values."""
     i = 0
     args = list(extra_args)
+    sanitized: list[str] = []
     while i < len(args):
         token = args[i].strip()
         if not token:
@@ -342,13 +375,22 @@ def _assert_no_caller_bypass(
                 raise CliFlagPolicyError(
                     f"Caller must not pass approval-bypass value {value!r}"
                 )
-            _validate_extra_flag_value(flag_name, value, sandbox=sandbox)
+            normalized = _validate_extra_flag_value(
+                flag_name, value, sandbox=sandbox
+            )
+            if value is None:
+                sanitized.append(flag_name)
+            elif "=" in token:
+                sanitized.append(f"{flag_name}={normalized}")
+            else:
+                sanitized.extend([flag_name, normalized or ""])
             i += consumed
             continue
         # Bare values only valid as a previous flag's argument — reject orphans.
         raise CliFlagPolicyError(
             f"Unexpected bare argument {token!r} in extra_args"
         )
+    return sanitized
 
 
 def build_cli_command(  # noqa: C901
@@ -366,8 +408,7 @@ def build_cli_command(  # noqa: C901
     if mode not in ("plan", "apply", "autopilot"):
         raise CliFlagPolicyError(f"Unsupported mode: {mode}")
 
-    extra = list(extra_args or ())
-    _assert_no_caller_bypass(extra, sandbox=sandbox)
+    extra = _sanitize_extra_args(list(extra_args or ()), sandbox=sandbox)
 
     exe = binary or cli
     cmd: list[str] = [exe, "-p", prompt]
