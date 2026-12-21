@@ -211,6 +211,53 @@ class OverlordService:
             "requires_approval": plan.requires_approval,
         }
 
+    @staticmethod
+    def _plan_from_frozen_payload(payload: dict[str, Any]) -> DispatchPlan:
+        """Rebuild a DispatchPlan from the frozen preview payload only.
+
+        Execute must never re-parse the task for hashing — gated fields
+        (``active_project``, ``token_budget``) live on the payload and would
+        not match a plan rebuilt from the task string alone.
+        """
+        from nebulus_swarm.overlord.action_scope import ActionScope
+        from nebulus_swarm.overlord.dispatch import DispatchStep
+
+        steps = [
+            DispatchStep(
+                id=str(s["id"]),
+                action=str(s["action"]),
+                project=str(s["project"]),
+                dependencies=list(s.get("dependencies") or []),
+                model_tier=s.get("model_tier"),
+                timeout=int(s.get("timeout") or 300),
+            )
+            for s in (payload.get("steps") or [])
+        ]
+        scope_raw = payload.get("scope") or {}
+        scope = ActionScope(
+            projects=list(scope_raw.get("projects") or []),
+            branches=list(scope_raw.get("branches") or []),
+            destructive=bool(scope_raw.get("destructive", False)),
+            reversible=bool(scope_raw.get("reversible", True)),
+            affects_remote=bool(scope_raw.get("affects_remote", False)),
+            estimated_impact=str(scope_raw.get("estimated_impact") or "low"),
+        )
+        return DispatchPlan(
+            task=str(payload["task"]),
+            steps=steps,
+            scope=scope,
+            estimated_duration=int(payload.get("estimated_duration") or 0),
+            requires_approval=bool(payload.get("requires_approval", False)),
+        )
+
+    @staticmethod
+    def _project_from_plan(plan: DispatchPlan) -> str | None:
+        """First scoped project from a parsed plan (UI/proposal freeze source)."""
+        projects = getattr(getattr(plan, "scope", None), "projects", None) or []
+        if not projects:
+            return None
+        return str(projects[0])
+
     def create_dispatch_preview(
         self,
         task: str,
@@ -225,11 +272,16 @@ class OverlordService:
 
         ``active_project`` and ``token_budget`` are part of the frozen payload
         (and therefore the content hash). Execute uses only these values.
+        When the caller omits ``active_project`` (UI / proposal create), the
+        parsed plan's first scoped project is frozen so chat governance can
+        resolve the project.
         """
         from backend.services.preview_store import get_preview_store
 
         plan = self._task_parser.parse(task)
         payload = self._plan_to_dict(plan)
+        if active_project is None:
+            active_project = self._project_from_plan(plan)
         payload["active_project"] = active_project
         payload["token_budget"] = (
             50000 if token_budget is None else int(token_budget)
@@ -314,11 +366,7 @@ class OverlordService:
         content_hash: str | None = None,
     ) -> dict[str, Any]:
         """Apply a frozen dispatch preview (must be approved; hash must match)."""
-        from backend.services.preview_store import (
-            PreviewHashMismatch,
-            content_hash as hash_payload,
-            get_preview_store,
-        )
+        from backend.services.preview_store import get_preview_store
 
         preview = get_preview_store().consume(
             preview_id,
@@ -327,15 +375,10 @@ class OverlordService:
             expected_action_type="overlord.dispatch",
             expected_hash=content_hash,
         )
-        # Rebuild from the *frozen* task string only. Live proposal/task text
-        # is never consulted. If the parser output drifts from the frozen
-        # plan dict, refuse rather than apply a different payload.
-        plan = self._task_parser.parse(preview.payload["task"])
-        rebuilt = self._plan_to_dict(plan)
-        if hash_payload(rebuilt) != preview.content_hash:
-            raise PreviewHashMismatch(
-                "Parser output no longer matches the frozen preview payload"
-            )
+        # Execute the frozen payload only — never re-parse the task for a
+        # secondary hash. Consume already verified content_hash against the
+        # stored payload (including active_project / token_budget).
+        plan = self._plan_from_frozen_payload(preview.payload)
         result = self._dispatch.execute(plan, auto_approve=True)
         return {
             "status": result.status,
