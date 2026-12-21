@@ -221,6 +221,14 @@ class TestLegacyComposeMoved:
         assert not (REPO_ROOT / "docker-compose.legacy-host.yml").exists()
         assert (REPO_ROOT / "deploy" / "legacy" / "docker-compose.host.yml").is_file()
         assert (REPO_ROOT / "deploy" / "legacy" / "README.md").is_file()
+        for path in (
+            REPO_ROOT / "AGENTS.md",
+            REPO_ROOT / "README.md",
+            REPO_ROOT / "docs" / "AI_INSIGHTS.md",
+        ):
+            text = path.read_text()
+            assert "docker-compose.legacy-host.yml" not in text
+            assert "deploy/legacy/docker-compose.host.yml" in text
 
 
 class TestPhase0GatesN4Label:

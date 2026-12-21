@@ -1,6 +1,6 @@
 # LEGACY (pre-Phase 1A): host-network dev stack with the Docker socket mounted.
 # Kept for reference only; it is NOT the supported path. Use docker-compose.yml.
-#   docker compose -f docker-compose.legacy-host.yml up --build
+#   docker compose -f deploy/legacy/docker-compose.host.yml up --build
 services:
   backend:
     build: ./backend

@@ -33,7 +33,7 @@ bin/gantry test-frontend
 bin/gantry validate     # pre-commit run --all-files
 ```
 
-Phase 1A compose publishes **only** `gantry-web` at <http://127.0.0.1:3002> (override with `GANTRY_HOST_PORT` / `GANTRY_HOST_BIND`). The API, runner and apply services stay on the internal bridge network; the web container proxies `/api/` and `/health`. There is no host networking and no Docker socket mount. Optional LLM: `docker compose --profile ollama up` or `NEBULUS_LLM_URL=http://host.docker.internal:11434`. See `docs/local-testing.md`. The Vite dev server uses 5173 if you run `npm run dev` outside Docker. Legacy host-network compose is `docker-compose.legacy-host.yml` (reference only).
+Phase 1A compose publishes **only** `gantry-web` at <http://127.0.0.1:3002> (override with `GANTRY_HOST_PORT` / `GANTRY_HOST_BIND`). The API, runner and apply services stay on the internal bridge network (`gantry-internal` is `internal: true`); the web container proxies `/api/` and `/health`. There is no host networking and no Docker socket mount. Optional LLM: `docker compose --profile ollama up`. Host Ollama / `host.docker.internal` needs the opt-in `docker-compose.egress.yml`. See `docs/local-testing.md`. The Vite dev server uses 5173 if you run `npm run dev` outside Docker. Legacy host-network compose is `deploy/legacy/docker-compose.host.yml` (reference only).
 
 Do not use `bin/gantry promote` — it points at a playbook path that is not in this tree.
 

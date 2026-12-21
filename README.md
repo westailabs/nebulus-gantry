@@ -99,8 +99,9 @@ bin/gantry start --ollama       # also start the bundled Ollama (profile "ollama
 - 🔧 The API, runner and apply services run on an internal Docker network and are not published. The API is reachable through the web proxy under `/api/`.
 
 The stack uses no host networking and no Docker socket. To use an Ollama already running on the host, set
-`NEBULUS_LLM_URL=http://host.docker.internal:11434` in `.env`. The previous host-network stack is kept for
-reference in `docker-compose.legacy-host.yml`.
+`NEBULUS_LLM_URL=http://host.docker.internal:11434` and start with
+`docker compose -f docker-compose.yml -f docker-compose.egress.yml up` (egress is off by default).
+The previous host-network stack is kept for reference in `deploy/legacy/docker-compose.host.yml`.
 
 ### 3. Create Admin User
 
