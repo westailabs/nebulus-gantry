@@ -43,10 +43,23 @@ from backend.services.preview_store import (  # noqa: E402
 )
 
 
-nebulus_swarm = pytest.importorskip(
-    "nebulus_swarm.overlord.task_parser",
-    reason="nebulus-atom required for unmocked Overlord parser tests",
-)
+def _require_nebulus_atom() -> None:
+    """Skip only real-parser tests locally; fail hard in CI if atom missing."""
+    import importlib
+
+    try:
+        importlib.import_module("nebulus_swarm.overlord.task_parser")
+    except ImportError:
+        if os.environ.get("REQUIRE_NEBULUS_ATOM") or os.environ.get(
+            "GITHUB_ACTIONS"
+        ):
+            pytest.fail(
+                "nebulus-atom required in CI for unmocked Overlord parser tests "
+                "(REQUIRE_NEBULUS_ATOM / GITHUB_ACTIONS set)"
+            )
+        pytest.skip(
+            "nebulus-atom not importable; skipping unmocked Overlord parser test"
+        )
 
 
 @pytest.fixture(autouse=True)
@@ -58,6 +71,7 @@ def _reset_previews():
 
 def _real_parser_service(tmp_path: Path):
     """OverlordService wired with the real nebulus_swarm TaskParser (no mock)."""
+    _require_nebulus_atom()
     from nebulus_swarm.overlord.dispatch import DispatchResult
     from nebulus_swarm.overlord.graph import DependencyGraph
     from nebulus_swarm.overlord.proposal_manager import (

@@ -212,15 +212,54 @@ class OverlordService:
         }
 
     @staticmethod
+    def _validate_frozen_dispatch_payload(payload: dict[str, Any]) -> None:
+        """Reject malformed frozen steps/scope before consume (no KeyError).
+
+        Raises :class:`PreviewError` so routers map to HTTP 400 and the
+        preview stays unconsumed.
+        """
+        from backend.services.preview_store import PreviewError
+
+        if not isinstance(payload, dict):
+            raise PreviewError("Frozen dispatch payload must be an object")
+        if not payload.get("task"):
+            raise PreviewError("Frozen dispatch payload missing task")
+        steps = payload.get("steps")
+        if steps is None:
+            raise PreviewError("Frozen dispatch payload missing steps")
+        if not isinstance(steps, list):
+            raise PreviewError("Frozen dispatch payload steps must be a list")
+        required = ("id", "action", "project")
+        for i, step in enumerate(steps):
+            if not isinstance(step, dict):
+                raise PreviewError(
+                    f"Frozen dispatch step[{i}] must be an object"
+                )
+            missing = [k for k in required if k not in step or step[k] in (None, "")]
+            if missing:
+                raise PreviewError(
+                    f"Frozen dispatch step[{i}] missing required fields: "
+                    + ", ".join(missing)
+                )
+        scope = payload.get("scope")
+        if scope is not None and not isinstance(scope, dict):
+            raise PreviewError("Frozen dispatch payload scope must be an object")
+
+    @staticmethod
     def _plan_from_frozen_payload(payload: dict[str, Any]) -> DispatchPlan:
         """Rebuild a DispatchPlan from the frozen preview payload only.
 
         Execute must never re-parse the task for hashing — gated fields
         (``active_project``, ``token_budget``) live on the payload and would
         not match a plan rebuilt from the task string alone.
+
+        Callers must run :meth:`_validate_frozen_dispatch_payload` first so
+        malformed steps fail before the preview is consumed.
         """
         from nebulus_swarm.overlord.action_scope import ActionScope
         from nebulus_swarm.overlord.dispatch import DispatchStep
+
+        OverlordService._validate_frozen_dispatch_payload(payload)
 
         steps = [
             DispatchStep(
@@ -368,7 +407,13 @@ class OverlordService:
         """Apply a frozen dispatch preview (must be approved; hash must match)."""
         from backend.services.preview_store import get_preview_store
 
-        preview = get_preview_store().consume(
+        store = get_preview_store()
+        # Validate structure *before* consume so a bad step fails closed
+        # without burning the approved preview (HTTP 400 via PreviewError).
+        pending = store.get(preview_id)
+        self._validate_frozen_dispatch_payload(pending.payload)
+
+        preview = store.consume(
             preview_id,
             actor_id=actor_id,
             actor_role=actor_role,

@@ -22,14 +22,23 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           pip install -r backend/requirements.txt
+      # Pin nebulus-atom so Overlord real-parser tests stay reproducible.
+      # To bump: update NEBULUS_ATOM_SHA to a newer westailabs/nebulus-atom commit,
+      # then verify backend/tests/test_phase0_r3_followup.py still passes.
       - name: Checkout nebulus-atom (real Overlord TaskParser)
+        env:
+          NEBULUS_ATOM_SHA: 08c29f07afaef3bdf1dffd8ac1c1a3e00a6ff34e
         run: |
-          git clone --depth 1 https://github.com/westailabs/nebulus-atom.git /tmp/nebulus-atom
+          git clone https://github.com/westailabs/nebulus-atom.git /tmp/nebulus-atom
+          git -C /tmp/nebulus-atom checkout --detach "$NEBULUS_ATOM_SHA"
+          test -f /tmp/nebulus-atom/nebulus_swarm/overlord/task_parser.py
       - name: Lint with flake8
         run: flake8 backend
       - name: Test with pytest
         env:
           PYTHONPATH: .:/tmp/nebulus-atom
+          # Fail (do not skip) real-parser tests when atom is missing in CI.
+          REQUIRE_NEBULUS_ATOM: "1"
         run: pytest backend/tests -v --tb=short
 
   frontend:

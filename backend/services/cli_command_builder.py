@@ -57,7 +57,8 @@ _ALLOWED_EXTRA_FLAGS: frozenset[str] = frozenset(
     }
 )
 
-# Zero-width / invisible chars stripped before value policy checks.
+# Explicit zero-width / soft-hyphen / bidi marks stripped before ASCII checks.
+# Remaining Cf/Cc characters are also stripped via unicodedata.category.
 _ZERO_WIDTH_CHARS = (
     "\u200b",  # ZERO WIDTH SPACE
     "\u200c",  # ZERO WIDTH NON-JOINER
@@ -65,6 +66,9 @@ _ZERO_WIDTH_CHARS = (
     "\ufeff",  # BOM / ZERO WIDTH NO-BREAK SPACE
     "\u2060",  # WORD JOINER
     "\u180e",  # MONGOLIAN VOWEL SEPARATOR
+    "\u200e",  # LEFT-TO-RIGHT MARK (LRM)
+    "\u200f",  # RIGHT-TO-LEFT MARK (RLM)
+    "\u00ad",  # SOFT HYPHEN
 )
 
 # Values that disable sandboxing when passed to ``--sandbox``.
@@ -168,11 +172,137 @@ def _flag_value_pair(
 
 
 def _normalize_cli_value(value: str) -> str:
-    """NFKC-normalize and strip zero-width characters before policy checks."""
+    """NFKC-normalize and strip zero-width / format / control chars."""
     text = unicodedata.normalize("NFKC", value)
     for ch in _ZERO_WIDTH_CHARS:
         text = text.replace(ch, "")
-    return text
+    cleaned: list[str] = []
+    for ch in text:
+        if ch in _ZERO_WIDTH_CHARS:
+            continue
+        if unicodedata.category(ch) in ("Cf", "Cc"):
+            continue
+        cleaned.append(ch)
+    return "".join(cleaned)
+
+
+def _assert_ascii_only(normalized: str, *, original: str) -> None:
+    """After normalize+strip, values must be ASCII-only (catch lookalikes)."""
+    if any(ord(ch) > 127 for ch in normalized):
+        raise CliFlagPolicyError(
+            f"Caller flag value {original!r} contains non-ASCII characters "
+            "after normalization"
+        )
+
+
+def _assert_value_stable_and_no_whitespace(
+    original: str, normalized: str
+) -> None:
+    """Reject values that change under normalize or contain whitespace.
+
+    Soft-hyphen / format chars and NBSP (NFKC → space) must not reach argv
+    as the raw original; callers either fail closed or emit the normalized
+    form only when original already equals normalized.
+    """
+    if any(ch.isspace() for ch in normalized) or any(
+        ch.isspace() for ch in original
+    ):
+        raise CliFlagPolicyError(
+            f"Caller flag value {original!r} contains whitespace"
+        )
+    if normalized != original:
+        raise CliFlagPolicyError(
+            f"Caller flag value {original!r} is altered by normalization "
+            f"(normalized={normalized!r}); refusing obfuscated input"
+        )
+
+
+def _split_tool_list(normalized_value: str) -> list[str]:
+    return [
+        p.strip().lower().split("(", 1)[0].strip()
+        for p in normalized_value.replace(";", ",").split(",")
+        if p.strip()
+    ]
+
+
+def _tool_list_has_wildcard(tool: str) -> bool:
+    return tool in ("*", "all") or "*" in tool or "?" in tool
+
+
+def _validate_available_tools_value(normalized_value: str) -> None:
+    if not normalized_value.strip():
+        raise CliFlagPolicyError(
+            "Caller must not pass empty --available-tools"
+        )
+    parts = _split_tool_list(normalized_value)
+    if not parts:
+        raise CliFlagPolicyError(
+            "Caller must not pass empty --available-tools"
+        )
+    for tool in parts:
+        if (
+            _tool_list_has_wildcard(tool)
+            or tool in _FORBIDDEN_AVAILABLE_TOOLS
+            or "shell" in tool
+        ):
+            raise CliFlagPolicyError(
+                f"Caller must not enable write/shell/wildcard tool "
+                f"{tool!r} via --available-tools"
+            )
+
+
+def _validate_excluded_tools_value(normalized_value: str) -> None:
+    for tool in _split_tool_list(normalized_value):
+        if _tool_list_has_wildcard(tool):
+            raise CliFlagPolicyError(
+                f"Caller must not pass wildcard/all tool {tool!r} "
+                "via --excluded-tools"
+            )
+
+
+def _validate_workdir_value(
+    value: str,
+    normalized_value: str,
+    *,
+    sandbox: SandboxContext | None,
+) -> None:
+    path = normalized_value.strip()
+    slash_norm = path.replace("\\", "/")
+    parts = [p for p in slash_norm.split("/") if p not in ("", ".")]
+    if (
+        not path
+        or path == "/"
+        or path == "~"
+        or path.startswith("~/")
+        or path.startswith("~\\")
+        or ".." in parts
+    ):
+        raise CliFlagPolicyError(
+            f"Caller workdir {value!r} is outside the allowed project mount"
+        )
+    expanded = os.path.expanduser(path)
+    resolved = Path(expanded).resolve()
+    mounts = sandbox.allowed_mounts if sandbox is not None else ()
+    worktree = sandbox.worktree_path if sandbox is not None else None
+    allowed = tuple(mounts) + ((worktree,) if worktree else ())
+    if allowed:
+        from backend.services.sandbox_contract import (
+            SandboxEscapeError,
+            assert_path_within_mounts,
+        )
+
+        try:
+            assert_path_within_mounts(resolved, allowed)
+        except SandboxEscapeError as exc:
+            raise CliFlagPolicyError(
+                f"Caller workdir {value!r} is outside the allowed "
+                "project mount"
+            ) from exc
+    elif slash_norm.startswith("/") or resolved.is_absolute():
+        # Without declared mounts, refuse absolute paths (e.g. ``/``).
+        raise CliFlagPolicyError(
+            f"Caller workdir {value!r} is outside the allowed project mount"
+        )
 
 
 def _validate_extra_flag_value(
@@ -180,84 +310,49 @@ def _validate_extra_flag_value(
     value: str | None,
     *,
     sandbox: SandboxContext | None,
-) -> None:
-    """Reject dangerous values on allowlisted flags (``=`` or separate argv)."""
+) -> str | None:
+    """Reject dangerous values; return the normalized value for argv emit.
+
+    Bare ``--available-tools`` (value ``None``) is treated like empty.
+    """
+    if name == "--available-tools" and value is None:
+        raise CliFlagPolicyError(
+            "Caller must not pass empty --available-tools"
+        )
     if value is None:
-        return
+        return None
     normalized_value = _normalize_cli_value(value)
+    _assert_value_stable_and_no_whitespace(value, normalized_value)
+    _assert_ascii_only(normalized_value, original=value)
     if name == "--sandbox":
         if normalized_value.strip().lower() in _SANDBOX_DISABLE_VALUES:
             raise CliFlagPolicyError(
                 f"Caller must not disable sandbox via --sandbox={value!r}"
             )
-        return
+        return normalized_value
     if name == "--available-tools":
-        parts = [
-            p.strip().lower().split("(", 1)[0].strip()
-            for p in normalized_value.replace(";", ",").split(",")
-            if p.strip()
-        ]
-        for tool in parts:
-            if (
-                tool in ("*", "all")
-                or "*" in tool
-                or "?" in tool
-                or tool in _FORBIDDEN_AVAILABLE_TOOLS
-                or "shell" in tool
-            ):
-                raise CliFlagPolicyError(
-                    f"Caller must not enable write/shell/wildcard tool "
-                    f"{tool!r} via --available-tools"
-                )
-        return
+        _validate_available_tools_value(normalized_value)
+        return normalized_value
+    if name == "--excluded-tools":
+        _validate_excluded_tools_value(normalized_value)
+        return normalized_value
     if name in ("--workdir", "--cwd"):
-        path = normalized_value.strip()
-        slash_norm = path.replace("\\", "/")
-        parts = [p for p in slash_norm.split("/") if p not in ("", ".")]
-        if (
-            not path
-            or path == "/"
-            or path == "~"
-            or path.startswith("~/")
-            or path.startswith("~\\")
-            or ".." in parts
-        ):
-            raise CliFlagPolicyError(
-                f"Caller workdir {value!r} is outside the allowed project mount"
-            )
-        expanded = os.path.expanduser(path)
-        resolved = Path(expanded).resolve()
-        mounts = sandbox.allowed_mounts if sandbox is not None else ()
-        worktree = sandbox.worktree_path if sandbox is not None else None
-        allowed = tuple(mounts) + ((worktree,) if worktree else ())
-        if allowed:
-            from backend.services.sandbox_contract import (
-                SandboxEscapeError,
-                assert_path_within_mounts,
-            )
-
-            try:
-                assert_path_within_mounts(resolved, allowed)
-            except SandboxEscapeError as exc:
-                raise CliFlagPolicyError(
-                    f"Caller workdir {value!r} is outside the allowed "
-                    "project mount"
-                ) from exc
-        elif slash_norm.startswith("/") or resolved.is_absolute():
-            # Without declared mounts, refuse absolute paths (e.g. ``/``).
-            raise CliFlagPolicyError(
-                f"Caller workdir {value!r} is outside the allowed project mount"
-            )
+        _validate_workdir_value(
+            value, normalized_value, sandbox=sandbox
+        )
+        return normalized_value
+    return normalized_value
 
 
-def _assert_no_caller_bypass(
+def _sanitize_extra_args(
     extra_args: Sequence[str],
     *,
     sandbox: SandboxContext | None = None,
-) -> None:
-    """Reject bypass flags, unknown extras, and unsafe allowlisted values."""
+) -> list[str]:
+    """Reject bypass/unsafe values; return argv with normalized flag values."""
     i = 0
     args = list(extra_args)
+    sanitized: list[str] = []
     while i < len(args):
         token = args[i].strip()
         if not token:
@@ -280,13 +375,22 @@ def _assert_no_caller_bypass(
                 raise CliFlagPolicyError(
                     f"Caller must not pass approval-bypass value {value!r}"
                 )
-            _validate_extra_flag_value(flag_name, value, sandbox=sandbox)
+            normalized = _validate_extra_flag_value(
+                flag_name, value, sandbox=sandbox
+            )
+            if value is None:
+                sanitized.append(flag_name)
+            elif "=" in token:
+                sanitized.append(f"{flag_name}={normalized}")
+            else:
+                sanitized.extend([flag_name, normalized or ""])
             i += consumed
             continue
         # Bare values only valid as a previous flag's argument — reject orphans.
         raise CliFlagPolicyError(
             f"Unexpected bare argument {token!r} in extra_args"
         )
+    return sanitized
 
 
 def build_cli_command(  # noqa: C901
@@ -304,8 +408,7 @@ def build_cli_command(  # noqa: C901
     if mode not in ("plan", "apply", "autopilot"):
         raise CliFlagPolicyError(f"Unsupported mode: {mode}")
 
-    extra = list(extra_args or ())
-    _assert_no_caller_bypass(extra, sandbox=sandbox)
+    extra = _sanitize_extra_args(list(extra_args or ()), sandbox=sandbox)
 
     exe = binary or cli
     cmd: list[str] = [exe, "-p", prompt]
