@@ -183,8 +183,10 @@ class TestAuditFailClosed:
     def test_execute_refused_when_audit_fails(self, client, admin_user):
         from backend.routers import overlord as overlord_router
 
-        _auth_client(client, admin_user[1])
-        preview = get_preview_store().create(
+        user, token = admin_user
+        _auth_client(client, token)
+        store = get_preview_store()
+        preview = store.create(
             "overlord.dispatch",
             {
                 "task": "t",
@@ -193,6 +195,11 @@ class TestAuditFailClosed:
                 "estimated_duration": 0,
                 "requires_approval": False,
             },
+            created_by=user.id,
+            created_by_role=user.role,
+        )
+        store.approve(
+            preview.preview_id, actor_id=user.id, actor_role=user.role
         )
         svc = MagicMock()
         app.dependency_overrides[overlord_router._get_service] = lambda: svc
@@ -203,7 +210,10 @@ class TestAuditFailClosed:
             ):
                 resp = client.post(
                     "/api/overlord/dispatch/execute",
-                    json={"preview_id": preview.preview_id},
+                    json={
+                        "preview_id": preview.preview_id,
+                        "content_hash": preview.content_hash,
+                    },
                 )
         finally:
             app.dependency_overrides.pop(overlord_router._get_service, None)
@@ -255,19 +265,32 @@ class TestNoMemoryGraphSideEffects:
 class TestPreviewHashBinding:
     def test_hash_mismatch_on_execute(self, client, admin_user):
         from backend.routers import overlord as overlord_router
-        from backend.services.preview_store import PreviewHashMismatch
 
-        _auth_client(client, admin_user[1])
-        svc = MagicMock()
-        svc.execute_preview.side_effect = PreviewHashMismatch(
-            "Preview content hash mismatch"
+        user, token = admin_user
+        _auth_client(client, token)
+        store = get_preview_store()
+        preview = store.create(
+            "overlord.dispatch",
+            {
+                "task": "t",
+                "steps": [],
+                "scope": {},
+                "estimated_duration": 0,
+                "requires_approval": False,
+            },
+            created_by=user.id,
+            created_by_role=user.role,
         )
+        store.approve(
+            preview.preview_id, actor_id=user.id, actor_role=user.role
+        )
+        svc = MagicMock()
         app.dependency_overrides[overlord_router._get_service] = lambda: svc
         try:
             resp = client.post(
                 "/api/overlord/dispatch/execute",
                 json={
-                    "preview_id": "any-id",
+                    "preview_id": preview.preview_id,
                     "content_hash": "0" * 64,
                 },
             )
@@ -275,3 +298,4 @@ class TestPreviewHashBinding:
             app.dependency_overrides.pop(overlord_router._get_service, None)
         assert resp.status_code == 400
         assert "hash" in resp.json()["detail"].lower()
+        svc.execute_preview.assert_not_called()

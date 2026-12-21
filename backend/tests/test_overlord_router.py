@@ -486,16 +486,46 @@ class TestDispatchEndpoints:
         assert response.status_code == 400
 
     def test_execute_task(self, client, admin_user, mock_service):
-        _, token = admin_user
+        from backend.services.preview_store import get_preview_store, reset_preview_store
+
+        user, token = admin_user
+        reset_preview_store()
+        store = get_preview_store()
+        preview = store.create(
+            "overlord.dispatch",
+            {
+                "task": "run tests in core",
+                "steps": [],
+                "scope": {},
+                "estimated_duration": 0,
+                "requires_approval": False,
+            },
+            created_by=user.id,
+            created_by_role=user.role,
+        )
+        store.approve(
+            preview.preview_id, actor_id=user.id, actor_role=user.role
+        )
+        mock_service.execute_preview.return_value = {
+            "status": "success",
+            "steps": [],
+            "reason": "",
+            "preview_id": preview.preview_id,
+            "content_hash": preview.content_hash,
+        }
         response = client.post(
             "/api/overlord/dispatch/execute",
-            json={"preview_id": "prev-1", "content_hash": "abc"},
+            json={
+                "preview_id": preview.preview_id,
+                "content_hash": preview.content_hash,
+            },
             cookies={"session_token": token},
         )
         assert response.status_code == 200
         data = response.json()
         assert data["status"] == "success"
         mock_service.execute_preview.assert_called_once()
+        reset_preview_store()
 
     def test_list_proposals(self, client, admin_user, mock_service):
         _, token = admin_user

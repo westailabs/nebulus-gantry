@@ -511,10 +511,49 @@ export const overlordApi = {
       action_type: string;
       payload: Record<string, unknown>;
       expires_at: string;
+      state?: string;
+      created_by?: number | null;
       plan?: OverlordPlan;
     }>('/api/overlord/dispatch/preview', {
       method: 'POST',
       body: JSON.stringify({ task }),
+    }),
+
+  approvePreview: (previewId: string, contentHash?: string) =>
+    fetchApi<{
+      preview_id: string;
+      content_hash: string;
+      state: string;
+      action_type: string;
+      payload: Record<string, unknown>;
+      expires_at: string;
+    }>(`/api/overlord/previews/${encodeURIComponent(previewId)}/approve`, {
+      method: 'POST',
+      body: JSON.stringify({
+        ...(contentHash ? { content_hash: contentHash } : {}),
+      }),
+    }),
+
+  createHaltPreview: (reason = 'halt') =>
+    fetchApi<{
+      preview_id: string;
+      content_hash: string;
+      action_type: string;
+      payload: Record<string, unknown>;
+      expires_at: string;
+      state?: string;
+    }>('/api/overlord/halt/preview', {
+      method: 'POST',
+      body: JSON.stringify({ reason }),
+    }),
+
+  haltWithPreview: (previewId: string, contentHash?: string) =>
+    fetchApi<Record<string, unknown>>('/api/overlord/halt', {
+      method: 'POST',
+      body: JSON.stringify({
+        preview_id: previewId,
+        ...(contentHash ? { content_hash: contentHash } : {}),
+      }),
     }),
 
   executeTask: (previewId: string, contentHash?: string) =>

@@ -128,6 +128,7 @@ def _mock_service() -> MagicMock:
         "tasks_cancelled": 2,
         "daemon_stopped": False,
     }
+    svc.execute_halt_preview.return_value = svc.halt_all.return_value
 
     return svc
 
@@ -227,24 +228,48 @@ class TestActiveDispatchesEndpoint:
 # ── Halt Endpoint Tests ──────────────────────────────────────────────────
 
 
+def _approved_halt_preview(admin_user):
+    from backend.services.preview_store import get_preview_store, reset_preview_store
+
+    reset_preview_store()
+    user, _ = admin_user
+    store = get_preview_store()
+    preview = store.create(
+        "overlord.halt",
+        {"command": "halt", "reason": "halt"},
+        created_by=user.id,
+        created_by_role=user.role,
+    )
+    store.approve(preview.preview_id, actor_id=user.id, actor_role=user.role)
+    return preview
+
+
 class TestHaltEndpoint:
-    def test_halt_returns_result(self, admin_client):
+    def test_halt_returns_result(self, admin_client, admin_user):
+        preview = _approved_halt_preview(admin_user)
         mock_svc = _mock_service()
         with patch(
             "backend.routers.overlord.get_overlord_service",
             return_value=mock_svc,
         ):
-            resp = admin_client.post("/api/overlord/halt")
+            resp = admin_client.post(
+                "/api/overlord/halt",
+                json={
+                    "preview_id": preview.preview_id,
+                    "content_hash": preview.content_hash,
+                },
+            )
 
         assert resp.status_code == 200
         data = resp.json()
         assert data["tasks_cancelled"] == 2
         assert "Halted" in data["message"]
-        mock_svc.halt_all.assert_called_once()
+        mock_svc.execute_halt_preview.assert_called_once()
 
-    def test_halt_with_nothing_running(self, admin_client):
+    def test_halt_with_nothing_running(self, admin_client, admin_user):
+        preview = _approved_halt_preview(admin_user)
         mock_svc = _mock_service()
-        mock_svc.halt_all.return_value = {
+        mock_svc.execute_halt_preview.return_value = {
             "message": "Halted: 0 task(s) cancelled, daemon not running",
             "tasks_cancelled": 0,
             "daemon_stopped": False,
@@ -253,12 +278,21 @@ class TestHaltEndpoint:
             "backend.routers.overlord.get_overlord_service",
             return_value=mock_svc,
         ):
-            resp = admin_client.post("/api/overlord/halt")
+            resp = admin_client.post(
+                "/api/overlord/halt",
+                json={
+                    "preview_id": preview.preview_id,
+                    "content_hash": preview.content_hash,
+                },
+            )
 
         assert resp.status_code == 200
         data = resp.json()
         assert data["tasks_cancelled"] == 0
 
     def test_halt_requires_admin(self, client):
-        resp = client.post("/api/overlord/halt")
+        resp = client.post(
+            "/api/overlord/halt",
+            json={"preview_id": "x"},
+        )
         assert resp.status_code in (401, 403)

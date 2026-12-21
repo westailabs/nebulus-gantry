@@ -14,10 +14,12 @@ from backend.dependencies import get_db
 from backend.routers.admin import require_admin
 from backend.schemas.overlord import (
     ActiveDispatchListResponse,
+    ApprovePreviewRequest,
     ApproveProposalRequest,
     ApproveProposalResponse,
     BudgetResponse,
     CreateDispatchPreviewRequest,
+    CreateHaltPreviewRequest,
     CreateMemoryRequest,
     CreateMemoryResponse,
     DashboardResponse,
@@ -29,6 +31,7 @@ from backend.schemas.overlord import (
     DispatchResultSchema,
     ExecuteTaskRequest,
     GraphResponse,
+    HaltRequest,
     MemoryListResponse,
     NotificationStatsSchema,
     ParseTaskRequest,
@@ -43,7 +46,9 @@ from backend.services.preview_store import (
     PreviewError,
     PreviewExpired,
     PreviewHashMismatch,
+    PreviewNotApproved,
     PreviewNotFound,
+    PreviewOwnerMismatch,
 )
 
 logger = logging.getLogger(__name__)
@@ -172,10 +177,86 @@ def create_dispatch_preview(
     """Freeze a dispatch plan (payload + content hash + preview id)."""
     try:
         preview = svc.create_dispatch_preview(
-            body.task, created_by=getattr(admin, "id", None)
+            body.task,
+            created_by=getattr(admin, "id", None),
+            created_by_role=getattr(admin, "role", None),
         )
         AuditService(db).record_required(
             "overlord.preview_create",
+            user=admin,
+            ip_address=client_ip(request),
+            detail={
+                "preview_id": preview["preview_id"],
+                "content_hash": preview["content_hash"],
+                "state": preview.get("state"),
+            },
+        )
+        return preview
+    except AuditWriteError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except (ValueError, KeyError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.post("/previews/{preview_id}/approve", response_model=DispatchPreviewResponse)
+def approve_preview(
+    preview_id: str,
+    body: ApprovePreviewRequest,
+    request: Request,
+    admin=Depends(require_admin),
+    svc: OverlordService = Depends(_get_service),
+    db: DBSession = Depends(get_db),
+):
+    """Explicit approve step: created → approved (required before execute)."""
+    try:
+        preview = svc.approve_preview(
+            preview_id,
+            actor_id=getattr(admin, "id", None),
+            actor_role=getattr(admin, "role", None),
+            content_hash=body.content_hash,
+        )
+        AuditService(db).record_required(
+            "overlord.preview_approve",
+            user=admin,
+            ip_address=client_ip(request),
+            detail={
+                "preview_id": preview_id,
+                "content_hash": preview.get("content_hash"),
+                "state": preview.get("state"),
+            },
+        )
+        return preview
+    except AuditWriteError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except PreviewNotFound as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except PreviewExpired as exc:
+        raise HTTPException(status_code=410, detail=str(exc)) from exc
+    except PreviewAlreadyApplied as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except PreviewOwnerMismatch as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except (PreviewHashMismatch, PreviewError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.post("/halt/preview", response_model=DispatchPreviewResponse)
+def create_halt_preview(
+    body: CreateHaltPreviewRequest,
+    request: Request,
+    admin=Depends(require_admin),
+    svc: OverlordService = Depends(_get_service),
+    db: DBSession = Depends(get_db),
+):
+    """Mint an overlord.halt preview so chat/admin halt can share one flow."""
+    try:
+        preview = svc.create_halt_preview(
+            created_by=getattr(admin, "id", None),
+            created_by_role=getattr(admin, "role", None),
+            reason=body.reason,
+        )
+        AuditService(db).record_required(
+            "overlord.halt_preview_create",
             user=admin,
             ip_address=client_ip(request),
             detail={
@@ -186,28 +267,49 @@ def create_dispatch_preview(
         return preview
     except AuditWriteError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
-    except (ValueError, KeyError) as exc:
+    except (ValueError, PreviewError) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 @router.post("/dispatch/execute", response_model=DispatchResultSchema)
-def execute_task(
+def execute_task(  # noqa: C901
     body: ExecuteTaskRequest,
     request: Request,
     admin=Depends(require_admin),
     svc: OverlordService = Depends(_get_service),
     db: DBSession = Depends(get_db),
 ):
-    """Apply an approved dispatch preview (exact content-hash match)."""
+    """Apply an approved dispatch preview (validate → audit → consume; fail closed)."""
+    from backend.services.preview_store import get_preview_store
+
     try:
+        # Validate without consuming so a failed audit never runs the action.
+        pending = get_preview_store().get(body.preview_id)
+        if pending.action_type != "overlord.dispatch":
+            raise PreviewError("Preview is not an overlord.dispatch preview")
+        if pending.state != "approved":
+            raise PreviewNotApproved(
+                f"Preview is not approved (state={pending.state})"
+            )
+        if body.content_hash and body.content_hash != pending.content_hash:
+            raise PreviewHashMismatch("Preview content hash mismatch")
+        if pending.created_by is not None and pending.created_by != getattr(admin, "id", None):
+            if getattr(admin, "role", None) != "admin":
+                raise PreviewOwnerMismatch(
+                    "Preview may only be consumed by its creator or an admin"
+                )
+
         AuditService(db).record_required(
             "overlord.execute",
             user=admin,
             ip_address=client_ip(request),
-            detail={"preview_id": body.preview_id},
+            detail={"preview_id": body.preview_id, "content_hash": body.content_hash},
         )
         return svc.execute_preview(
-            body.preview_id, content_hash=body.content_hash
+            body.preview_id,
+            actor_id=getattr(admin, "id", None),
+            actor_role=getattr(admin, "role", None),
+            content_hash=body.content_hash,
         )
     except AuditWriteError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
@@ -217,6 +319,10 @@ def execute_task(
         raise HTTPException(status_code=410, detail=str(exc)) from exc
     except PreviewAlreadyApplied as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except PreviewNotApproved as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except PreviewOwnerMismatch as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
     except (PreviewHashMismatch, PreviewError, ValueError, KeyError, PermissionError) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -245,7 +351,9 @@ def create_proposal_preview(
     """Freeze a proposal's current task as a dispatch preview."""
     try:
         preview = svc.create_proposal_preview(
-            proposal_id, created_by=getattr(admin, "id", None)
+            proposal_id,
+            created_by=getattr(admin, "id", None),
+            created_by_role=getattr(admin, "role", None),
         )
         AuditService(db).record_required(
             "overlord.proposal_preview_create",
@@ -289,6 +397,8 @@ def approve_proposal(
         return svc.approve_proposal(
             proposal_id,
             body.preview_id,
+            actor_id=getattr(admin, "id", None),
+            actor_role=getattr(admin, "role", None),
             content_hash=body.content_hash,
         )
     except AuditWriteError as exc:
@@ -301,6 +411,8 @@ def approve_proposal(
         raise HTTPException(status_code=410, detail=str(exc)) from exc
     except PreviewAlreadyApplied as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except (PreviewNotApproved, PreviewOwnerMismatch) as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
     except (PreviewHashMismatch, PreviewError, ValueError) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -345,11 +457,60 @@ def get_detections(
 
 @router.post("/halt")
 def halt_all(
+    body: HaltRequest,
+    request: Request,
     admin=Depends(require_admin),
     svc: OverlordService = Depends(_get_service),
+    db: DBSession = Depends(get_db),
 ):
-    """Emergency stop — cancel all dispatched tasks and stop daemon."""
-    return svc.halt_all()
+    """Emergency stop via an approved overlord.halt preview (same as chat halt).
+
+    Validate → audit → consume/execute (fail closed on audit failure).
+    """
+    from backend.services.preview_store import get_preview_store
+
+    try:
+        pending = get_preview_store().get(body.preview_id)
+        if pending.action_type != "overlord.halt":
+            raise PreviewError("Preview is not an overlord.halt preview")
+        if pending.state != "approved":
+            raise PreviewNotApproved(
+                f"Preview is not approved (state={pending.state})"
+            )
+        if body.content_hash and body.content_hash != pending.content_hash:
+            raise PreviewHashMismatch("Preview content hash mismatch")
+        if pending.created_by is not None and pending.created_by != getattr(
+            admin, "id", None
+        ):
+            if getattr(admin, "role", None) != "admin":
+                raise PreviewOwnerMismatch(
+                    "Preview may only be consumed by its creator or an admin"
+                )
+
+        AuditService(db).record_required(
+            "overlord.halt",
+            user=admin,
+            ip_address=client_ip(request),
+            detail={"preview_id": body.preview_id},
+        )
+        return svc.execute_halt_preview(
+            body.preview_id,
+            actor_id=getattr(admin, "id", None),
+            actor_role=getattr(admin, "role", None),
+            content_hash=body.content_hash,
+        )
+    except AuditWriteError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except PreviewNotFound as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except PreviewExpired as exc:
+        raise HTTPException(status_code=410, detail=str(exc)) from exc
+    except PreviewAlreadyApplied as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except (PreviewNotApproved, PreviewOwnerMismatch) as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except (PreviewHashMismatch, PreviewError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 @router.get("/dispatch/active", response_model=ActiveDispatchListResponse)

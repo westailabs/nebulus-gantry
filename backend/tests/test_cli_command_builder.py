@@ -97,6 +97,51 @@ class TestCliCommandBuilder:
                 extra_args=["--permission-mode", "bypassPermissions"],
             )
 
+    @pytest.mark.parametrize(
+        "flag",
+        [
+            "--allow-all",
+            "--allow-all=*",
+            "--allow-all-tools",
+            "--ALLOW-ALL",
+            "--yolo",
+            "--yolo=*",
+            "--YOLO",
+            "--allow-tool",
+            "--allow-tools",
+            "--always-approve",
+            "--autopilot",
+        ],
+    )
+    def test_bypass_flag_variants_rejected(self, flag):
+        with pytest.raises(CliFlagPolicyError):
+            build_cli_command("copilot", "plan", "x", extra_args=[flag])
+
+    def test_allow_tool_with_value_argv_rejected(self):
+        with pytest.raises(CliFlagPolicyError):
+            build_cli_command(
+                "copilot",
+                "plan",
+                "x",
+                extra_args=["--allow-tool", "Shell"],
+            )
+
+    def test_unknown_extra_flag_rejected_by_allowlist(self):
+        with pytest.raises(CliFlagPolicyError):
+            build_cli_command(
+                "copilot", "plan", "x", extra_args=["--evil-flag"]
+            )
+
+    def test_allowed_extra_flag_passes(self):
+        cmd = build_cli_command(
+            "copilot",
+            "plan",
+            "x",
+            extra_args=["--model", "gpt-4.1"],
+        )
+        assert "--model" in cmd
+        assert "gpt-4.1" in cmd
+
     def test_grok_bypass_flag_constants(self):
         assert "--always-approve" in GROK_BYPASS_FLAGS
         assert "bypassPermissions" in GROK_BYPASS_FLAGS

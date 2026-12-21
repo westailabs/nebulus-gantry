@@ -216,9 +216,10 @@ class OverlordService:
         task: str,
         *,
         created_by: int | None = None,
+        created_by_role: str | None = None,
         proposal_id: str | None = None,
     ) -> dict[str, Any]:
-        """Parse once and freeze the plan as an action preview."""
+        """Parse once and freeze the plan as an action preview (state=created)."""
         from backend.services.preview_store import get_preview_store
 
         plan = self._task_parser.parse(task)
@@ -230,6 +231,7 @@ class OverlordService:
             "overlord.dispatch",
             payload,
             created_by=created_by,
+            created_by_role=created_by_role,
             metadata=meta,
         )
         return {
@@ -238,16 +240,66 @@ class OverlordService:
             "action_type": preview.action_type,
             "payload": preview.payload,
             "expires_at": preview.expires_at.isoformat(),
+            "state": preview.state,
+            "created_by": preview.created_by,
             "plan": payload,
         }
+
+    def create_halt_preview(
+        self,
+        *,
+        created_by: int | None = None,
+        created_by_role: str | None = None,
+        reason: str = "halt",
+    ) -> dict[str, Any]:
+        """Freeze a halt command as an action preview (state=created)."""
+        from backend.services.preview_store import get_preview_store
+
+        payload = {"command": "halt", "reason": reason}
+        preview = get_preview_store().create(
+            "overlord.halt",
+            payload,
+            created_by=created_by,
+            created_by_role=created_by_role,
+        )
+        return {
+            "preview_id": preview.preview_id,
+            "content_hash": preview.content_hash,
+            "action_type": preview.action_type,
+            "payload": preview.payload,
+            "expires_at": preview.expires_at.isoformat(),
+            "state": preview.state,
+            "created_by": preview.created_by,
+        }
+
+    def approve_preview(
+        self,
+        preview_id: str,
+        *,
+        actor_id: int | None,
+        actor_role: str | None = None,
+        content_hash: str | None = None,
+    ) -> dict[str, Any]:
+        """Explicit approve step: created → approved."""
+        from backend.services.preview_store import get_preview_store
+
+        preview = get_preview_store().approve(
+            preview_id,
+            actor_id=actor_id,
+            actor_role=actor_role,
+            expected_hash=content_hash,
+        )
+        return preview.to_dict()
 
     def execute_preview(
         self,
         preview_id: str,
         *,
+        actor_id: int | None = None,
+        actor_role: str | None = None,
         content_hash: str | None = None,
     ) -> dict[str, Any]:
-        """Apply a frozen dispatch preview (hash must match exactly)."""
+        """Apply a frozen dispatch preview (must be approved; hash must match)."""
         from backend.services.preview_store import (
             PreviewHashMismatch,
             content_hash as hash_payload,
@@ -256,6 +308,8 @@ class OverlordService:
 
         preview = get_preview_store().consume(
             preview_id,
+            actor_id=actor_id,
+            actor_role=actor_role,
             expected_action_type="overlord.dispatch",
             expected_hash=content_hash,
         )
@@ -276,6 +330,26 @@ class OverlordService:
             "preview_id": preview_id,
             "content_hash": preview.content_hash,
         }
+
+    def execute_halt_preview(
+        self,
+        preview_id: str,
+        *,
+        actor_id: int | None = None,
+        actor_role: str | None = None,
+        content_hash: str | None = None,
+    ) -> dict[str, Any]:
+        """Consume an approved halt preview and run halt_all."""
+        from backend.services.preview_store import get_preview_store
+
+        get_preview_store().consume(
+            preview_id,
+            actor_id=actor_id,
+            actor_role=actor_role,
+            expected_action_type="overlord.halt",
+            expected_hash=content_hash,
+        )
+        return self.halt_all()
 
     def execute_task(
         self, task: str, auto_approve: bool = False
@@ -315,7 +389,11 @@ class OverlordService:
         ]
 
     def create_proposal_preview(
-        self, proposal_id: str, *, created_by: int | None = None
+        self,
+        proposal_id: str,
+        *,
+        created_by: int | None = None,
+        created_by_role: str | None = None,
     ) -> dict[str, Any]:
         """Freeze the current proposal task as a dispatch preview."""
         proposal = self._proposal_store.get(proposal_id)
@@ -324,6 +402,7 @@ class OverlordService:
         return self.create_dispatch_preview(
             proposal.task,
             created_by=created_by,
+            created_by_role=created_by_role,
             proposal_id=proposal_id,
         )
 
@@ -332,6 +411,8 @@ class OverlordService:
         proposal_id: str,
         preview_id: str,
         *,
+        actor_id: int | None = None,
+        actor_role: str | None = None,
         content_hash: str | None = None,
     ) -> dict[str, Any]:
         """Approve a proposal by applying its frozen preview (no re-parse of live text)."""
@@ -347,10 +428,24 @@ class OverlordService:
                 "Preview is not bound to this proposal; create a proposal preview first"
             )
 
+        # Explicit preview approve (created → approved) before consume.
+        if stored.state == "created":
+            get_preview_store().approve(
+                preview_id,
+                actor_id=actor_id,
+                actor_role=actor_role,
+                expected_hash=content_hash,
+            )
+
         self._proposal_store.update_state(proposal_id, ProposalState.APPROVED)
 
         try:
-            result = self.execute_preview(preview_id, content_hash=content_hash)
+            result = self.execute_preview(
+                preview_id,
+                actor_id=actor_id,
+                actor_role=actor_role,
+                content_hash=content_hash,
+            )
             self._proposal_store.update_state(
                 proposal_id,
                 ProposalState.COMPLETED if result.get("status") == "success" else ProposalState.FAILED,
@@ -476,11 +571,19 @@ class OverlordService:
         # Transition backlog → active (required before dispatch)
         queue.transition(task_id, "active", changed_by="gantry-chat")
 
-        # Run governance check
+        # Run governance check — missing/None/error fails closed (Phase 0).
         gov_result = self.run_governance_check(request.user_message, project)
-        if not gov_result.get("approved", True):
-            violations = gov_result.get("violations", [])
-            reason = violations[0]["message"] if violations else "Governance rejected"
+        if not isinstance(gov_result, dict) or not gov_result.get("approved"):
+            violations = (
+                gov_result.get("violations", [])
+                if isinstance(gov_result, dict)
+                else []
+            )
+            reason = (
+                violations[0]["message"]
+                if violations
+                else "Governance rejected (missing or failed check)"
+            )
             queue.transition(
                 task_id, "failed", changed_by="gantry-chat",
                 reason=f"Governance: {reason}",

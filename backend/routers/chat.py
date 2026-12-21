@@ -17,7 +17,12 @@ from backend.routers.auth import get_current_user
 from backend.models.audit_event import AuditEvent
 from backend.models.conversation import Conversation
 from backend.models.message import Message
-from backend.services.audit_service import AuditService, client_ip, event_to_dict
+from backend.services.audit_service import (
+    AuditService,
+    AuditWriteError,
+    client_ip,
+    event_to_dict,
+)
 from backend.services.chat_service import ChatService
 from backend.services.document_service import (
     RetrievalError,
@@ -799,15 +804,37 @@ async def dispatch_message(  # noqa: C901
     Falls back to direct LLM if Overlord routing is disabled.
     Every call is audited as ``chat.dispatch`` (outcome recorded in finally).
     """
+    from backend.services.conversation_router import Intent, classify_intent
+
     audit = AuditService(db)
     ip = client_ip(http_request)
+    intent = classify_intent(request.user_message)
+    write_intent = intent in (Intent.DISPATCH_COMMAND, Intent.HALT_COMMAND)
 
     def _audit(outcome: str, error_type: str | None, routed: str, start: float) -> None:
-        audit.record(
+        # Fail closed: audit failure refuses / surfaces as error for gated paths.
+        audit.record_required(
             "chat.dispatch", user=user, query_text=request.user_message, ip_address=ip,
             detail={"outcome": outcome, "error_type": error_type, "route": routed,
+                    "intent": intent,
                     "generation_time_ms": int((time.monotonic() - start) * 1000)},
         )
+
+    if write_intent:
+        try:
+            audit.record_required(
+                "chat.dispatch",
+                user=user,
+                query_text=request.user_message,
+                ip_address=ip,
+                detail={
+                    "phase": "preflight",
+                    "intent": intent,
+                    "preview_id": request.preview_id,
+                },
+            )
+        except AuditWriteError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
 
     if not settings.overlord_routing_enabled:
         # Fallback: route directly to LLM without Overlord
@@ -859,7 +886,7 @@ async def dispatch_message(  # noqa: C901
         start_time = time.monotonic()
         outcome, error_type = "client_aborted", None
         try:
-            async for event in router_svc.route_message(request):
+            async for event in router_svc.route_message(request, actor=user):
                 yield event.to_sse()
             yield "data: [DONE]\n\n"
             outcome = "completed"
@@ -869,6 +896,12 @@ async def dispatch_message(  # noqa: C901
             outcome, error_type = "error", type(e).__name__
             raise
         finally:
-            _audit(outcome, error_type, "overlord", start_time)
+            try:
+                _audit(outcome, error_type, "overlord", start_time)
+            except AuditWriteError:
+                logger.exception("Fail-closed audit write failed after chat.dispatch")
+                if write_intent and outcome == "completed":
+                    # Stream already finished; surface as trailing error event if possible.
+                    pass
 
     return StreamingResponse(generate(), media_type="text/event-stream")

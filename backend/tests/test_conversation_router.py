@@ -253,10 +253,22 @@ class TestConversationRouterHalt:
     @pytest.mark.asyncio
     async def test_halt_command(self):
         """Halt with approved preview should call halt_all and return status."""
+        from types import SimpleNamespace
+
         from backend.services.preview_store import get_preview_store, reset_preview_store
 
         reset_preview_store()
-        preview = get_preview_store().create("overlord.halt", {"command": "halt"})
+        actor = SimpleNamespace(id=1, role="admin")
+        store = get_preview_store()
+        preview = store.create(
+            "overlord.halt",
+            {"command": "halt"},
+            created_by=actor.id,
+            created_by_role=actor.role,
+        )
+        store.approve(
+            preview.preview_id, actor_id=actor.id, actor_role=actor.role
+        )
         router = ConversationRouter()
         request = DispatchRequest(
             user_message="stop everything",
@@ -276,7 +288,7 @@ class TestConversationRouterHalt:
             return_value=mock_svc,
         ):
             events = []
-            async for event in router.route_message(request):
+            async for event in router.route_message(request, actor=actor):
                 events.append(event)
 
         status_events = [e for e in events if e.type == "status"]
@@ -306,16 +318,26 @@ class TestConversationRouterDispatch:
     @pytest.mark.asyncio
     async def test_dispatch_command_runs_governance_and_dispatches(self):
         """Dispatch with preview runs governance then dispatch_from_chat."""
+        from types import SimpleNamespace
+
         from backend.services.preview_store import get_preview_store, reset_preview_store
 
         reset_preview_store()
-        preview = get_preview_store().create(
+        actor = SimpleNamespace(id=1, role="admin")
+        frozen_task = "build auth feature for nebulus-core"
+        store = get_preview_store()
+        preview = store.create(
             "overlord.dispatch",
-            {"task": "build auth feature for nebulus-core"},
+            {"task": frozen_task},
+            created_by=actor.id,
+            created_by_role=actor.role,
+        )
+        store.approve(
+            preview.preview_id, actor_id=actor.id, actor_role=actor.role
         )
         router = ConversationRouter()
         request = DispatchRequest(
-            user_message="build auth feature for nebulus-core",
+            user_message=frozen_task,
             preview_id=preview.preview_id,
             content_hash=preview.content_hash,
         )
@@ -341,11 +363,13 @@ class TestConversationRouterDispatch:
             return_value=mock_svc,
         ):
             events = []
-            async for event in router.route_message(request):
+            async for event in router.route_message(request, actor=actor):
                 events.append(event)
 
-        mock_svc.run_governance_check.assert_called_once()
-        mock_svc.dispatch_from_chat.assert_called_once_with(request)
+        mock_svc.run_governance_check.assert_called_once_with(frozen_task, None)
+        mock_svc.dispatch_from_chat.assert_called_once()
+        dispatched = mock_svc.dispatch_from_chat.call_args[0][0]
+        assert dispatched.user_message == frozen_task
 
         result_events = [e for e in events if e.type == "result"]
         assert len(result_events) >= 1
@@ -354,12 +378,21 @@ class TestConversationRouterDispatch:
     @pytest.mark.asyncio
     async def test_dispatch_governance_rejection(self):
         """When governance rejects, should yield error event and NOT dispatch."""
+        from types import SimpleNamespace
+
         from backend.services.preview_store import get_preview_store, reset_preview_store
 
         reset_preview_store()
-        preview = get_preview_store().create(
+        actor = SimpleNamespace(id=1, role="admin")
+        store = get_preview_store()
+        preview = store.create(
             "overlord.dispatch",
             {"task": "deploy feature to production"},
+            created_by=actor.id,
+            created_by_role=actor.role,
+        )
+        store.approve(
+            preview.preview_id, actor_id=actor.id, actor_role=actor.role
         )
         router = ConversationRouter()
         request = DispatchRequest(
@@ -385,7 +418,7 @@ class TestConversationRouterDispatch:
             return_value=mock_svc,
         ):
             events = []
-            async for event in router.route_message(request):
+            async for event in router.route_message(request, actor=actor):
                 events.append(event)
 
         error_events = [e for e in events if e.type == "error"]

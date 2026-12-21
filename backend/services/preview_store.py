@@ -1,8 +1,8 @@
 """Frozen action-preview store for Phase 0 write gates.
 
-Every mutating tool path must create a preview (payload + SHA-256 content
-hash + preview id) before apply. Apply consumes the preview by id and
-refuses expired, reused, or hash-mismatched payloads.
+Lifecycle: ``created`` → ``approved`` → ``consumed``.
+Execute/consume requires ``approved``. Ownership is bound at create time;
+consume requires the same user, or an admin approver role.
 """
 from __future__ import annotations
 
@@ -12,9 +12,16 @@ import threading
 import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
-from typing import Any
+from typing import Any, Literal
 
 DEFAULT_PREVIEW_TTL_SECONDS = 3600
+
+PreviewState = Literal["created", "approved", "consumed"]
+ActorRole = Literal["admin", "user"]
+
+STATE_CREATED: PreviewState = "created"
+STATE_APPROVED: PreviewState = "approved"
+STATE_CONSUMED: PreviewState = "consumed"
 
 
 def utcnow() -> datetime:
@@ -44,11 +51,35 @@ class PreviewExpired(PreviewError):
 
 
 class PreviewAlreadyApplied(PreviewError):
-    pass
+    """Preview was already consumed."""
 
 
 class PreviewHashMismatch(PreviewError):
     pass
+
+
+class PreviewNotApproved(PreviewError):
+    """Execute/consume attempted while still in ``created`` state."""
+
+
+class PreviewOwnerMismatch(PreviewError):
+    """Caller is neither the creator nor an admin approver."""
+
+
+def _normalize_role(role: str | None) -> ActorRole:
+    if role == "admin":
+        return "admin"
+    return "user"
+
+
+def _can_act(preview: "ActionPreview", actor_id: int | None, actor_role: str | None) -> bool:
+    """Creator may act; admin may act on any preview."""
+    role = _normalize_role(actor_role)
+    if role == "admin":
+        return True
+    if preview.created_by is None:
+        return False
+    return actor_id is not None and actor_id == preview.created_by
 
 
 @dataclass
@@ -60,12 +91,16 @@ class ActionPreview:
     created_at: datetime
     expires_at: datetime
     created_by: int | None = None
+    created_by_role: ActorRole | None = None
+    state: PreviewState = STATE_CREATED
+    approved_by: int | None = None
+    approved_at: datetime | None = None
     applied_at: datetime | None = None
     metadata: dict[str, Any] = field(default_factory=dict)
 
     @property
     def applied(self) -> bool:
-        return self.applied_at is not None
+        return self.state == STATE_CONSUMED or self.applied_at is not None
 
     def is_expired(self, now: datetime | None = None) -> bool:
         return (now or utcnow()) >= self.expires_at
@@ -79,6 +114,10 @@ class ActionPreview:
             "created_at": self.created_at.isoformat(),
             "expires_at": self.expires_at.isoformat(),
             "created_by": self.created_by,
+            "created_by_role": self.created_by_role,
+            "state": self.state,
+            "approved_by": self.approved_by,
+            "approved_at": self.approved_at.isoformat() if self.approved_at else None,
             "applied_at": self.applied_at.isoformat() if self.applied_at else None,
             "metadata": self.metadata,
         }
@@ -101,6 +140,7 @@ class PreviewStore:
         payload: dict[str, Any],
         *,
         created_by: int | None = None,
+        created_by_role: str | None = None,
         ttl_seconds: int = DEFAULT_PREVIEW_TTL_SECONDS,
         metadata: dict[str, Any] | None = None,
         now: datetime | None = None,
@@ -117,6 +157,8 @@ class PreviewStore:
             created_at=now,
             expires_at=now + timedelta(seconds=ttl_seconds),
             created_by=created_by,
+            created_by_role=_normalize_role(created_by_role) if created_by is not None else None,
+            state=STATE_CREATED,
             metadata=dict(metadata or {}),
         )
         with self._lock:
@@ -130,26 +172,71 @@ class PreviewStore:
             raise PreviewNotFound(f"Preview not found: {preview_id}")
         return preview
 
-    def consume(
+    def approve(
         self,
         preview_id: str,
         *,
-        expected_action_type: str | None = None,
+        actor_id: int | None,
+        actor_role: str | None = None,
         expected_hash: str | None = None,
         now: datetime | None = None,
     ) -> ActionPreview:
-        """Mark a preview applied exactly once; refuse expired/mismatched/reused."""
+        """Transition ``created`` → ``approved``. Idempotent if already approved by same actor."""
         now = now or utcnow()
         with self._lock:
             preview = self._previews.get(preview_id)
             if preview is None:
                 raise PreviewNotFound(f"Preview not found: {preview_id}")
-            if preview.applied:
+            if preview.is_expired(now):
+                raise PreviewExpired(f"Preview expired: {preview_id}")
+            if preview.state == STATE_CONSUMED:
+                raise PreviewAlreadyApplied(f"Preview already applied: {preview_id}")
+            if expected_hash is not None and expected_hash != preview.content_hash:
+                raise PreviewHashMismatch(
+                    f"Preview content hash mismatch: {preview_id}"
+                )
+            if not _can_act(preview, actor_id, actor_role):
+                raise PreviewOwnerMismatch(
+                    "Preview may only be approved by its creator or an admin"
+                )
+            if preview.state == STATE_APPROVED:
+                return preview
+            preview.state = STATE_APPROVED
+            preview.approved_by = actor_id
+            preview.approved_at = now
+            return preview
+
+    def consume(
+        self,
+        preview_id: str,
+        *,
+        actor_id: int | None = None,
+        actor_role: str | None = None,
+        expected_action_type: str | None = None,
+        expected_hash: str | None = None,
+        now: datetime | None = None,
+        require_approved: bool = True,
+    ) -> ActionPreview:
+        """Mark a preview consumed exactly once; refuse expired/mismatched/unowned."""
+        now = now or utcnow()
+        with self._lock:
+            preview = self._previews.get(preview_id)
+            if preview is None:
+                raise PreviewNotFound(f"Preview not found: {preview_id}")
+            if preview.state == STATE_CONSUMED or preview.applied_at is not None:
                 raise PreviewAlreadyApplied(
                     f"Preview already applied: {preview_id}"
                 )
             if preview.is_expired(now):
                 raise PreviewExpired(f"Preview expired: {preview_id}")
+            if require_approved and preview.state != STATE_APPROVED:
+                raise PreviewNotApproved(
+                    f"Preview is not approved (state={preview.state})"
+                )
+            if not _can_act(preview, actor_id, actor_role):
+                raise PreviewOwnerMismatch(
+                    "Preview may only be consumed by its creator or an admin"
+                )
             if expected_action_type and preview.action_type != expected_action_type:
                 raise PreviewHashMismatch(
                     f"Preview action_type mismatch: expected "
@@ -164,6 +251,7 @@ class PreviewStore:
                 raise PreviewHashMismatch(
                     f"Preview content hash mismatch: {preview_id}"
                 )
+            preview.state = STATE_CONSUMED
             preview.applied_at = now
             return preview
 

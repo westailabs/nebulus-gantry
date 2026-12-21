@@ -382,21 +382,23 @@ async def _sse_log_events(
         if not yielded and not stop_event.is_set():
             yield "data: [No service found]\n\n"
     finally:
+        # Nested finally so CancelledError (BaseException on 3.11+) from
+        # ``await watch`` cannot skip lines.close() / release_once().
         stop_event.set()
-        if watch is not None:
-            watch.cancel()
-            try:
-                await watch
-            except Exception:
-                # CancelledError on 3.11+ is a BaseException; also swallow
-                # unexpected watch failures so slot release still runs.
-                pass
-        if lines is not None:
-            try:
-                lines.close()
-            except Exception:
-                pass
-        release_once()
+        try:
+            if watch is not None:
+                watch.cancel()
+                try:
+                    await watch
+                except BaseException:
+                    pass
+        finally:
+            if lines is not None:
+                try:
+                    lines.close()
+                except Exception:
+                    pass
+            release_once()
 
 
 @router.get("/logs/{service_name}")

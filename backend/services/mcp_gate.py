@@ -1,38 +1,43 @@
-"""MCP tool classification and gated execution helpers."""
+"""MCP tool classification — Gantry-owned read allowlist (server-side).
+
+Tool-advertised ``read_only`` / ``mutating`` metadata is **ignored**. Unknown
+tools default to write (require an approved preview).
+"""
 from __future__ import annotations
 
-import re
 from typing import Any
 
-# Tools whose names match these patterns are treated as writes (default deny).
-_WRITE_NAME_RE = re.compile(
-    r"(write|create|update|delete|remove|put|post|patch|mutate|"
-    r"insert|drop|exec|run|apply|set_|add_|send|upload|deploy)",
-    re.IGNORECASE,
-)
-
-# Explicit read allow-list prefixes / names (auth still required).
-_READ_NAME_RE = re.compile(
-    r"^(list_|get_|search_|find_|read_|fetch_|describe_|show_|query_|"
-    r"status_|health|ping)",
-    re.IGNORECASE,
+# Exact tool names Gantry treats as reads. Everything else is a write.
+# Keep this list narrow; prefer adding names deliberately over pattern matching
+# that would classify ``query_cypher`` or ``list_and_purge`` as safe.
+MCP_READ_ALLOWLIST: frozenset[str] = frozenset(
+    {
+        "list_tools",
+        "list_files",
+        "list_projects",
+        "get_file",
+        "get_status",
+        "get_health",
+        "search_docs",
+        "search_files",
+        "find_files",
+        "read_file",
+        "fetch_file",
+        "describe_tool",
+        "show_status",
+        "status",
+        "health",
+        "ping",
+    }
 )
 
 
 def is_write_tool(name: str, meta: dict[str, Any] | None = None) -> bool:
     """Classify an MCP tool as write (True) or read (False).
 
-    Unknown tools default to write (deny without preview). Explicit
-    ``mutating`` / ``read_only`` metadata wins when present.
+    ``meta`` is accepted for call-site compatibility but never trusted.
     """
-    meta = meta or {}
-    if "mutating" in meta:
-        return bool(meta["mutating"])
-    if "read_only" in meta:
-        return not bool(meta["read_only"])
-    if _READ_NAME_RE.search(name) and not _WRITE_NAME_RE.search(name):
+    _ = meta  # intentionally unused — server-side allowlist only
+    if name in MCP_READ_ALLOWLIST:
         return False
-    if _WRITE_NAME_RE.search(name):
-        return True
-    # Default deny: treat as write.
     return True

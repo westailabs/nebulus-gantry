@@ -131,14 +131,34 @@ class DispatchPreviewResponse(BaseModel):
     action_type: str
     payload: dict
     expires_at: str
+    state: str = "created"
+    created_by: int | None = None
     plan: PlanSchema | None = None
+
+
+class ApprovePreviewRequest(BaseModel):
+    """Explicit approve step for a frozen preview (created → approved)."""
+
+    content_hash: str | None = None
+
+
+class CreateHaltPreviewRequest(BaseModel):
+    reason: str = "halt"
+
+
+class HaltRequest(BaseModel):
+    """Halt requires an approved overlord.halt preview id."""
+
+    preview_id: str
+    content_hash: str | None = None
 
 
 class ExecuteTaskRequest(BaseModel):
     """Apply a previously approved dispatch preview.
 
     ``task`` + ``auto_approve`` are rejected: execution must match the
-    frozen preview payload exactly (Phase 0).
+    frozen preview payload exactly (Phase 0). Preview must be in
+    ``approved`` state (separate approve step).
     """
 
     preview_id: str

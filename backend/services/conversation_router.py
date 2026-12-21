@@ -130,7 +130,7 @@ class ConversationRouter:
         self._llm_base_url = get_llm_base_url()
 
     async def route_message(
-        self, request: DispatchRequest
+        self, request: DispatchRequest, *, actor=None
     ) -> AsyncGenerator[DispatchEvent, None]:
         """Route a user message and yield DispatchEvent objects.
 
@@ -138,6 +138,7 @@ class ConversationRouter:
 
         Args:
             request: The incoming dispatch request.
+            actor: Authenticated user (id/role) for preview ownership checks.
 
         Yields:
             DispatchEvent objects for the SSE stream.
@@ -147,13 +148,13 @@ class ConversationRouter:
         yield thinking_event(f"Intent: {intent}")
 
         if intent == Intent.HALT_COMMAND:
-            async for event in self._handle_halt(request):
+            async for event in self._handle_halt(request, actor=actor):
                 yield event
         elif intent == Intent.STATUS_QUERY:
             async for event in self._handle_status():
                 yield event
         elif intent == Intent.DISPATCH_COMMAND:
-            async for event in self._handle_dispatch(request):
+            async for event in self._handle_dispatch(request, actor=actor):
                 yield event
         else:
             async for event in self._handle_question(request):
@@ -293,9 +294,9 @@ class ConversationRouter:
             yield error_event(f"Overlord unavailable: {e}")
 
     async def _handle_halt(
-        self, request: DispatchRequest
+        self, request: DispatchRequest, *, actor=None
     ) -> AsyncGenerator[DispatchEvent, None]:
-        """Handle a halt command — requires an approved preview (Phase 0)."""
+        """Handle a halt command — requires an approved owned preview (Phase 0)."""
         if not request.preview_id:
             yield error_event(
                 "Halt requires an approved preview_id "
@@ -306,8 +307,12 @@ class ConversationRouter:
             from backend.services.overlord_service import get_overlord_service
             from backend.services.preview_store import get_preview_store
 
+            actor_id = getattr(actor, "id", None)
+            actor_role = getattr(actor, "role", None)
             preview = get_preview_store().consume(
                 request.preview_id,
+                actor_id=actor_id,
+                actor_role=actor_role,
                 expected_action_type="overlord.halt",
                 expected_hash=request.content_hash,
             )
@@ -326,11 +331,12 @@ class ConversationRouter:
             yield error_event(f"Halt failed: {e}")
 
     async def _handle_dispatch(
-        self, request: DispatchRequest
+        self, request: DispatchRequest, *, actor=None
     ) -> AsyncGenerator[DispatchEvent, None]:
         """Handle a dispatch command via the real Dispatcher with governance.
 
-        Phase 0: requires an approved preview_id; governance fails closed.
+        Phase 0: requires an approved owned preview_id; executes ONLY the
+        frozen preview payload (never the live chat message text).
         """
         if not request.preview_id:
             yield error_event(
@@ -351,17 +357,23 @@ class ConversationRouter:
                 yield error_event("Preview content hash mismatch")
                 return
 
-            svc = get_overlord_service()
+            frozen_task = pending.payload.get("task")
+            if not frozen_task:
+                yield error_event("Frozen preview payload has no task")
+                return
 
-            # Run governance check before consume (fail closed on errors).
+            svc = get_overlord_service()
+            actor_id = getattr(actor, "id", None)
+            actor_role = getattr(actor, "role", None)
+
+            # Run governance on the frozen task only (fail closed).
             yield thinking_event("Running governance checks...")
             project = (
                 request.context.active_project if request.context else None
             )
-            task_text = pending.payload.get("task") or request.user_message
-            gov = svc.run_governance_check(task_text, project)
-            if not gov.get("approved", False):
-                violations = gov.get("violations", [])
+            gov = svc.run_governance_check(frozen_task, project)
+            if not isinstance(gov, dict) or not gov.get("approved"):
+                violations = (gov or {}).get("violations", []) if isinstance(gov, dict) else []
                 msg = (
                     violations[0]["message"]
                     if violations
@@ -373,13 +385,19 @@ class ConversationRouter:
             # Bind apply to the frozen preview before side effects.
             preview = store.consume(
                 request.preview_id,
+                actor_id=actor_id,
+                actor_role=actor_role,
                 expected_action_type="overlord.dispatch",
                 expected_hash=request.content_hash,
             )
 
             yield thinking_event("Dispatching through work queue...")
 
-            result = svc.dispatch_from_chat(request)
+            # Execute ONLY the frozen payload — never request.user_message.
+            frozen_request = request.model_copy(
+                update={"user_message": frozen_task}
+            )
+            result = svc.dispatch_from_chat(frozen_request)
 
             status = result.get("status", "unknown")
             reason = result.get("reason", "")
@@ -396,6 +414,7 @@ class ConversationRouter:
                 task_id=task_id,
                 intent=Intent.DISPATCH_COMMAND,
                 preview_id=preview.preview_id,
+                frozen_task=frozen_task,
             )
 
         except Exception as e:
