@@ -502,7 +502,7 @@ class TestLoginClientIp:
         root = Path(__file__).resolve().parents[2]
         dockerfile = (root / "backend" / "Dockerfile").read_text()
         compose = (root / "docker-compose.yml").read_text()
-        assert '"--forwarded-allow-ips", "127.0.0.1"' in dockerfile
+        assert "--forwarded-allow-ips 127.0.0.1" in dockerfile
         assert "--forwarded-allow-ips 127.0.0.1" in compose
 
     def test_trusted_proxy_spoofed_left_entries_are_ignored(self, monkeypatch):

@@ -10,6 +10,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Security
 
 - Login now throttles failed attempts: after 5 failures per email in 5 minutes, or 20 per client IP, POST /api/auth/login returns 429 with Retry-After. Lockouts last 15 minutes and double on repeat, capped by LOGIN_MAX_ESCALATION (default 2: 15, 30, 60 minutes), and repeat lockouts are remembered for 24 hours (LOGIN_ESCALATION_DECAY_SECONDS). Attempts are reserved atomically before the password check, so parallel guesses cannot exceed the limit. A success clears the email bucket and gives back its one IP slot but does not clear the IP bucket. Each lockout is written to the audit log (auth.login_locked) and logged without the email or password, and an admin password reset clears that user's lockout. LOGIN_RATE_LIMIT_ENABLED fails closed: only false, 0, no or off disable it. Also tunable with LOGIN_MAX_ATTEMPTS, LOGIN_WINDOW_SECONDS, LOGIN_LOCKOUT_SECONDS and LOGIN_IP_MAX_ATTEMPTS (0 disables the IP bucket). The run config pins --forwarded-allow-ips 127.0.0.1. See docs/login-rate-limiting.md.
+- Startup refuses to run (`InsecureConfigError`) when CORS credentials are on and `CORS_ORIGINS` contains `*`
+  or `null`, has a non-loopback `https://` origin while `HTTPS_ENABLED` is not true, or (with
+  `HTTPS_ENABLED=true`) a non-loopback `http://` origin. Set `CORS_ORIGINS` to the exact https origin(s).
+- The session cookie is `Secure` when `HTTPS_ENABLED=true` or when the request scheme is https (trusted
+  proxy headers), on login and logout. It was hard-coded off.
+- Bind to loopback by default: `python -m backend`, the backend Dockerfile and `docker-compose.yml` honor
+  `BIND_HOST` (default `127.0.0.1`). `BIND_HOST` is **not** read by a service that runs
+  `uvicorn backend.main:app` directly (for example a LaunchDaemon); that service must pass `--host`. The
+  compose frontend is published on loopback only. A warning is logged when the bind is not loopback.
+- Proxy trust is explicit: `--proxy-headers --forwarded-allow-ips 127.0.0.1` (never `*`), one worker.
+- Added `docs/tls-front.md`, sample (not applied) Caddy and nginx TLS front configs in `deploy/tls/`, and
+  `GANTRY_ALLOWED_HOSTS` for the Vite dev server.
 
 ### Fixed
 
