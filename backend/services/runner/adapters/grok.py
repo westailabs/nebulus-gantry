@@ -9,6 +9,7 @@ from typing import Any
 
 from backend.config import settings
 from backend.services.cli_command_builder import SandboxContext, build_cli_command
+from backend.services.redact import redact_text
 from backend.services.runner.adapters.base import PlanResult
 from backend.services.runner.errors import RunnerBinaryNotFound, RunnerError
 from backend.services.sandbox_contract import FORBIDDEN_WRITE_CREDENTIAL_ENV
@@ -18,6 +19,61 @@ _DIFF_KEYS = ("diff", "patch", "unified_diff")
 _STEP_KEYS = ("steps", "plan")
 _SUMMARY_KEYS = ("summary", "result", "text", "message")
 _FENCED_DIFF = re.compile(r"```(?:diff|patch)\n(?P<body>.*?)```", re.DOTALL)
+
+# Explicit allow-list only — never pass through os.environ wholesale (P20-1 / B4).
+_GROK_ENV_ALLOWLIST: frozenset[str] = frozenset(
+    {
+        "PATH",
+        "HOME",
+        "USER",
+        "LOGNAME",
+        "LANG",
+        "LC_ALL",
+        "LC_CTYPE",
+        "LC_MESSAGES",
+        "TZ",
+        "TERM",
+        "TMPDIR",
+        "TMP",
+        "TEMP",
+        "XDG_CONFIG_HOME",
+        "XDG_CACHE_HOME",
+        "XDG_DATA_HOME",
+        "XDG_RUNTIME_DIR",
+        # Grok / xAI CLI config + auth (names only; values come from the host env).
+        "GROK_API_KEY",
+        "GROK_CONFIG",
+        "GROK_CONFIG_DIR",
+        "GROK_HOME",
+        "XAI_API_KEY",
+        "XAI_BASE_URL",
+    }
+)
+
+
+def grok_subprocess_env(source: dict[str, str] | None = None) -> dict[str, str]:
+    """Build a minimal env for the Grok CLI (allow-listed keys only)."""
+    src = source if source is not None else os.environ
+    env: dict[str, str] = {}
+    for key in _GROK_ENV_ALLOWLIST:
+        if key in FORBIDDEN_WRITE_CREDENTIAL_ENV:
+            continue
+        value = src.get(key)
+        if value is not None and value != "":
+            env[key] = value
+    # Never forward Gantry internal tokens even if somehow allow-listed later.
+    for banned in (
+        "GANTRY_INTERNAL_TOKEN",
+        "GANTRY_RUNNER_TOKEN",
+        "GANTRY_APPLY_TOKEN",
+        "SECRET_KEY",
+    ):
+        env.pop(banned, None)
+    if "PATH" not in env:
+        env["PATH"] = "/usr/bin:/bin"
+    if "HOME" not in env:
+        env["HOME"] = "/tmp"
+    return env
 
 
 def _first_str(data: dict[str, Any], keys: tuple[str, ...]) -> str:
@@ -123,7 +179,7 @@ class GrokAdapter:
 
     def run_plan(self, task_id: str, prompt: str, worktree_path: str) -> PlanResult:
         argv = self.build_argv(prompt, worktree_path)
-        env = {k: v for k, v in os.environ.items() if k not in FORBIDDEN_WRITE_CREDENTIAL_ENV}
+        env = grok_subprocess_env()
         try:
             proc = subprocess.run(
                 argv,
@@ -142,6 +198,6 @@ class GrokAdapter:
         except subprocess.TimeoutExpired as exc:
             raise RunnerError(f"Grok CLI timed out after {self._timeout}s") from exc
         if proc.returncode != 0:
-            detail = (proc.stderr or proc.stdout or "").strip()[:500]
+            detail = redact_text((proc.stderr or proc.stdout or "").strip())
             raise RunnerError(f"Grok CLI exited with status {proc.returncode}: {detail}")
         return parse_grok_plan(proc.stdout)

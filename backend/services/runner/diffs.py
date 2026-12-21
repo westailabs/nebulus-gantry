@@ -11,6 +11,7 @@ _NO_EOL = "\\ No newline at end of file\n"
 _PATH_LINE = re.compile(r"^(?:---|\+\+\+) (?P<path>[^\t\n]+)")
 _HUNK = re.compile(r"^@@ -\d+(?:,(?P<old>\d+))? \+\d+(?:,(?P<new>\d+))? @@")
 _GIT_HEADER = re.compile(r"^diff --git a/(?P<a>\S+) b/(?P<b>\S+)$")
+_MODE_TOKEN = re.compile(r"\bmode (?P<mode>120000|160000)\b")
 _FORBIDDEN_PREFIXES = (".git/",)
 
 
@@ -96,6 +97,13 @@ def diff_paths(diff: str) -> list[str]:  # noqa: C901
             elif not line.startswith("\\"):
                 raise InvalidDiffError("Malformed hunk body")
             continue
+        mode_match = _MODE_TOKEN.search(line)
+        if mode_match:
+            mode = mode_match.group("mode")
+            raise InvalidDiffError(
+                f"Diff uses forbidden file mode {mode} "
+                "(symlinks and submodules are not allowed)"
+            )
         hunk = _HUNK.match(line)
         if hunk:
             saw_hunk = True

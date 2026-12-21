@@ -37,6 +37,7 @@ from backend.config import (
     DOCKER_LOG_MAX_SECONDS_CEILING,
     settings,
 )
+from backend.services.redact import redact_log_line
 
 logger = logging.getLogger(__name__)
 
@@ -70,26 +71,6 @@ _LOG_STREAM_SENTINEL = object()
 # Poll interval so stop_event / disconnect is noticed without waiting for deadline.
 _LOG_STREAM_POLL_SECONDS = 0.25
 _LOG_STREAM_JOIN_SECONDS = 0.2
-
-
-_LOG_REDACTIONS: tuple[tuple["re.Pattern[str]", str], ...] = (
-    (re.compile(r"\bsk-[A-Za-z0-9_\-]{8,}"), "sk-[REDACTED]"),
-    (re.compile(r"(?i)\b(Bearer)\s+[A-Za-z0-9._~+/=\-]+"), r"\1 [REDACTED]"),
-    (
-        re.compile(
-            r"(?i)\b((?:[a-z0-9_.-]*)(?:password|passwd|pwd|secret|token|api[_-]?key))"
-            r"([\"']?\s*[=:]\s*)(\"[^\"]*\"|'[^']*'|[^\s,;&]+)"
-        ),
-        r"\1\2[REDACTED]",
-    ),
-)
-
-
-def redact_log_line(line: str) -> str:
-    """Mask obvious secrets (``sk-`` keys, bearer tokens, password=...) in a log line."""
-    for pattern, repl in _LOG_REDACTIONS:
-        line = pattern.sub(repl, line)
-    return line
 
 
 def try_acquire_log_stream_slot() -> bool:

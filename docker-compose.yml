@@ -1,16 +1,15 @@
-# Nebulus Gantry: self-contained local stack (Phase 1A).
+# Nebulus Gantry: self-contained local stack (Phase 1A, hardened).
 #
-#   cp .env.example .env            # optional; every variable has a safe default
-#   docker compose up --build       # web on http://127.0.0.1:3002
-#   docker compose --profile ollama up --build   # also start a bundled Ollama
+#   cp .env.example .env
+#   # Set GANTRY_RUNNER_TOKEN and GANTRY_APPLY_TOKEN (required; blank refused at start)
+#   ./scripts/gantry-start --detach
 #
-# Only gantry-web publishes a host port (GANTRY_HOST_BIND:GANTRY_HOST_PORT -> 80). api, runner, apply and
-# ollama live on the internal bridge network. No host networking, no Docker socket.
+# Only gantry-web is published (loopback by default). api/runner/apply/ollama live on
+# an *internal* bridge with no host egress. gantry-web and gantry-api share gantry-edge
+# so the proxy can reach the API. Host LLM / host.docker.internal requires the opt-in
+# override: docker-compose.egress.yml (off by default).
 #
-# Host Ollama instead of the bundled one: set NEBULUS_LLM_URL=http://host.docker.internal:11434 (gantry-api
-# maps host.docker.internal to the host gateway). Nothing here claims host ports 11434, 7474 or 7687.
-#
-# The previous host-network stack is kept in docker-compose.legacy-host.yml (reference only).
+# Legacy host-network stack: deploy/legacy/docker-compose.host.yml (reference only).
 
 x-backend-image: &backend-image
   image: nebulus-gantry-backend:local
@@ -28,8 +27,6 @@ x-hardened: &hardened
   tmpfs:
     - /tmp:size=128m,mode=1777
   restart: unless-stopped
-  networks:
-    - gantry-internal
 
 services:
   gantry-web:
@@ -42,20 +39,21 @@ services:
       gantry-api:
         condition: service_healthy
     ports:
-      - "${GANTRY_HOST_BIND:-127.0.0.1}:${GANTRY_HOST_PORT:-3002}:80"
-    # nginx needs these to start as root, drop to the nginx user and bind :80.
+      - "${GANTRY_HOST_BIND:-127.0.0.1}:${GANTRY_HOST_PORT:-3002}:8080"
+    user: "101:101"
+    read_only: true
     cap_drop:
       - ALL
-    cap_add:
-      - CHOWN
-      - SETGID
-      - SETUID
-      - NET_BIND_SERVICE
     security_opt:
       - no-new-privileges:true
     pids_limit: 128
+    tmpfs:
+      - /var/cache/nginx:size=16m,mode=1777
+      - /var/run:size=1m,mode=1777
+      - /tmp:size=8m,mode=1777
     networks:
-      - gantry-internal
+      gantry-edge:
+        ipv4_address: 172.30.0.10
 
   gantry-api:
     <<: [*backend-image, *hardened]
@@ -65,14 +63,13 @@ services:
       SESSION_EXPIRE_HOURS: ${SESSION_EXPIRE_HOURS:-24}
       BIND_HOST: 0.0.0.0
       GANTRY_APP_PORT: "8000"
-      # nginx (gantry-web) is the only client; it sets X-Forwarded-For. api is not published.
-      # Trust X-Forwarded-* only from the web proxy on the compose network.
-      FORWARDED_ALLOW_IPS: "127.0.0.1,::1,gantry-web"
+      # Trust X-Forwarded-* only from gantry-web's fixed edge IP (uvicorn does not resolve hostnames).
+      FORWARDED_ALLOW_IPS: "172.30.0.10"
       HTTPS_ENABLED: ${HTTPS_ENABLED:-false}
       CORS_ORIGINS: ${CORS_ORIGINS:-http://127.0.0.1:${GANTRY_HOST_PORT:-3002},http://localhost:${GANTRY_HOST_PORT:-3002}}
       NEBULUS_LLM_URL: ${NEBULUS_LLM_URL:-http://ollama:11434}
       NEBULUS_LLM_API_KEY: ${NEBULUS_LLM_API_KEY:-}
-      NEBULUS_DEFAULT_MODEL: ${NEBULUS_DEFAULT_MODEL:-gemma4:26b}
+      NEBULUS_DEFAULT_MODEL: ${NEBULUS_DEFAULT_MODEL:-}
       NEBULUS_CHROMA_URL: ${NEBULUS_CHROMA_URL:-}
       GANTRY_MIN_SOURCE_SIMILARITY: ${GANTRY_MIN_SOURCE_SIMILARITY:-0.42}
       GANTRY_KEYWORD_BOOST: ${GANTRY_KEYWORD_BOOST:-on}
@@ -82,16 +79,18 @@ services:
       GANTRY_REASONING_PREFILLED: ${GANTRY_REASONING_PREFILLED:-false}
       GANTRY_DEMO_MODE: ${GANTRY_DEMO_MODE:-false}
       GANTRY_DEMO_FIRM_NAME: ${GANTRY_DEMO_FIRM_NAME:-}
-      # Safe-by-default capability switches. GANTRY_DOCKER_HOST is deliberately never set: admin Docker stays off.
       GANTRY_CONNECTORS_ENABLED: ${GANTRY_CONNECTORS_ENABLED:-false}
       GANTRY_OPENROUTER_ENABLED: ${GANTRY_OPENROUTER_ENABLED:-false}
       GANTRY_PROJECTS_ALLOWED: ${GANTRY_PROJECTS_ALLOWED:-}
       GANTRY_RUNNER_ADAPTER: ${GANTRY_RUNNER_ADAPTER:-mock}
+      GANTRY_ENV: ${GANTRY_ENV:-}
       GANTRY_WORKTREE_ROOT: ${GANTRY_WORKTREE_ROOT:-/var/lib/gantry/worktrees}
       GANTRY_PREVIEW_TTL_SECONDS: ${GANTRY_PREVIEW_TTL_SECONDS:-900}
       GANTRY_RUNNER_URL: http://gantry-runner:8001
-      GANTRY_INTERNAL_TOKEN: ${GANTRY_INTERNAL_TOKEN:-}
       GANTRY_APPLY_URL: http://gantry-apply:8002
+      GANTRY_RUNNER_TOKEN: ${GANTRY_RUNNER_TOKEN:?GANTRY_RUNNER_TOKEN must be set}
+      GANTRY_APPLY_TOKEN: ${GANTRY_APPLY_TOKEN:?GANTRY_APPLY_TOKEN must be set}
+      GANTRY_MCP_READ_ROOTS: ${GANTRY_MCP_READ_ROOTS:-/workspaces}
     command:
       - sh
       - -c
@@ -102,84 +101,110 @@ services:
         source: gantry-worktrees
         target: /var/lib/gantry/worktrees
         read_only: true
-    extra_hosts:
-      - "host.docker.internal:host-gateway"
+      - type: volume
+        source: gantry-workspaces
+        target: /workspaces
+        read_only: true
+    networks:
+      gantry-internal:
+      gantry-edge:
+        ipv4_address: 172.30.0.11
 
   gantry-runner:
     <<: [*backend-image, *hardened]
     environment:
       BIND_HOST: 0.0.0.0
       GANTRY_APP_PORT: "8001"
-      # No database, no secrets: scratch config lives in tmpfs.
       GANTRY_DATA_DIR: /tmp/gantry-data
       DATABASE_URL: sqlite:////tmp/gantry-data/gantry.db
       GANTRY_RUNNER_ADAPTER: ${GANTRY_RUNNER_ADAPTER:-mock}
-      GANTRY_INTERNAL_TOKEN: ${GANTRY_INTERNAL_TOKEN:-}
+      GANTRY_ENV: ${GANTRY_ENV:-}
+      GANTRY_RUNNER_TOKEN: ${GANTRY_RUNNER_TOKEN:?GANTRY_RUNNER_TOKEN must be set}
       GANTRY_GROK_BINARY: ${GANTRY_GROK_BINARY:-/opt/grok/grok}
       GANTRY_WORKTREE_ROOT: ${GANTRY_WORKTREE_ROOT:-/var/lib/gantry/worktrees}
       GANTRY_WORKSPACES_ROOT: /workspaces
       GANTRY_PREVIEW_TTL_SECONDS: ${GANTRY_PREVIEW_TTL_SECONDS:-900}
       GANTRY_PROJECTS_ALLOWED: ${GANTRY_PROJECTS_ALLOWED:-}
-      GANTRY_CONNECTORS_ENABLED: ${GANTRY_CONNECTORS_ENABLED:-false}
-      GANTRY_OPENROUTER_ENABLED: ${GANTRY_OPENROUTER_ENABLED:-false}
+      GANTRY_CONNECTORS_ENABLED: "false"
+      GANTRY_OPENROUTER_ENABLED: "false"
     command:
       - sh
       - -c
       - exec uvicorn backend.runner_app:app --host "$$BIND_HOST" --port 8001
     volumes:
-      # Runner may create task worktrees; workspace mounts stay read-only.
-      # Only gantry-apply applies approved diffs into worktrees.
-      - gantry-worktrees:/var/lib/gantry/worktrees
-      - type: bind
-        source: ${GANTRY_WORKSPACES_DIR:-./workspaces}
+      # READ-ONLY: runner never creates or writes worktrees (apply is the only writer).
+      - type: volume
+        source: gantry-worktrees
+        target: /var/lib/gantry/worktrees
+        read_only: true
+      - type: volume
+        source: gantry-workspaces
         target: /workspaces
         read_only: true
+    networks:
+      - gantry-internal
 
   gantry-apply:
     <<: [*backend-image, *hardened]
     environment:
       BIND_HOST: 0.0.0.0
       GANTRY_APP_PORT: "8002"
-      GANTRY_INTERNAL_TOKEN: ${GANTRY_INTERNAL_TOKEN:-}
+      GANTRY_APPLY_TOKEN: ${GANTRY_APPLY_TOKEN:?GANTRY_APPLY_TOKEN must be set}
       GANTRY_DATA_DIR: /tmp/gantry-data
       DATABASE_URL: sqlite:////tmp/gantry-data/gantry.db
       GANTRY_WORKTREE_ROOT: ${GANTRY_WORKTREE_ROOT:-/var/lib/gantry/worktrees}
       GANTRY_WORKSPACES_ROOT: /workspaces
       GANTRY_PREVIEW_TTL_SECONDS: ${GANTRY_PREVIEW_TTL_SECONDS:-900}
       GANTRY_PROJECTS_ALLOWED: ${GANTRY_PROJECTS_ALLOWED:-}
-      GANTRY_CONNECTORS_ENABLED: ${GANTRY_CONNECTORS_ENABLED:-false}
-      GANTRY_OPENROUTER_ENABLED: ${GANTRY_OPENROUTER_ENABLED:-false}
+      GANTRY_CONNECTORS_ENABLED: "false"
+      GANTRY_OPENROUTER_ENABLED: "false"
     command:
       - sh
       - -c
       - exec uvicorn backend.apply_app:app --host "$$BIND_HOST" --port 8002
     volumes:
-      # The only service allowed to write task worktrees. Workspaces stay read-only for everyone.
+      # Sole writer of task worktrees.
       - gantry-worktrees:/var/lib/gantry/worktrees
-      - type: bind
-        source: ${GANTRY_WORKSPACES_DIR:-./workspaces}
+      - type: volume
+        source: gantry-workspaces
         target: /workspaces
         read_only: true
+    networks:
+      - gantry-internal
 
   ollama:
     profiles:
       - ollama
     image: ollama/ollama:latest
     restart: unless-stopped
+    user: "10001:10001"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 256
+    tmpfs:
+      - /tmp:size=256m,mode=1777
     volumes:
       - ollama-models:/root/.ollama
     networks:
       - gantry-internal
-    security_opt:
-      - no-new-privileges:true
-    # No published port: reach it as http://ollama:11434 from gantry-api. To use the host's GPU, add
-    # a compose override with `deploy.resources.reservations.devices` (not enabled by default).
 
 networks:
   gantry-internal:
     driver: bridge
+    internal: true
+    name: gantry-internal
+  gantry-edge:
+    driver: bridge
+    name: gantry-edge
+    ipam:
+      config:
+        - subnet: 172.30.0.0/24
 
 volumes:
   gantry-data:
   gantry-worktrees:
+  gantry-workspaces:
   ollama-models:

@@ -1,8 +1,9 @@
 """Runner orchestration: task -> plan -> frozen preview -> deny / approve + apply once.
 
 Plan and apply run in-process unless ``GANTRY_RUNNER_URL`` / ``GANTRY_APPLY_URL``
-point at the gantry-runner / gantry-apply services. Approval is never implicit:
-planning only creates a preview.
+point at the gantry-runner / gantry-apply services. Worktree create/cleanup is
+always delegated to gantry-apply when ``GANTRY_APPLY_URL`` is set (the only
+writer). Approval is never implicit: planning only creates a preview.
 """
 from __future__ import annotations
 
@@ -24,25 +25,26 @@ from backend.services.runner.adapters.base import PlanResult
 from backend.services.runner.apply_service import ApplyResult, apply_diff
 from backend.services.runner.diffs import diff_paths
 from backend.services.runner.errors import ApplyError, RemoteServiceError, RunnerError, TaskNotFound
+from backend.services.runner.internal_auth import INTERNAL_TOKEN_HEADER, apply_token, runner_token
 from backend.services.runner.task_store import Task, TaskStore, get_task_store
-from backend.services.runner.worktree import get_or_create_worktree
+from backend.services.runner.worktree import get_or_create_worktree, worktree_path_for
 
 logger = logging.getLogger(__name__)
 
 ACTION_TYPE = "runner.plan_apply"
-INTERNAL_TOKEN_HEADER = "X-Gantry-Internal-Token"
 _REMOTE_TIMEOUT = httpx.Timeout(330.0, connect=10.0)
 
 AuditHook = Callable[[str, dict[str, Any]], None]
 
 
-def _remote_headers() -> dict[str, str]:
-    return {INTERNAL_TOKEN_HEADER: settings.internal_token} if settings.internal_token else {}
-
-
-def _post_remote(url: str, body: dict[str, Any]) -> dict[str, Any]:
+def _post_remote(url: str, body: dict[str, Any], *, token: str) -> dict[str, Any]:
+    if not token:
+        raise RemoteServiceError(
+            f"Refusing to call {url}: internal token is blank (fail closed)"
+        )
+    headers = {INTERNAL_TOKEN_HEADER: token}
     try:
-        response = httpx.post(url, json=body, headers=_remote_headers(), timeout=_REMOTE_TIMEOUT)
+        response = httpx.post(url, json=body, headers=headers, timeout=_REMOTE_TIMEOUT)
     except httpx.HTTPError as exc:
         raise RemoteServiceError(f"Could not reach {url}: {exc}") from exc
     if response.status_code >= 400:
@@ -81,11 +83,24 @@ class RunnerService:
     def get_task(self, task_id: str) -> Task:
         return self.tasks.get(task_id)
 
+    def _ensure_worktree(self, task_id: str) -> str:
+        """Create the worktree via gantry-apply (remote) or in-process (tests only)."""
+        if settings.apply_url:
+            data = _post_remote(
+                f"{settings.apply_url}/internal/ensure_worktree",
+                {"task_id": task_id},
+                token=apply_token(),
+            )
+            return str(data["worktree_path"])
+        # In-process fallback for unit tests (no compose services).
+        return str(get_or_create_worktree(task_id))
+
     def _plan(self, task: Task, worktree_path: str) -> PlanResult:
         if settings.runner_url:
             data = _post_remote(
                 f"{settings.runner_url}/internal/plan",
                 {"task_id": task.id, "prompt": task.prompt, "worktree_path": worktree_path},
+                token=runner_token(),
             )
             return PlanResult.from_dict(data)
         return get_adapter().run_plan(task.id, task.prompt, worktree_path)
@@ -100,9 +115,16 @@ class RunnerService:
     ) -> tuple[Task, ActionPreview]:
         """Plan only: run the adapter and freeze its diff as a preview. Never approves or applies."""
         task = self.tasks.get(task_id)
-        worktree = get_or_create_worktree(task.id)
+        worktree = self._ensure_worktree(task.id)
+        # Sanity: path must match the deterministic location for this task.
+        expected = str(worktree_path_for(task.id).resolve())
+        if str(worktree) != expected and settings.apply_url:
+            # Remote may resolve slightly differently; still require it under root.
+            from backend.services.runner.worktree import assert_within_root
+
+            assert_within_root(worktree)
         try:
-            plan = self._plan(task, str(worktree))
+            plan = self._plan(task, worktree)
             diff_paths(plan.diff)
         except RunnerError as exc:
             self.tasks.update(task.id, status=ts.STATUS_FAILED, error=str(exc))
@@ -111,7 +133,7 @@ class RunnerService:
             "task_id": task.id,
             "diff": plan.diff,
             "plan": {"steps": plan.steps, "summary": plan.summary, "adapter": plan.adapter},
-            "worktree_path": str(worktree),
+            "worktree_path": worktree,
         }
         preview = self.previews.create(
             ACTION_TYPE,
@@ -124,7 +146,7 @@ class RunnerService:
             task.id,
             status=ts.STATUS_PLANNED,
             preview_id=preview.preview_id,
-            worktree_path=str(worktree),
+            worktree_path=worktree,
             plan_summary=plan.summary,
             error=None,
         )
@@ -171,9 +193,9 @@ class RunnerService:
                 {
                     "preview_id": preview.preview_id,
                     "content_hash": preview.content_hash,
-                    "diff": payload["diff"],
-                    "worktree_path": payload["worktree_path"],
+                    "payload": payload,
                 },
+                token=apply_token(),
             )
             return ApplyResult(**data)
         return apply_diff(preview.preview_id, payload["diff"], payload["worktree_path"])

@@ -292,13 +292,16 @@ class TestContainerBinds:
         data = yaml.safe_load(text)
         services = data["services"]
         assert "gantry-web" in services and "gantry-api" in services
-        assert "${GANTRY_HOST_BIND:-127.0.0.1}:${GANTRY_HOST_PORT:-3002}:80" in text
+        assert "${GANTRY_HOST_BIND:-127.0.0.1}:${GANTRY_HOST_PORT:-3002}:8080" in text
         assert "ports" in services["gantry-web"]
         for name in ("gantry-api", "gantry-runner", "gantry-apply", "ollama"):
             if name in services:
                 assert "ports" not in services[name], f"{name} must not publish ports"
         assert "FORWARDED_ALLOW_IPS" in text
         assert 'FORWARDED_ALLOW_IPS: "*"' not in text
+        assert 'FORWARDED_ALLOW_IPS: "172.30.0.10"' in text
+        assert "host.docker.internal:host-gateway" not in text
+        assert data["networks"]["gantry-internal"].get("internal") is True
 
 
 # ── Sample proxy configs ─────────────────────────────────────────────────────

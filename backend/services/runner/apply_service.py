@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import subprocess
 import tempfile
 import threading
@@ -57,38 +58,79 @@ def _git_apply(worktree: Path, patch_file: Path, *extra: str) -> subprocess.Comp
 
 
 def _tree_hash(worktree: Path, paths: list[str]) -> str:
-    """Hash the current content of the touched paths (missing files hash as absent)."""
+    """Hash touched paths without following symlinks (O_NOFOLLOW / lstat)."""
     digest = hashlib.sha256()
     for rel in paths:
         digest.update(rel.encode("utf-8") + b"\0")
         target = worktree / rel
-        if target.is_file():
-            digest.update(hashlib.sha256(target.read_bytes()).digest())
-        else:
+        try:
+            st = target.lstat()
+        except FileNotFoundError:
             digest.update(b"absent")
+            continue
+        if stat_is_symlink(st) or not stat_is_regular(st):
+            digest.update(b"special")
+            continue
+        flags = getattr(os, "O_NOFOLLOW", 0)
+        try:
+            fd = os.open(str(target), os.O_RDONLY | flags)
+        except OSError:
+            digest.update(b"unreadable")
+            continue
+        try:
+            digest.update(hashlib.sha256(os.read(fd, 1 << 20)).digest())
+        finally:
+            os.close(fd)
     return digest.hexdigest()
 
 
-def _result_from_marker(marker: Path) -> ApplyResult:
-    data = json.loads(marker.read_text(encoding="utf-8"))
-    return ApplyResult(
-        preview_id=data["preview_id"],
-        applied=False,
-        already_applied=True,
-        diff_sha256=data["diff_sha256"],
-        post_hash=data["post_hash"],
-        paths=list(data["paths"]),
-        applied_at=data["applied_at"],
-    )
+def stat_is_symlink(st: os.stat_result) -> bool:
+    import stat as statmod
+
+    return statmod.S_ISLNK(st.st_mode)
+
+
+def stat_is_regular(st: os.stat_result) -> bool:
+    import stat as statmod
+
+    return statmod.S_ISREG(st.st_mode)
+
+
+def _assert_paths_inside_worktree(worktree: Path, paths: list[str]) -> None:
+    """Fail if any touched path's realpath escapes the worktree (symlink escape)."""
+    root = worktree.resolve()
+    for rel in paths:
+        target = worktree / rel
+        if target.is_symlink():
+            raise ApplyError(
+                f"Post-apply path {rel!r} is a symlink "
+                "(symlinks and special files are refused)"
+            )
+        if not target.exists():
+            continue
+        if not target.is_file():
+            raise ApplyError(
+                f"Post-apply path {rel!r} is not a regular file "
+                "(symlinks and special files are refused)"
+            )
+        real = target.resolve(strict=True)
+        if root not in real.parents and real != root:
+            raise ApplyError(
+                f"Post-apply path {rel!r} resolved outside the worktree root"
+            )
+
+
+def _rollback_apply(worktree: Path, patch_file: Path) -> None:
+    _git_apply(worktree, patch_file, "--reverse")
 
 
 def apply_diff(preview_id: str, diff: str, worktree_path: str, *, root: str | Path | None = None) -> ApplyResult:
     """Apply ``diff`` to ``worktree_path`` exactly once for ``preview_id``.
 
     Raises :class:`ApplyError`/``InvalidDiffError`` without modifying files when
-    the diff is invalid or does not apply cleanly. Verification after apply:
-    the diff must be reversible against the result and the touched-path hash is
-    stored in the marker.
+    the diff is invalid or does not apply cleanly. After apply, every touched
+    path must resolve to a regular file inside the worktree; otherwise the
+    patch is reversed and the call fails.
     """
     paths = diff_paths(diff)
     worktree = assert_within_root(worktree_path, root)
@@ -112,9 +154,16 @@ def apply_diff(preview_id: str, diff: str, worktree_path: str, *, root: str | Pa
             applied = _git_apply(worktree, patch_file)
             if applied.returncode != 0:
                 raise ApplyError(f"git apply failed: {applied.stderr.strip()[:500]}")
-            verify = _git_apply(worktree, patch_file, "--check", "--reverse")
-            if verify.returncode != 0:
-                raise ApplyError("Post-apply verification failed: worktree does not match the previewed diff")
+            try:
+                _assert_paths_inside_worktree(worktree, paths)
+                verify = _git_apply(worktree, patch_file, "--check", "--reverse")
+                if verify.returncode != 0:
+                    raise ApplyError(
+                        "Post-apply verification failed: worktree does not match the previewed diff"
+                    )
+            except ApplyError:
+                _rollback_apply(worktree, patch_file)
+                raise
         finally:
             patch_file.unlink(missing_ok=True)
         now = datetime.now(timezone.utc).isoformat()
@@ -142,3 +191,16 @@ def apply_diff(preview_id: str, diff: str, worktree_path: str, *, root: str | Pa
             paths=paths,
             applied_at=now,
         )
+
+
+def _result_from_marker(marker: Path) -> ApplyResult:
+    data = json.loads(marker.read_text(encoding="utf-8"))
+    return ApplyResult(
+        preview_id=data["preview_id"],
+        applied=False,
+        already_applied=True,
+        diff_sha256=data["diff_sha256"],
+        post_hash=data["post_hash"],
+        paths=list(data["paths"]),
+        applied_at=data["applied_at"],
+    )

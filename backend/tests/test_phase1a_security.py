@@ -89,6 +89,10 @@ class TestMcpReadPathBypasses:
             "a/.../b",
             "a/.. /b",
             "https://example.test/a/%2e%2e/b",
+            "https://127.0.0.1:8002/",
+            "http://127.0.0.1:8002/secret",
+            "docs/\u00ad../etc/passwd",  # soft hyphen
+            "docs/\u200b../etc/passwd",  # zero-width space
         ],
     )
     def test_bad_values_rejected_on_known_key(self, value):
@@ -98,8 +102,9 @@ class TestMcpReadPathBypasses:
     @pytest.mark.parametrize(
         "key",
         [
-            "path", "PATH", "file", "filename", "filepath", "target", "uri",
-            "dir", "directory", "folder",
+            "path", "PATH", "paths", "file", "filename", "filepath", "target", "uri",
+            "url", "dir", "directory", "folder", "source", "root", "cwd", "glob",
+            "pattern", "location",
             "source_path", "SourcePath_FILE", "input_file", "log_filepath",
             "out_filename", "resource_uri", "work_dir",
         ],
@@ -125,7 +130,7 @@ class TestMcpReadPathBypasses:
             {"path": "a/b.c/d..e"},
             {"file": "..hidden"},
             {"source_path": "src\\pkg\\mod.py"},
-            {"uri": "https://example.test/a/b?x=1"},
+            {"uri": "docs/readme.md"},
             {"query": "../not-a-path-key", "pathology": "/abs", "profile": "~x"},
             {"limit": 5, "recursive": True, "path": None},
         ],
@@ -138,6 +143,10 @@ class TestMcpReadPathBypasses:
         assert_mcp_read_path_safe(
             {"pathway": "/abs", "profile": "/abs", "filetype": "/abs", "directive": "/abs"}
         )
+
+    def test_non_file_uri_rejected(self):
+        with pytest.raises(ValueError, match="Non-file"):
+            assert_mcp_read_path_safe({"uri": "https://example.test/a/b"})
 
 
 # ── R3-5: trust_level is server-set ──────────────────────────────────────────

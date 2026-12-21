@@ -202,7 +202,11 @@ def _assert_ascii_only(normalized: str, *, original: str) -> None:
 
 
 def _assert_value_stable_and_no_whitespace(
-    original: str, normalized: str, *, allow_internal_spaces: bool = False
+    original: str,
+    normalized: str,
+    *,
+    allow_internal_spaces: bool = False,
+    allow_newlines: bool = False,
 ) -> None:
     """Reject values that change under normalize or contain whitespace.
 
@@ -211,9 +215,16 @@ def _assert_value_stable_and_no_whitespace(
     form only when original already equals normalized.
 
     With ``allow_internal_spaces`` a plain ASCII space is permitted between
-    non-space characters (no leading/trailing space, no tabs/newlines).
+    non-space characters (no leading/trailing space). With ``allow_newlines``
+    (``--json-schema`` only) ASCII newlines and spaces are allowed for pretty
+    JSON; tabs and non-ASCII spaces are still refused.
     """
-    if allow_internal_spaces:
+    if allow_newlines:
+        allowed_ws = {" ", "\n", "\r"}
+        has_bad_ws = any(
+            ch.isspace() and ch not in allowed_ws for ch in original + normalized
+        ) or original != original.strip(" \n\r")
+    elif allow_internal_spaces:
         has_bad_ws = any(
             ch.isspace() and ch != " " for ch in original + normalized
         ) or original != original.strip(" ")
@@ -341,6 +352,7 @@ def _validate_extra_flag_value(
         value,
         normalized_value,
         allow_internal_spaces=name in _SPACE_ALLOWED_FLAGS,
+        allow_newlines=name == "--json-schema",
     )
     _assert_ascii_only(normalized_value, original=value)
     if name == "--sandbox":

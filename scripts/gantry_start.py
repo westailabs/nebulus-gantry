@@ -4,6 +4,10 @@
 Prints every mount and whether it is read-only, the published port and bind
 address, and which compose profiles are on. Always writes a log under
 ``data/gantry-start.log`` (or ``GANTRY_START_LOG``).
+
+Ensures a local ``workspaces/`` directory exists for operators who switch back
+to a bind mount override; the default compose uses the named volume
+``gantry-workspaces`` instead (B2).
 """
 from __future__ import annotations
 
@@ -17,6 +21,7 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parents[1]
 COMPOSE_FILE = REPO_ROOT / "docker-compose.yml"
 DEFAULT_LOG = REPO_ROOT / "data" / "gantry-start.log"
+WORKSPACES_DIR = REPO_ROOT / "workspaces"
 
 
 def _env(name: str, default: str) -> str:
@@ -28,6 +33,22 @@ def _profiles(cli_profiles: list[str]) -> list[str]:
         return cli_profiles
     raw = _env("COMPOSE_PROFILES", "")
     return [p.strip() for p in raw.split(",") if p.strip()]
+
+
+def _ensure_workspaces(dry_run: bool) -> list[str]:
+    """Create ./workspaces if missing (for bind-mount overrides / local tools)."""
+    lines: list[str] = []
+    if WORKSPACES_DIR.exists():
+        lines.append(f"workspaces_dir={WORKSPACES_DIR} (exists)")
+        return lines
+    if dry_run:
+        lines.append(
+            f"workspaces_dir={WORKSPACES_DIR} (missing; would create before compose up)"
+        )
+        return lines
+    WORKSPACES_DIR.mkdir(parents=True, exist_ok=True)
+    lines.append(f"workspaces_dir={WORKSPACES_DIR} (created)")
+    return lines
 
 
 def _inspect_compose() -> dict:
@@ -44,6 +65,7 @@ def _summarize(config_raw: str, profiles: list[str]) -> list[str]:
     bind = _env("GANTRY_HOST_BIND", "127.0.0.1")
     port = _env("GANTRY_HOST_PORT", "3002")
     adapter = _env("GANTRY_RUNNER_ADAPTER", "mock")
+    gantry_env = _env("GANTRY_ENV", "")
     lines = [
         f"compose_file={COMPOSE_FILE}",
         f"published_bind={bind}",
@@ -51,11 +73,15 @@ def _summarize(config_raw: str, profiles: list[str]) -> list[str]:
         f"published_url=http://{bind}:{port}/",
         f"profiles={','.join(profiles) if profiles else '(none)'}",
         f"runner_adapter={adapter}",
+        f"gantry_env={gantry_env or '(unset)'}",
         "only_published_service=gantry-web",
         "admin_docker=off (GANTRY_DOCKER_HOST unset by default)",
         "connectors=off openrouter=off",
+        "networks: gantry-internal (internal:true), gantry-edge (web+api, fixed IPs)",
+        "FORWARDED_ALLOW_IPS=172.30.0.10 (gantry-web)",
     ]
-    # Mount lines from compose config (volume entries)
+    if adapter == "mock":
+        lines.append("warning=MOCK_ADAPTER_ACTIVE (refused when GANTRY_ENV=production)")
     for line in config_raw.splitlines():
         stripped = line.strip()
         if stripped.startswith("source:") or stripped.startswith("target:"):
@@ -64,15 +90,18 @@ def _summarize(config_raw: str, profiles: list[str]) -> list[str]:
             lines.append(f"compose:{stripped}")
         if stripped.startswith("- type:") or stripped.startswith("type:"):
             lines.append(f"compose:{stripped}")
-    # Explicit Phase 1A mount expectations (even if config parse is sparse)
     lines.extend(
         [
             "mount: gantry-data volume -> /app/data (rw, api)",
-            "mount: gantry-worktrees volume -> /worktrees (rw runner+apply; api as needed)",
-            "mount: host workspace (if set) -> /workspace:ro (runner only)",
-            "mount: host grok CLI (if set) -> binary path:ro (runner only; not shipped)",
+            "mount: gantry-worktrees -> /var/lib/gantry/worktrees "
+            "(ro api+runner; rw apply only)",
+            "mount: gantry-workspaces named volume -> /workspaces:ro "
+            "(api/runner/apply; avoids missing-dir bind failure)",
             "no_mount: /var/run/docker.sock",
             "no_network_mode: host",
+            "no_extra_hosts: host.docker.internal "
+            "(use docker-compose.egress.yml to opt in)",
+            "tokens: GANTRY_RUNNER_TOKEN + GANTRY_APPLY_TOKEN required (blank refused)",
         ]
     )
     return lines
@@ -114,8 +143,9 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     profiles = _profiles(list(args.profile))
+    workspace_lines = _ensure_workspaces(dry_run=args.dry_run)
     inspected = _inspect_compose()
-    lines = _summarize(inspected.get("raw") or "", profiles)
+    lines = workspace_lines + _summarize(inspected.get("raw") or "", profiles)
     if inspected.get("error"):
         lines.append(f"compose_config_warning={inspected['error']}")
 
@@ -131,6 +161,20 @@ def main(argv: list[str] | None = None) -> int:
     if args.dry_run:
         print("dry-run: not starting containers")
         return 0
+
+    missing = [
+        name
+        for name in ("GANTRY_RUNNER_TOKEN", "GANTRY_APPLY_TOKEN")
+        if not (os.environ.get(name) or "").strip()
+    ]
+    if missing:
+        print(
+            "error: set "
+            + " and ".join(missing)
+            + " before compose up (blank tokens are refused)",
+            file=sys.stderr,
+        )
+        return 2
 
     cmd = ["docker", "compose", "-f", str(COMPOSE_FILE)]
     for p in profiles:

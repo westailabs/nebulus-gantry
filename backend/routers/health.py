@@ -30,6 +30,10 @@ class HealthResponse(BaseModel):
     llm_reachable: bool
     services: dict[str, str]
     uptime_seconds: float
+    runner_adapter: str = "mock"
+    mock_adapter: bool = False
+    warning: str | None = None
+    gantry_env: str | None = None
 
 
 class ReadyResponse(BaseModel):
@@ -75,6 +79,13 @@ def health() -> HealthResponse:
 
     all_ok = llm_reachable and chromadb_reachable
     mode = "overlord" if settings.overlord_routing_enabled else "standalone"
+    adapter = getattr(settings, "runner_adapter", None)
+    if not isinstance(adapter, str) or not adapter:
+        adapter = "mock"
+    gantry_env = getattr(settings, "gantry_env", None)
+    if not isinstance(gantry_env, str):
+        gantry_env = None
+    mock = adapter == "mock"
 
     return HealthResponse(
         status="ok" if all_ok else "degraded",
@@ -84,6 +95,10 @@ def health() -> HealthResponse:
         llm_reachable=llm_reachable,
         services=services,
         uptime_seconds=round(time.monotonic() - _start_time, 2),
+        runner_adapter=adapter,
+        mock_adapter=mock,
+        warning="MOCK_ADAPTER_ACTIVE" if mock else None,
+        gantry_env=gantry_env or None,
     )
 
 

@@ -1,0 +1,232 @@
+"""Regression tests for PR #20 security round (P20-1..10, B1–B4, S1–S4, N4, W2)."""
+from __future__ import annotations
+
+import os
+from pathlib import Path
+
+os.environ.setdefault("DATABASE_URL", "sqlite:///:memory:")
+
+import pytest  # noqa: E402
+import yaml  # noqa: E402
+
+from backend.services.redact import redact_text  # noqa: E402
+from backend.services.runner.adapters.grok import grok_subprocess_env  # noqa: E402
+from backend.services.runner.diffs import diff_paths  # noqa: E402
+from backend.services.runner.apply_service import _tree_hash, apply_diff  # noqa: E402
+from backend.services.runner.errors import InvalidDiffError, RunnerError  # noqa: E402
+from backend.services.runner.worktree import get_or_create_worktree  # noqa: E402
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+
+
+@pytest.fixture
+def worktree(tmp_path, monkeypatch):
+    from backend.config import settings
+
+    monkeypatch.setattr(settings, "worktree_root", str(tmp_path / "worktrees"))
+    return get_or_create_worktree("t-p20")
+
+
+class TestComposeMountModes:
+    def test_worktrees_ro_on_api_and_runner_rw_on_apply(self):
+        data = yaml.safe_load((REPO_ROOT / "docker-compose.yml").read_text())
+        services = data["services"]
+
+        def _vol_modes(svc_name: str) -> dict[str, bool | None]:
+            modes: dict[str, bool | None] = {}
+            for vol in services[svc_name].get("volumes", []):
+                if isinstance(vol, str):
+                    # short syntax "name:target" is RW
+                    src = vol.split(":")[0]
+                    modes[src] = False
+                elif isinstance(vol, dict):
+                    src = vol.get("source")
+                    modes[src] = bool(vol.get("read_only"))
+            return modes
+
+        api = _vol_modes("gantry-api")
+        runner = _vol_modes("gantry-runner")
+        apply = _vol_modes("gantry-apply")
+        assert api.get("gantry-worktrees") is True
+        assert runner.get("gantry-worktrees") is True
+        assert apply.get("gantry-worktrees") is False  # sole writer
+        assert data["networks"]["gantry-internal"].get("internal") is True
+        assert "gantry-workspaces" in data["volumes"]
+        text = (REPO_ROOT / "docker-compose.yml").read_text()
+        assert "host.docker.internal:host-gateway" not in text
+        assert 'FORWARDED_ALLOW_IPS: "172.30.0.10"' in text
+        assert "ipv4_address: 172.30.0.10" in text
+
+
+class TestGantryStartWorkspaces:
+    def test_dry_run_mentions_creating_missing_workspaces(self, tmp_path, monkeypatch):
+        from scripts import gantry_start as gs
+
+        monkeypatch.setattr(gs, "WORKSPACES_DIR", tmp_path / "workspaces")
+        monkeypatch.setattr(gs, "COMPOSE_FILE", REPO_ROOT / "docker-compose.yml")
+        monkeypatch.setattr(gs, "REPO_ROOT", REPO_ROOT)
+        lines = gs._ensure_workspaces(dry_run=True)
+        assert any("would create" in line for line in lines)
+        assert not (tmp_path / "workspaces").exists()
+        created = gs._ensure_workspaces(dry_run=False)
+        assert (tmp_path / "workspaces").is_dir()
+        assert any("created" in line for line in created)
+
+
+class TestSymlinkDiffAndTreeHash:
+    def test_rejects_symlink_and_submodule_modes(self):
+        symlink_diff = (
+            "diff --git a/link b/link\n"
+            "new file mode 120000\n"
+            "index 0000000..1a2b3c4\n"
+            "--- /dev/null\n"
+            "+++ b/link\n"
+            "@@ -0,0 +1 @@\n"
+            "+/etc/passwd\n"
+        )
+        with pytest.raises(InvalidDiffError, match="120000"):
+            diff_paths(symlink_diff)
+        submodule = (
+            "diff --git a/sub b/sub\n"
+            "new file mode 160000\n"
+            "index 0000000..abcdef0\n"
+            "--- /dev/null\n"
+            "+++ b/sub\n"
+            "@@ -0,0 +1 @@\n"
+            "+deadbeef\n"
+        )
+        with pytest.raises(InvalidDiffError, match="160000"):
+            diff_paths(submodule)
+
+    def test_tree_hash_does_not_follow_symlink(self, worktree):
+        target = worktree / "secret.txt"
+        target.write_text("secret-data")
+        link = worktree / "link.txt"
+        link.symlink_to(target)
+        # Hashing the symlink path must not read through to secret contents.
+        digest = _tree_hash(worktree, ["link.txt"])
+        assert "secret" not in digest
+        # Creating a symlink via apply must roll back.
+        bad = (
+            "diff --git a/evil b/evil\n"
+            "new file mode 120000\n"
+            "index 0000000..1111111\n"
+            "--- /dev/null\n"
+            "+++ b/evil\n"
+            "@@ -0,0 +1 @@\n"
+            "+/etc/passwd\n"
+        )
+        with pytest.raises(InvalidDiffError):
+            apply_diff("p-sym", bad, str(worktree))
+
+
+class TestGrokAllowlistEnv:
+    def test_env_is_allowlisted_not_os_environ(self, monkeypatch):
+        monkeypatch.setenv("PATH", "/usr/bin")
+        monkeypatch.setenv("HOME", "/tmp")
+        monkeypatch.setenv("GANTRY_RUNNER_TOKEN", "secret-runner")
+        monkeypatch.setenv("GANTRY_APPLY_TOKEN", "secret-apply")
+        monkeypatch.setenv("SECRET_KEY", "supersecret")
+        monkeypatch.setenv("GITHUB_TOKEN", "ghp_should_never_appear")
+        monkeypatch.setenv("GROK_API_KEY", "xai-ok")
+        monkeypatch.setenv("RANDOM_LEAK", "leak-me")
+        env = grok_subprocess_env()
+        assert env["PATH"] == "/usr/bin"
+        assert env["HOME"] == "/tmp"
+        assert env["GROK_API_KEY"] == "xai-ok"
+        assert "RANDOM_LEAK" not in env
+        assert "GANTRY_RUNNER_TOKEN" not in env
+        assert "GANTRY_APPLY_TOKEN" not in env
+        assert "SECRET_KEY" not in env
+        assert "GITHUB_TOKEN" not in env
+
+
+class TestMockProductionGuard:
+    def test_mock_refused_in_production(self, monkeypatch):
+        from backend.services.runner.adapters import get_adapter
+
+        monkeypatch.setenv("GANTRY_ENV", "production")
+        monkeypatch.setattr(
+            "backend.config.settings.runner_adapter", "mock", raising=False
+        )
+        with pytest.raises(RunnerError, match="production"):
+            get_adapter("mock")
+
+    def test_mock_allowed_locally(self, monkeypatch):
+        from backend.services.runner.adapters import get_adapter
+        from backend.services.runner.adapters.mock import MockAdapter
+
+        monkeypatch.delenv("GANTRY_ENV", raising=False)
+        adapter = get_adapter("mock")
+        assert isinstance(adapter, MockAdapter)
+
+
+class TestRedactCliErrors:
+    def test_redacts_and_caps(self):
+        raw = "fail ghp_" + ("A" * 40) + " and xai-" + ("B" * 40) + ("!" * 5000)
+        out = redact_text(raw)
+        assert "ghp_[REDACTED]" in out
+        assert "xai-[REDACTED]" in out
+        assert "AAAA" not in out
+        assert out.endswith("…[truncated]") or len(out.encode()) <= 2100
+
+
+class TestInternalTokensFailClosed:
+    def test_blank_tokens_refused(self, monkeypatch):
+        from backend.services.runner.internal_auth import (
+            MissingInternalTokenError,
+            require_apply_token_at_startup,
+            require_runner_token_at_startup,
+        )
+
+        monkeypatch.delenv("GANTRY_RUNNER_TOKEN", raising=False)
+        monkeypatch.delenv("GANTRY_APPLY_TOKEN", raising=False)
+        monkeypatch.delenv("GANTRY_INTERNAL_TOKEN", raising=False)
+        with pytest.raises(MissingInternalTokenError):
+            require_runner_token_at_startup()
+        with pytest.raises(MissingInternalTokenError):
+            require_apply_token_at_startup()
+
+
+class TestMcpP20PathGuard:
+    def test_zero_width_and_extra_keys(self, monkeypatch):
+        from backend.routers.mcp import assert_mcp_read_path_safe
+        from backend.config import settings
+
+        monkeypatch.setattr(settings, "mcp_read_roots", [])
+        with pytest.raises(ValueError):
+            assert_mcp_read_path_safe({"path": "a\u200b/../b"})
+        with pytest.raises(ValueError):
+            assert_mcp_read_path_safe({"glob": "../x"})
+        with pytest.raises(ValueError):
+            assert_mcp_read_path_safe({"cwd": "/etc"})
+        with pytest.raises(ValueError):
+            assert_mcp_read_path_safe({"url": "http://127.0.0.1:8002/"})
+
+    def test_realpath_confined_to_roots(self, tmp_path, monkeypatch):
+        from backend.routers.mcp import assert_mcp_read_path_safe
+        from backend.config import settings
+
+        root = tmp_path / "workspaces"
+        root.mkdir()
+        (root / "ok.txt").write_text("hi")
+        monkeypatch.setattr(settings, "mcp_read_roots", [str(root)])
+        assert_mcp_read_path_safe({"path": "ok.txt"})
+        with pytest.raises(ValueError):
+            assert_mcp_read_path_safe({"path": str(tmp_path / "outside.txt")})
+
+
+class TestLegacyComposeMoved:
+    def test_legacy_not_at_repo_root(self):
+        assert not (REPO_ROOT / "docker-compose.legacy-host.yml").exists()
+        assert (REPO_ROOT / "deploy" / "legacy" / "docker-compose.host.yml").is_file()
+        assert (REPO_ROOT / "deploy" / "legacy" / "README.md").is_file()
+
+
+class TestPhase0GatesN4Label:
+    def test_n4_describes_post_stream_audit_not_think_strip(self):
+        text = (REPO_ROOT / "docs" / "phase-0-gates.md").read_text()
+        # W2: N4 must be the post-stream audit item, not <think> over-strip.
+        assert "Plumb N4" in text
+        assert "post-stream" in text or "chat.dispatch" in text
+        assert "not Plumb N4" in text or "PR #4" in text

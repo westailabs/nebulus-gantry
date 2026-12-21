@@ -102,7 +102,8 @@ def _make_user(db, email, role):
 
 @pytest.fixture
 def owner(db):
-    return _make_user(db, "owner@test.com", "user")
+    # Plan/approve/deny are admin-only (P20-6); the "owner" in these tests is an admin.
+    return _make_user(db, "owner@test.com", "admin")
 
 
 @pytest.fixture
@@ -113,6 +114,11 @@ def other(db):
 @pytest.fixture
 def admin(db):
     return _make_user(db, "admin@test.com", "admin")
+
+
+@pytest.fixture
+def regular(db):
+    return _make_user(db, "regular@test.com", "user")
 
 
 def _client(token):
@@ -183,6 +189,16 @@ class TestPlanOnly:
         assert _approve(intruder, preview).status_code == 403
         assert intruder.get(f"/api/tasks/{data['task']['id']}").status_code == 403
         assert _client(admin[1]).get(f"/api/tasks/previews/{preview['preview_id']}").status_code == 200
+
+    def test_non_admin_cannot_create_plan_or_approve(self, regular, owner):
+        client = _client(regular[1])
+        assert client.post("/api/tasks/", json={"prompt": "x"}).status_code == 403
+        _, data = _plan(_client(owner[1]))
+        preview = data["preview"]
+        assert client.post(f"/api/tasks/{data['task']['id']}/plan").status_code == 403
+        assert _approve(client, preview).status_code == 403
+        # Non-admins may still view tasks they own — but this task is owned by admin.
+        assert client.get(f"/api/tasks/{data['task']['id']}").status_code == 403
 
     def test_admin_may_approve_another_users_preview(self, owner, admin):
         _, data = _plan(_client(owner[1]))
@@ -584,30 +600,53 @@ class TestRemoteServices:
     def test_runner_and_apply_proxy(self, owner, monkeypatch):
         calls = []
         from backend.services.runner import service as svc_mod
+        from backend.services.preview_store import content_hash as hash_payload
 
-        def fake_post(url, body):
+        def fake_post(url, body, *, token):
+            assert token
             calls.append(url)
+            if url.endswith("/internal/ensure_worktree"):
+                path = get_or_create_worktree(body["task_id"])
+                return {"task_id": body["task_id"], "worktree_path": str(path)}
             if url.endswith("/internal/plan"):
-                return {"diff": make_file_diff("remote.txt", None, "r\n"), "steps": ["s"], "summary": "remote"}
-            return svc_mod.apply_diff(body["preview_id"], body["diff"], body["worktree_path"]).to_dict()
+                return {
+                    "diff": make_file_diff("remote.txt", None, "r\n"),
+                    "steps": ["s"],
+                    "summary": "remote",
+                    "adapter": "mock",
+                }
+            payload = body["payload"]
+            assert hash_payload(payload) == body["content_hash"]
+            return svc_mod.apply_diff(
+                body["preview_id"], payload["diff"], payload["worktree_path"]
+            ).to_dict()
 
+        monkeypatch.setenv("GANTRY_RUNNER_TOKEN", "runner-tok")
+        monkeypatch.setenv("GANTRY_APPLY_TOKEN", "apply-tok")
         monkeypatch.setattr(settings, "runner_url", "http://gantry-runner:8001")
         monkeypatch.setattr(settings, "apply_url", "http://gantry-apply:8002")
         monkeypatch.setattr(svc_mod, "_post_remote", fake_post)
         client = _client(owner[1])
         _, data = _plan(client)
         assert _approve(client, data["preview"]).status_code == 200
-        assert calls == ["http://gantry-runner:8001/internal/plan", "http://gantry-apply:8002/internal/apply"]
+        assert calls == [
+            "http://gantry-apply:8002/internal/ensure_worktree",
+            "http://gantry-runner:8001/internal/plan",
+            "http://gantry-apply:8002/internal/apply",
+        ]
         assert (Path(data["preview"]["payload"]["worktree_path"]) / "remote.txt").read_text() == "r\n"
 
     def test_runner_app_plan_and_token(self, monkeypatch):
         from backend import runner_app
 
-        monkeypatch.setattr(settings, "internal_token", "tok")
+        monkeypatch.setenv("GANTRY_RUNNER_TOKEN", "tok")
         client = TestClient(runner_app.app)
         worktree = get_or_create_worktree("task-r1")
         body = {"task_id": "task-r1", "prompt": "hi", "worktree_path": str(worktree)}
-        assert client.get("/health").json()["service"] == "gantry-runner"
+        health = client.get("/health").json()
+        assert health["service"] == "gantry-runner"
+        assert health["mock_adapter"] is True
+        assert health["warning"] == "MOCK_ADAPTER_ACTIVE"
         assert client.post("/internal/plan", json=body).status_code == 401
         resp = client.post("/internal/plan", json=body, headers={"X-Gantry-Internal-Token": "tok"})
         assert resp.status_code == 200
@@ -616,17 +655,38 @@ class TestRemoteServices:
         bad = dict(body, worktree_path="/tmp")
         assert client.post("/internal/plan", json=bad, headers={"X-Gantry-Internal-Token": "tok"}).status_code == 400
 
-    def test_apply_app_applies_once(self):
+    def test_apply_app_applies_once_and_validates_hash(self, monkeypatch):
         from backend import apply_app
+        from backend.services.preview_store import content_hash as hash_payload
 
+        monkeypatch.setenv("GANTRY_APPLY_TOKEN", "atok")
         client = TestClient(apply_app.app)
         worktree = get_or_create_worktree("task-a1")
         diff = make_file_diff(MOCK_FILENAME, None, "z\n")
-        body = {"preview_id": "prev-a1", "content_hash": "h", "diff": diff, "worktree_path": str(worktree)}
+        payload = {
+            "task_id": "task-a1",
+            "diff": diff,
+            "plan": {"steps": [], "summary": "", "adapter": "mock"},
+            "worktree_path": str(worktree),
+        }
+        body = {
+            "preview_id": "prev-a1",
+            "content_hash": hash_payload(payload),
+            "payload": payload,
+        }
+        headers = {"X-Gantry-Internal-Token": "atok"}
         assert client.get("/health").json()["service"] == "gantry-apply"
-        first = client.post("/internal/apply", json=body).json()
-        second = client.post("/internal/apply", json=body).json()
+        assert client.post("/internal/apply", json=body).status_code == 401
+        first = client.post("/internal/apply", json=body, headers=headers).json()
+        second = client.post("/internal/apply", json=body, headers=headers).json()
         assert first["applied"] is True and second["applied"] is False and second["already_applied"] is True
         assert (worktree / MOCK_FILENAME).read_text() == "z\n"
-        bad = dict(body, preview_id="prev-a2", diff=make_file_diff(MOCK_FILENAME, None, "q\n"))
-        assert client.post("/internal/apply", json=bad).status_code == 422
+        mismatched = dict(body, content_hash="0" * 64)
+        assert client.post("/internal/apply", json=mismatched, headers=headers).status_code == 422
+        bad_payload = dict(payload, diff=make_file_diff(MOCK_FILENAME, None, "q\n"))
+        bad = {
+            "preview_id": "prev-a2",
+            "content_hash": hash_payload(bad_payload),
+            "payload": bad_payload,
+        }
+        assert client.post("/internal/apply", json=bad, headers=headers).status_code == 422

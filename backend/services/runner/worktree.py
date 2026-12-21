@@ -56,8 +56,10 @@ def get_or_create_worktree(
 ) -> Path:
     """Return the task's worktree, creating it on first use.
 
-    With ``source`` (a read-only git checkout) the worktree is a local clone of
-    it; otherwise an empty git repository. The source is never written.
+    Only gantry-apply may call this (api/runner mount the worktree root
+    read-only). With ``source`` (a read-only git checkout) the worktree is a
+    local clone of it; otherwise an empty git repository. The source is never
+    written.
     """
     path = worktree_path_for(task_id, root)
     if (path / ".git").exists():
@@ -69,3 +71,14 @@ def get_or_create_worktree(
         path.mkdir(parents=True, exist_ok=True)
         _git(["init", "--quiet"], path)
     return path.resolve()
+
+
+def remove_worktree(task_id: str, *, root: str | Path | None = None) -> None:
+    """Delete a task worktree directory (apply-only writer)."""
+    import shutil
+
+    path = worktree_path_for(task_id, root)
+    # Refuse to remove anything outside the configured root.
+    assert_within_root(path, root)
+    if path.exists():
+        shutil.rmtree(path)

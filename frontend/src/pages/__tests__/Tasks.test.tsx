@@ -31,6 +31,9 @@ describe('Tasks page', () => {
   it('renders task prompt and create button', async () => {
     render(<Tasks />);
     expect(screen.getByRole('heading', { name: 'Tasks' })).toBeInTheDocument();
+    expect(screen.getByTestId('mock-adapter-banner')).toHaveTextContent(
+      /MOCK_ADAPTER_ACTIVE/,
+    );
     expect(screen.getByLabelText(/new task prompt/i)).toBeInTheDocument();
     expect(
       screen.getByRole('button', { name: /create & plan/i }),

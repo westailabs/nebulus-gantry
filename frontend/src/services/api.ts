@@ -520,7 +520,7 @@ export const overlordApi = {
       body: JSON.stringify({ task }),
     }),
 
-  approvePreview: (previewId: string, contentHash?: string) =>
+  approvePreview: (previewId: string, contentHash?: string, confirm = true) =>
     fetchApi<{
       preview_id: string;
       content_hash: string;
@@ -532,6 +532,7 @@ export const overlordApi = {
       method: 'POST',
       body: JSON.stringify({
         ...(contentHash ? { content_hash: contentHash } : {}),
+        confirm,
       }),
     }),
 

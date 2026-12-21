@@ -1,0 +1,25 @@
+# Opt-in egress override (OFF by default). Enables host reachability for host Ollama
+# and/or a host-installed Grok CLI. Attach only when you explicitly need it:
+#
+#   docker compose -f docker-compose.yml -f docker-compose.egress.yml up --build
+#
+# This removes the default "no host egress from gantry-internal" posture for the
+# services listed below. Prefer binding host LLM services to 127.0.0.1 and
+# documenting the allowlist you actually need.
+#
+# Note: gantry-internal stays `internal: true` for runner/apply/ollama; only
+# gantry-api is given an extra non-internal network path via host-gateway.
+
+services:
+  gantry-api:
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    environment:
+      # Example: host Ollama on loopback. Override in .env as needed.
+      NEBULUS_LLM_URL: ${NEBULUS_LLM_URL:-http://host.docker.internal:11434}
+
+  gantry-runner:
+    # Grok CLI may need outbound HTTPS; attach to the edge network for egress.
+    networks:
+      - gantry-internal
+      - gantry-edge

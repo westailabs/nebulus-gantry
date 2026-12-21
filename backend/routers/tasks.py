@@ -1,7 +1,7 @@
 """Runner task API: plan -> frozen preview -> approve/deny -> apply once.
 
-All routes require a logged-in user; a task or preview is visible to its creator
-and to admins. Approve/deny follow the same rule (enforced by the preview store).
+GET routes: a task or preview is visible to its creator and to admins.
+Mutating routes (create/plan/approve/deny/apply) are **admin-only** (P20-6).
 Gated state changes write ``record_required`` audit events first and fail closed.
 """
 from __future__ import annotations
@@ -15,6 +15,7 @@ from sqlalchemy.orm import Session as DBSession
 
 from backend.dependencies import get_db
 from backend.models.audit_event import AuditEvent
+from backend.routers.admin import require_admin
 from backend.routers.auth import get_current_user
 from backend.schemas.tasks import ApprovePreviewRequest, CreateTaskRequest
 from backend.services.audit_service import AuditService, AuditWriteError, client_ip, event_to_dict
@@ -118,7 +119,7 @@ def _load_preview(svc: RunnerService, preview_id: str, user) -> ActionPreview:
 @router.post("/", status_code=201)
 def create_task(
     body: CreateTaskRequest,
-    user=Depends(get_current_user),
+    user=Depends(require_admin),
     svc: RunnerService = Depends(get_runner_service),
 ):
     try:
@@ -155,7 +156,7 @@ def get_preview(
 def deny_preview(
     preview_id: str,
     request: Request,
-    user=Depends(get_current_user),
+    user=Depends(require_admin),
     svc: RunnerService = Depends(get_runner_service),
     db: DBSession = Depends(get_db),
 ):
@@ -177,7 +178,7 @@ def approve_preview(
     preview_id: str,
     body: ApprovePreviewRequest,
     request: Request,
-    user=Depends(get_current_user),
+    user=Depends(require_admin),
     svc: RunnerService = Depends(get_runner_service),
     db: DBSession = Depends(get_db),
 ):
@@ -196,17 +197,25 @@ def approve_preview(
         )
     except (PreviewError, AuditWriteError, RunnerError) as exc:
         if isinstance(exc, (ApplyError, InvalidDiffError, RemoteServiceError)):
-            AuditService(db).record(
-                "runner.apply_result",
-                user,
-                resource_type=RESOURCE_TYPE,
-                ip_address=client_ip(request),
-                detail={"preview_id": preview_id, "task_id": task_id, "outcome": "error", "error": str(exc)[:300]},
-            )
+            try:
+                AuditService(db).record_required(
+                    "runner.apply_result",
+                    user=user,
+                    resource_type=RESOURCE_TYPE,
+                    ip_address=client_ip(request),
+                    detail={
+                        "preview_id": preview_id,
+                        "task_id": task_id,
+                        "outcome": "error",
+                        "error": str(exc)[:300],
+                    },
+                )
+            except AuditWriteError:
+                pass
         raise _preview_http_error(exc) from exc
-    AuditService(db).record(
+    AuditService(db).record_required(
         "runner.apply_result",
-        user,
+        user=user,
         resource_type=RESOURCE_TYPE,
         ip_address=client_ip(request),
         detail={
@@ -233,7 +242,7 @@ def get_task(
 def plan_task(
     task_id: str,
     request: Request,
-    user=Depends(get_current_user),
+    user=Depends(require_admin),
     svc: RunnerService = Depends(get_runner_service),
     db: DBSession = Depends(get_db),
 ):
@@ -241,7 +250,16 @@ def plan_task(
     task = _load_task(svc, task_id, user)
     hook = _audit_hook(db, request, user, task.id)
     try:
-        hook("runner.plan", {"adapter": _adapter_name()})
+        from backend.config import settings
+
+        hook(
+            "runner.plan",
+            {
+                "adapter": _adapter_name(),
+                "mock_adapter": settings.runner_adapter == "mock",
+                "gantry_env": settings.gantry_env or None,
+            },
+        )
         task, preview = svc.run_plan(task.id, actor_id=user.id, actor_role=user.role)
         try:
             hook("runner.preview", {"preview_id": preview.preview_id, "content_hash": preview.content_hash})

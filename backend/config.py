@@ -190,21 +190,30 @@ def _get_bool_env(name: str, default: bool = False) -> bool:
 
 
 def _get_runner_adapter() -> str:
-    """Runner adapter (GANTRY_RUNNER_ADAPTER): ``mock`` (default, offline) or ``grok``."""
+    """Runner adapter (GANTRY_RUNNER_ADAPTER): ``mock`` (default, offline) or ``grok``.
+
+    Mock stays the local-testing default; ``get_adapter()`` refuses it when
+    ``GANTRY_ENV=production``.
+    """
     return (os.getenv("GANTRY_RUNNER_ADAPTER") or "mock").strip().lower()
+
+
+def _get_gantry_env() -> str:
+    """Deployment label (GANTRY_ENV). Empty for local; ``production`` refuses mock."""
+    return (os.getenv("GANTRY_ENV") or "").strip().lower()
 
 
 def _get_worktree_root() -> str:
     """Writable root for per-task worktrees (GANTRY_WORKTREE_ROOT).
 
-    Defaults to ``/worktrees`` inside a container and ``<data dir>/worktrees`` otherwise.
-    Workspace source mounts stay read-only; only this volume is written.
+    Defaults to ``/var/lib/gantry/worktrees`` inside a container and
+    ``<data dir>/worktrees`` otherwise. Only gantry-apply mounts this RW.
     """
     explicit = (os.getenv("GANTRY_WORKTREE_ROOT") or "").strip()
     if explicit:
         return explicit
     if Path("/.dockerenv").exists():
-        return "/worktrees"
+        return "/var/lib/gantry/worktrees"
     return str(DATA_DIR / "worktrees")
 
 
@@ -222,6 +231,19 @@ def _get_preview_ttl_seconds() -> int:
     """Preview lifetime (GANTRY_PREVIEW_TTL_SECONDS). Default 900s; invalid or <1 falls back to default."""
     value = _get_int_env("GANTRY_PREVIEW_TTL_SECONDS", DEFAULT_PREVIEW_TTL_SECONDS)
     return value if value >= 1 else DEFAULT_PREVIEW_TTL_SECONDS
+
+
+def _get_mcp_read_roots() -> list[str]:
+    """Absolute roots MCP read tools may realpath into (GANTRY_MCP_READ_ROOTS)."""
+    return _csv_env("GANTRY_MCP_READ_ROOTS") or (["/workspaces"] if Path("/.dockerenv").exists() else [])
+
+
+def _token_env(*names: str) -> str:
+    for name in names:
+        value = (os.getenv(name) or "").strip()
+        if value:
+            return value
+    return ""
 
 
 @dataclass
@@ -244,14 +266,31 @@ class Settings:
     demo_firm_name: str = field(default_factory=_get_demo_firm_name)
     # Phase 1A runner (plan -> frozen preview -> approve/deny -> apply once).
     runner_adapter: str = field(default_factory=_get_runner_adapter)
+    gantry_env: str = field(default_factory=_get_gantry_env)
     worktree_root: str = field(default_factory=_get_worktree_root)
     grok_binary: str = field(default_factory=lambda: (os.getenv("GANTRY_GROK_BINARY") or "grok").strip() or "grok")
     # Empty URL means in-process; set to proxy plan/apply to the runner/apply services.
     runner_url: str = field(default_factory=lambda: _get_url_env("GANTRY_RUNNER_URL"))
     apply_url: str = field(default_factory=lambda: _get_url_env("GANTRY_APPLY_URL"))
-    internal_token: str = field(default_factory=lambda: (os.getenv("GANTRY_INTERNAL_TOKEN") or "").strip(), repr=False)
+    # Separate secrets for runner vs apply (legacy GANTRY_INTERNAL_TOKEN accepted as fallback).
+    runner_token: str = field(
+        default_factory=lambda: _token_env("GANTRY_RUNNER_TOKEN", "GANTRY_INTERNAL_TOKEN"),
+        repr=False,
+    )
+    apply_token: str = field(
+        default_factory=lambda: _token_env("GANTRY_APPLY_TOKEN", "GANTRY_INTERNAL_TOKEN"),
+        repr=False,
+    )
+    # Deprecated alias kept for older call sites; prefer runner_token / apply_token.
+    internal_token: str = field(
+        default_factory=lambda: _token_env(
+            "GANTRY_INTERNAL_TOKEN", "GANTRY_RUNNER_TOKEN", "GANTRY_APPLY_TOKEN"
+        ),
+        repr=False,
+    )
     runner_tasks_file: str = field(default_factory=lambda: (os.getenv("GANTRY_RUNNER_TASKS_FILE") or "").strip())
     preview_ttl_seconds: int = field(default_factory=_get_preview_ttl_seconds)
+    mcp_read_roots: list[str] = field(default_factory=_get_mcp_read_roots)
     connectors_enabled: bool = field(default_factory=lambda: _get_bool_env("GANTRY_CONNECTORS_ENABLED"))
     projects_allowed: list[str] = field(default_factory=_get_projects_allowed)
     openrouter_enabled: bool = field(default_factory=lambda: _get_bool_env("GANTRY_OPENROUTER_ENABLED"))

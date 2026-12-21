@@ -36,17 +36,29 @@ ACTION_MCP_EXECUTE = "mcp.execute_tool"
 
 _PATH_ARG_KEYS = frozenset(
     {
-        "path", "file", "filename", "filepath", "target", "uri",
-        "dir", "directory", "folder",
+        "path", "paths", "file", "filename", "filepath", "target", "uri", "url",
+        "dir", "directory", "folder", "source", "root", "cwd", "workdir",
+        "glob", "pattern", "location",
     }
 )
 _PATH_ARG_SUFFIXES = (
-    "_path", "_file", "_filepath", "_filename", "_uri",
-    "_dir", "_directory", "_folder",
+    "_path", "_paths", "_file", "_filepath", "_filename", "_uri", "_url",
+    "_dir", "_directory", "_folder", "_root", "_cwd", "_glob", "_pattern",
+    "_location", "_source",
+)
+# Keys that look path-like but are not on the allowlist are denied by default.
+_PATHISH_KEY_RE = re.compile(
+    r"(?:^|_)(?:path|paths|file|filepath|filename|uri|url|dir|directory|folder|"
+    r"root|cwd|workdir|glob|pattern|location|source)s?$",
+    re.IGNORECASE,
 )
 _MAX_DECODE_ROUNDS = 8
 _DRIVE_RE = re.compile(r"^[a-z]:")
 _SCHEME_RE = re.compile(r"^([a-z][a-z0-9+.\-]*):(?://)?", re.IGNORECASE)
+_ZERO_WIDTH_CHARS = (
+    "\u200b", "\u200c", "\u200d", "\ufeff", "\u2060", "\u180e",
+    "\u200e", "\u200f", "\u00ad",
+)
 
 
 class ExecuteToolRequest(BaseModel):
@@ -71,7 +83,23 @@ def get_mcp_client() -> MCPClient:
 
 def _is_path_arg_key(key: str) -> bool:
     lowered = str(key).strip().lower()
-    return lowered in _PATH_ARG_KEYS or lowered.endswith(_PATH_ARG_SUFFIXES)
+    if lowered in _PATH_ARG_KEYS or lowered.endswith(_PATH_ARG_SUFFIXES):
+        return True
+    # Deny unknown path-like keys by default (P20-4).
+    if _PATHISH_KEY_RE.search(lowered.replace("-", "_")):
+        raise ValueError(f"Unrecognized path-like argument key {key!r} refused")
+    return False
+
+
+def _strip_invisible(text: str) -> str:
+    for ch in _ZERO_WIDTH_CHARS:
+        text = text.replace(ch, "")
+    cleaned: list[str] = []
+    for ch in text:
+        if unicodedata.category(ch) in ("Cf", "Cc"):
+            continue
+        cleaned.append(ch)
+    return "".join(cleaned)
 
 
 def _decode_path_value(raw: str) -> str:
@@ -87,29 +115,66 @@ def _decode_path_value(raw: str) -> str:
     else:
         raise ValueError("Invalid path encoding")
     text = unicodedata.normalize("NFKC", text)
+    stripped = _strip_invisible(text)
+    if stripped != text:
+        # Invisible / format chars are a bypass attempt — refuse, do not silently strip.
+        raise ValueError("Invalid path")
     if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in text):
         raise ValueError("Invalid path")
     return text.replace("\\", "/")
 
 
+def _assert_realpath_in_roots(candidate: str) -> None:
+    """When GANTRY_MCP_READ_ROOTS is set, require realpath under an allowed root."""
+    from pathlib import Path
+
+    from backend.config import settings
+
+    roots = [Path(r).resolve() for r in (settings.mcp_read_roots or [])]
+    if not roots:
+        return
+    # Relative paths are joined under the first root for confinement checks.
+    path = Path(candidate)
+    if not path.is_absolute():
+        path = roots[0] / path
+    try:
+        real = path.resolve(strict=False)
+    except OSError as exc:
+        raise ValueError("Invalid path") from exc
+    if real.is_symlink():
+        raise ValueError("Symlink paths rejected for MCP reads")
+    for root in roots:
+        try:
+            real.relative_to(root)
+            return
+        except ValueError:
+            continue
+    raise ValueError("Path escapes allowed MCP read roots")
+
+
 def _assert_one_path_safe(raw: str) -> None:
     text = _decode_path_value(raw).strip()
     scheme = _SCHEME_RE.match(text)
-    if scheme and scheme.group(1).lower() == "file":
+    if scheme:
+        scheme_name = scheme.group(1).lower()
+        if scheme_name != "file":
+            # Non-file URIs (http/https/…) are refused for MCP path args (P20-4).
+            raise ValueError("Non-file URIs rejected for MCP reads")
         text = text[scheme.end():]
         # ``file:/etc/x`` and ``file:///etc/x`` are both absolute.
         if not text.startswith("/"):
             text = "/" + text
-    elif scheme and "://" in text[: scheme.end()]:
-        # Non-file URI: only the path part is meaningful for traversal.
-        text = text[scheme.end():].split("?", 1)[0].split("#", 1)[0]
-        for seg in text.split("/"):
-            _assert_segment_safe(seg)
-        return
     if text.startswith("~") or text.startswith("/") or _DRIVE_RE.match(text.lower()):
-        raise ValueError("Absolute paths rejected for MCP reads (Phase 0)")
+        # Absolute paths only allowed when confined to configured roots.
+        from backend.config import settings
+
+        if not settings.mcp_read_roots:
+            raise ValueError("Absolute paths rejected for MCP reads (Phase 0)")
+        _assert_realpath_in_roots(text)
+        return
     for seg in text.split("/"):
         _assert_segment_safe(seg)
+    _assert_realpath_in_roots(text)
 
 
 def _assert_segment_safe(seg: str) -> None:
@@ -135,15 +200,14 @@ def _walk_path_args(value: Any, *, in_path_key: bool) -> None:
 
 
 def assert_mcp_read_path_safe(args: dict[str, Any] | None) -> None:
-    """Reject path-traversal and absolute paths on MCP read tool args.
+    """Reject path-traversal, absolute escapes, non-file URIs, and invisible chars.
 
-    Phase 0 cheap confinement: Gantry does not know the MCP server's roots,
-    so absolute paths are refused and ``..`` segments are rejected. Values are
-    percent-decoded (repeatedly), NFKC-normalized and backslash-normalized
-    before checks. Path-like keys are the known set plus any key ending in
-    ``_path`` / ``_file`` / ``_filepath`` / ``_filename`` / ``_uri`` (and
-    dir/folder variants), including inside nested dicts and lists. Deeper root
-    confinement is a Phase 1 follow-up once roots are advertised.
+    Values are percent-decoded (repeatedly), NFKC-normalized, and checked for
+    zero-width / soft-hyphen / format characters (refused, not stripped).
+    Path-like keys include the known set plus suffix matches; unrecognized
+    path-like keys are denied. Non-file URIs are refused. When
+    ``GANTRY_MCP_READ_ROOTS`` is set, realpaths must stay under those roots
+    (symlinks included via resolve).
     """
     _walk_path_args(args or {}, in_path_key=False)
 

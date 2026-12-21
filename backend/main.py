@@ -49,4 +49,18 @@ app.include_router(health.router)
 
 @app.get("/health")
 def health_check():
-    return {"status": "healthy"}
+    adapter = getattr(settings, "runner_adapter", None)
+    if not isinstance(adapter, str) or not adapter:
+        adapter = "mock"
+    gantry_env = getattr(settings, "gantry_env", None)
+    if not isinstance(gantry_env, str):
+        gantry_env = None
+    payload = {
+        "status": "healthy",
+        "runner_adapter": adapter,
+        "mock_adapter": adapter == "mock",
+        "gantry_env": gantry_env or None,
+    }
+    if adapter == "mock":
+        payload["warning"] = "MOCK_ADAPTER_ACTIVE"
+    return payload

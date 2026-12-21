@@ -143,9 +143,13 @@ class DispatchPreviewResponse(BaseModel):
 
 
 class ApprovePreviewRequest(BaseModel):
-    """Explicit approve step for a frozen preview (created → approved)."""
+    """Explicit approve step for a frozen preview (created → approved).
+
+    Requires ``confirm: true`` (R3-4 / P20-6) as a separate confirm step.
+    """
 
     content_hash: str | None = None
+    confirm: bool = False
 
 
 class CreateHaltPreviewRequest(BaseModel):

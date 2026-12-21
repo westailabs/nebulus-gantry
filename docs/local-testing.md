@@ -30,22 +30,20 @@ The only published port is **gantry-web** (default `127.0.0.1:3002`).
 
 1. Install Docker Desktop (or Colima / OrbStack) with Compose v2.
 2. Clone the repo; images are multi-arch (`linux/arm64`).
-3. Same port notes as WSL2. To point at a host Ollama:
-
-   ```bash
-   export NEBULUS_LLM_URL=http://host.docker.internal:11434
-   ```
-
-   Compose adds `host.docker.internal:host-gateway` for Linux/WSL compatibility.
+3. Same port notes as WSL2. Host Ollama / `host.docker.internal` is **opt-in**
+   via `docker-compose.egress.yml` (off by default; see below).
 
 ## Start the stack
 
 ```bash
 cp .env.example .env
+# Required: separate internal tokens (blank refused at start)
+# openssl rand -hex 32  → GANTRY_RUNNER_TOKEN and GANTRY_APPLY_TOKEN
 # Optional: change published port if 3002 is taken
 # GANTRY_HOST_PORT=3010
 
-# Dry-run: print mounts (and RO flags), bind address, port, profiles
+# Dry-run: print mounts (and RO flags), bind address, port, profiles;
+# also notes creating ./workspaces if missing (bind-mount overrides)
 ./scripts/gantry-start --dry-run
 # or: make dry-run
 
@@ -57,15 +55,34 @@ cp .env.example .env
 
 Open `http://127.0.0.1:3002/` (or your `GANTRY_HOST_PORT`).
 
-Create an admin user if needed (see README), then sign in.
+Create an **admin** user if needed (see README), then sign in. Task
+plan/approve/apply are **admin-only**.
 
-Optional Ollama profile (in-compose LLM):
+Optional Ollama profile (in-compose LLM on the internal network):
 
 ```bash
 ./scripts/gantry-start --detach --profile ollama
 ```
 
-Default runner adapter is **mock** (`GANTRY_RUNNER_ADAPTER=mock`).
+Default runner adapter is **mock** (`GANTRY_RUNNER_ADAPTER=mock`). Health and
+the Tasks UI show `MOCK_ADAPTER_ACTIVE`. Mock is refused when
+`GANTRY_ENV=production`.
+
+### Host LLM / egress (opt-in)
+
+`gantry-internal` is `internal: true` (no host egress). To reach a host Ollama
+or give the Grok adapter outbound access:
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.egress.yml up --build -d
+```
+
+**Note:** when other host services listen on `0.0.0.0`, containers on an
+internal network still cannot reach them. Prefer binding host LLM/dev services
+to `127.0.0.1` and only enabling the egress override when needed.
+
+Workspaces use the named volume `gantry-workspaces` (avoids `compose up`
+failing when `./workspaces` is missing).
 
 ## Smoke test (mock adapter)
 
@@ -133,7 +150,9 @@ deletes task worktrees and SQLite data.
 |---------|-----|
 | Port 3002 in use | `GANTRY_HOST_PORT=3010` (and matching `CORS_ORIGINS`) |
 | Cannot reach API from browser | Use the **web** URL only; api/runner/apply are internal |
-| Want host Ollama | `NEBULUS_LLM_URL=http://host.docker.internal:11434` |
+| Want host Ollama | Use `docker-compose.egress.yml` + `NEBULUS_LLM_URL=http://host.docker.internal:11434` |
+| compose up fails on tokens | Set `GANTRY_RUNNER_TOKEN` and `GANTRY_APPLY_TOKEN` in `.env` |
+| MOCK_ADAPTER_ACTIVE | Expected locally; set `GANTRY_RUNNER_ADAPTER=grok` or refuse via `GANTRY_ENV=production` |
 | Want in-compose Ollama | `--profile ollama` and point LLM URL at `http://ollama:11434` |
 | Admin Docker buttons dead | Expected: `GANTRY_DOCKER_HOST` unset; no docker.sock |
 | Smoke login fails | Set `GANTRY_SMOKE_EMAIL` / `GANTRY_SMOKE_PASSWORD` |

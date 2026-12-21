@@ -47,8 +47,20 @@ export function Tasks() {
       <h1 className="text-xl font-semibold tracking-wide">Tasks</h1>
       <p className="mt-1 text-sm text-gray-400">
         Plan with the runner, review the frozen diff, then deny or approve.
-        Approve requires a separate confirmation step.
+        Approve requires a separate confirmation step. Admin only.
       </p>
+
+      <div
+        className="mt-3 rounded border border-amber-700/50 bg-amber-950/30 px-3 py-2 text-sm text-amber-100"
+        role="status"
+        data-testid="mock-adapter-banner"
+      >
+        Runner adapter defaults to <strong>mock</strong> for local testing
+        (<code className="text-amber-50">MOCK_ADAPTER_ACTIVE</code>). Set{" "}
+        <code className="text-amber-50">GANTRY_RUNNER_ADAPTER=grok</code> for the
+        real CLI. Mock is refused when{" "}
+        <code className="text-amber-50">GANTRY_ENV=production</code>.
+      </div>
 
       {error && (
         <div

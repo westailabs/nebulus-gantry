@@ -70,6 +70,7 @@ describe('overlordApi.haltAll (R1)', () => {
     );
     expect(JSON.parse(fetchMock.mock.calls[1][1].body as string)).toEqual({
       content_hash: 'hash-1',
+      confirm: true,
     });
 
     expect(fetchMock.mock.calls[2][0]).toBe(
