@@ -365,14 +365,14 @@ def find_applied_marker(
 
 
 def _durable_apply_completed(detail: dict, pending_id: int) -> bool:
-    """True when the worktree marker proves this pending apply (Plumb R7-2)."""
+    """True when worktree proof shows this pending apply (Plumb R8-1 / R8-2)."""
     preview_id = detail.get("preview_id")
     task_id = detail.get("task_id")
     if not preview_id or not task_id:
         return False
-    from backend.services.runner.apply_service import preview_apply_proof_valid
+    from backend.services.runner.apply_service import preview_apply_completed
 
-    return preview_apply_proof_valid(str(preview_id), str(task_id), int(pending_id))
+    return preview_apply_completed(str(preview_id), str(task_id), int(pending_id))
 
 
 def ensure_pending_apply_result(

@@ -49,6 +49,32 @@ if [ "$cmd" = "volume" ]; then
     exit 0
   fi
 fi
+if [ "$cmd" = "run" ]; then
+  if [ "${GANTRY_FAKE_VOLUME_FAIL:-}" = "1" ]; then
+    echo "volume missing" >&2
+    exit 1
+  fi
+  mkdir -p "$GANTRY_FAKE_VOLUME_MOUNT"
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --rm) shift ;;
+      --user|-u|-v|--volume|-e|--env|-w|--workdir) shift; shift ;;
+      --user=*|--volume=*|-v=*|-e=*|-w=*) shift ;;
+      -*) shift ;;
+      *) break ;;
+    esac
+  done
+  if [ "$#" -gt 0 ]; then shift; fi
+  rewritten=""
+  for arg in "$@"; do
+    case "$arg" in
+      /data/*) arg="$GANTRY_FAKE_VOLUME_MOUNT/${arg#/data/}" ;;
+    esac
+    set -- "$@" "$arg"
+    shift
+  done
+  exec "$@"
+fi
 exit 0
 '''
 

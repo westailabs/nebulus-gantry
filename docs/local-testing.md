@@ -52,6 +52,8 @@ cp .env.example .env
 # Default gate: ~/.nebulus/bin/colima_vm_firewall_gate.py
 # Override path: GANTRY_FW_GATE_PATH=...
 # Non-Nebulus hosts only: GANTRY_SKIP_FW_GATE=1 (exact value; WARNING + audit row)
+# Skip audit is written with a short-lived `docker run` that mounts gantry-data
+# (host volume paths are not visible on Colima). Unverified on real Colima.
 # Gate timeout: GANTRY_FW_GATE_TIMEOUT_SECONDS (default 30; fail closed)
 ./scripts/gantry-start --detach
 # or: make start

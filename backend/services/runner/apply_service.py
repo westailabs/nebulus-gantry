@@ -46,6 +46,15 @@ def _marker_path(worktree: Path, preview_id: str) -> Path:
     return worktree / ".git" / "gantry" / f"applied-{safe}.json"
 
 
+def _intent_path(worktree: Path, preview_id: str) -> Path:
+    safe = validate_task_id(preview_id)
+    return worktree / ".git" / "gantry" / f"applying-{safe}.json"
+
+
+def apply_commit_message(preview_id: str) -> str:
+    return f"gantry apply {preview_id}"
+
+
 def preview_apply_marker_exists(preview_id: str, task_id: str) -> bool:
     """True when the durable worktree apply marker for this preview exists."""
     try:
@@ -71,26 +80,124 @@ def _commit_exists(worktree: Path, sha: str) -> bool:
     return proc.returncode == 0
 
 
+def _commit_subject(worktree: Path, sha: str) -> str:
+    proc = subprocess.run(
+        ["git", "log", "-1", "--format=%s", sha],
+        cwd=worktree,
+        capture_output=True,
+        text=True,
+        timeout=_GIT_TIMEOUT,
+        check=False,
+    )
+    if proc.returncode != 0:
+        return ""
+    return proc.stdout.strip()
+
+
+def _blob_at_commit(worktree: Path, sha: str, rel: str) -> bytes | None:
+    proc = subprocess.run(
+        ["git", "cat-file", "-p", f"{sha}:{rel}"],
+        cwd=worktree,
+        capture_output=True,
+        timeout=_GIT_TIMEOUT,
+        check=False,
+    )
+    if proc.returncode != 0:
+        return None
+    return proc.stdout
+
+
+def _tree_hash_at_commit(worktree: Path, sha: str, paths: list[str]) -> str:
+    """Hash touched paths as stored in ``sha``, matching ``_tree_hash``."""
+    digest = hashlib.sha256()
+    for rel in paths:
+        digest.update(rel.encode("utf-8") + b"\0")
+        blob = _blob_at_commit(worktree, sha, rel)
+        if blob is None:
+            digest.update(b"absent")
+            continue
+        hasher = hashlib.sha256()
+        hasher.update(blob)
+        digest.update(hasher.digest())
+    return digest.hexdigest()
+
+
+def _find_apply_commit(worktree: Path, preview_id: str) -> str | None:
+    proc = subprocess.run(
+        ["git", "log", "--format=%H%x00%s"],
+        cwd=worktree,
+        capture_output=True,
+        text=True,
+        timeout=_GIT_TIMEOUT,
+        check=False,
+    )
+    if proc.returncode != 0:
+        return None
+    expected = apply_commit_message(preview_id)
+    for line in proc.stdout.splitlines():
+        sha, _, subject = line.partition("\0")
+        if subject == expected and sha:
+            return sha
+    return None
+
+
+def _load_marker(marker: Path) -> dict | None:
+    if not marker.is_file():
+        return None
+    raw = marker.read_text(encoding="utf-8").strip()
+    if not raw:
+        return None
+    data = json.loads(raw)
+    return data if isinstance(data, dict) else None
+
+
 def preview_apply_proof_valid(preview_id: str, task_id: str, pending_id: int) -> bool:
-    """True when the marker names this pending row and its commit exists."""
+    """True when the marker names this pending row and the apply commit matches."""
     try:
         from backend.services.runner.worktree import worktree_path_for
 
         worktree = worktree_path_for(task_id)
-        marker = _marker_path(worktree, preview_id)
-        if not marker.is_file():
-            return False
-        raw = marker.read_text(encoding="utf-8").strip()
-        if not raw:
-            return False
-        data = json.loads(raw)
-        if not isinstance(data, dict):
+        data = _load_marker(_marker_path(worktree, preview_id))
+        if data is None:
             return False
         marker_pending = data.get("pending_id")
         if marker_pending is None or int(marker_pending) != int(pending_id):
             return False
         sha = str(data.get("commit_sha") or "").strip()
-        return _commit_exists(worktree, sha)
+        if not _commit_exists(worktree, sha):
+            return False
+        if _commit_subject(worktree, sha) != apply_commit_message(preview_id):
+            return False
+        paths = data.get("paths")
+        post_hash = str(data.get("post_hash") or "").strip()
+        if not isinstance(paths, list) or not post_hash:
+            return False
+        return _tree_hash_at_commit(worktree, sha, [str(p) for p in paths]) == post_hash
+    except Exception:
+        return False
+
+
+def preview_apply_completed(preview_id: str, task_id: str, pending_id: int) -> bool:
+    """True when apply is durable even if the marker write did not finish."""
+    if preview_apply_proof_valid(preview_id, task_id, pending_id):
+        return True
+    try:
+        from backend.services.runner.worktree import worktree_path_for
+
+        worktree = worktree_path_for(task_id)
+        if _find_apply_commit(worktree, preview_id):
+            return True
+        intent = _load_marker(_intent_path(worktree, preview_id))
+        if intent is None:
+            return False
+        intent_pending = intent.get("pending_id")
+        if intent_pending is None or int(intent_pending) != int(pending_id):
+            return False
+        paths = intent.get("paths")
+        post_hash = str(intent.get("post_hash") or "").strip()
+        if not isinstance(paths, list) or not post_hash:
+            return False
+        return _tree_hash(worktree, [str(p) for p in paths]) == post_hash
     except Exception:
         return False
 
@@ -114,7 +221,7 @@ def _commit_apply(worktree: Path, preview_id: str) -> str:
             "commit",
             "--allow-empty",
             "-m",
-            f"gantry apply {preview_id}",
+            apply_commit_message(preview_id),
         ],
         cwd=worktree,
         capture_output=True,
@@ -247,6 +354,7 @@ def apply_diff(
         with tempfile.NamedTemporaryFile("w", suffix=".patch", delete=False, encoding="utf-8") as fh:
             fh.write(diff)
             patch_file = Path(fh.name)
+        intent = _intent_path(worktree, preview_id)
         try:
             check = _git_apply(worktree, patch_file, "--check")
             if check.returncode != 0:
@@ -264,27 +372,64 @@ def apply_diff(
             except ApplyError:
                 _rollback_apply(worktree, patch_file)
                 raise
+            now = datetime.now(timezone.utc).isoformat()
+            post_hash = _tree_hash(worktree, paths)
+            intent.parent.mkdir(parents=True, exist_ok=True)
+            intent.write_text(
+                json.dumps(
+                    {
+                        "preview_id": preview_id,
+                        "pending_id": pending_id,
+                        "diff_sha256": digest,
+                        "post_hash": post_hash,
+                        "paths": paths,
+                        "applied_at": now,
+                    },
+                    indent=2,
+                ),
+                encoding="utf-8",
+            )
+            try:
+                commit_sha = _commit_apply(worktree, preview_id)
+            except Exception:
+                _rollback_apply(worktree, patch_file)
+                subprocess.run(
+                    ["git", "reset", "--hard", "HEAD"],
+                    cwd=worktree,
+                    capture_output=True,
+                    text=True,
+                    timeout=_GIT_TIMEOUT,
+                    check=False,
+                )
+                subprocess.run(
+                    ["git", "clean", "-fd"],
+                    cwd=worktree,
+                    capture_output=True,
+                    text=True,
+                    timeout=_GIT_TIMEOUT,
+                    check=False,
+                )
+                intent.unlink(missing_ok=True)
+                raise
+            marker.parent.mkdir(parents=True, exist_ok=True)
+            marker.write_text(
+                json.dumps(
+                    {
+                        "preview_id": preview_id,
+                        "pending_id": pending_id,
+                        "diff_sha256": digest,
+                        "post_hash": post_hash,
+                        "commit_sha": commit_sha,
+                        "paths": paths,
+                        "applied_at": now,
+                    },
+                    indent=2,
+                ),
+                encoding="utf-8",
+            )
+            intent.unlink(missing_ok=True)
         finally:
             patch_file.unlink(missing_ok=True)
-        now = datetime.now(timezone.utc).isoformat()
-        post_hash = _tree_hash(worktree, paths)
-        commit_sha = _commit_apply(worktree, preview_id)
-        marker.parent.mkdir(parents=True, exist_ok=True)
-        marker.write_text(
-            json.dumps(
-                {
-                    "preview_id": preview_id,
-                    "pending_id": pending_id,
-                    "diff_sha256": digest,
-                    "post_hash": post_hash,
-                    "commit_sha": commit_sha,
-                    "paths": paths,
-                    "applied_at": now,
-                },
-                indent=2,
-            ),
-            encoding="utf-8",
-        )
         return ApplyResult(
             preview_id=preview_id,
             applied=True,

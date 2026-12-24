@@ -15,7 +15,6 @@ import argparse
 import json
 import logging
 import os
-import sqlite3
 import subprocess
 import sys
 from datetime import datetime, timezone
@@ -83,59 +82,86 @@ def _data_volume_name() -> str:
     return f"{_compose_project_name()}_gantry-data"
 
 
-def _volume_mountpoint(volume: str) -> Path:
+_SKIP_AUDIT_PY = r"""
+import sqlite3
+import sys
+
+db_path, timestamp, action, detail = sys.argv[1:5]
+conn = sqlite3.connect(db_path)
+try:
+    conn.execute(
+        '''
+        CREATE TABLE IF NOT EXISTS audit_events (
+            id INTEGER PRIMARY KEY,
+            timestamp DATETIME NOT NULL,
+            user_id INTEGER,
+            user_email VARCHAR(255),
+            action VARCHAR(64) NOT NULL,
+            resource_type VARCHAR(64),
+            resource_id INTEGER,
+            doc_ids TEXT,
+            query_text TEXT,
+            detail TEXT,
+            ip_address VARCHAR(64)
+        )
+        '''
+    )
+    conn.execute(
+        "INSERT INTO audit_events (timestamp, action, detail) VALUES (?, ?, ?)",
+        (timestamp, action, detail),
+    )
+    conn.commit()
+finally:
+    conn.close()
+"""
+
+
+def _skip_audit_image() -> str:
+    raw = (os.environ.get("GANTRY_SKIP_AUDIT_IMAGE") or "").strip()
+    return raw or "python:3.12-slim"
+
+
+def _write_fw_skip_audit() -> None:
+    """Write the skip row into the API audit DB via a short-lived docker run.
+
+    Host-side volume mountpoints are not visible on Colima, so the write
+    mounts ``gantry-data`` into a throwaway container. Fail closed on error.
+    """
+    volume = _data_volume_name()
     subprocess.check_call(
         ["docker", "volume", "create", volume],
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
     )
-    out = subprocess.check_output(
-        ["docker", "volume", "inspect", "-f", "{{.Mountpoint}}", volume],
-        text=True,
-    ).strip()
-    if not out:
-        raise RuntimeError(f"docker volume {volume} has no mountpoint")
-    return Path(out)
-
-
-def _write_fw_skip_audit() -> None:
-    """Write the skip row into the API audit DB on the gantry-data volume."""
-    mount = _volume_mountpoint(_data_volume_name())
-    db_path = mount / "gantry.db"
-    db_path.parent.mkdir(parents=True, exist_ok=True)
     detail = json.dumps(
         {
             "reason": "GANTRY_SKIP_FW_GATE=1",
             "gate_path": str(_fw_gate_path()),
-            "volume": _data_volume_name(),
+            "volume": volume,
         }
     )
-    conn = sqlite3.connect(str(db_path))
-    try:
-        conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS audit_events (
-                id INTEGER PRIMARY KEY,
-                timestamp DATETIME NOT NULL,
-                user_id INTEGER,
-                user_email VARCHAR(255),
-                action VARCHAR(64) NOT NULL,
-                resource_type VARCHAR(64),
-                resource_id INTEGER,
-                doc_ids TEXT,
-                query_text TEXT,
-                detail TEXT,
-                ip_address VARCHAR(64)
-            )
-            """
-        )
-        conn.execute(
-            "INSERT INTO audit_events (timestamp, action, detail) VALUES (?, ?, ?)",
-            (datetime.now(timezone.utc).isoformat(), FW_SKIP_AUDIT_ACTION, detail),
-        )
-        conn.commit()
-    finally:
-        conn.close()
+    proc = subprocess.run(
+        [
+            "docker",
+            "run",
+            "--rm",
+            "-v",
+            f"{volume}:/data",
+            _skip_audit_image(),
+            "python3",
+            "-c",
+            _SKIP_AUDIT_PY,
+            "/data/gantry.db",
+            datetime.now(timezone.utc).isoformat(),
+            FW_SKIP_AUDIT_ACTION,
+            detail,
+        ],
+        capture_output=True,
+        text=True,
+    )
+    if proc.returncode != 0:
+        err = (proc.stderr or proc.stdout or "docker run failed").strip()
+        raise RuntimeError(err)
 
 
 def _append_log_line(path: Path, line: str) -> None:
