@@ -146,6 +146,7 @@ def _start_env(tmp_path, **extra):
         "  if [ \"$#\" -gt 0 ]; then shift; fi\n"
         "  for arg in \"$@\"; do\n"
         "    case \"$arg\" in\n"
+        "      /app/data/*) arg=\"$GANTRY_FAKE_VOLUME_MOUNT/${arg#/app/data/}\" ;;\n"
         "      /data/*) arg=\"$GANTRY_FAKE_VOLUME_MOUNT/${arg#/data/}\" ;;\n"
         "    esac\n"
         "    set -- \"$@\" \"$arg\"\n"

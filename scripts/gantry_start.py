@@ -78,10 +78,13 @@ def _compose_project_name() -> str:
 
 _VOLUME_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
 SKIP_AUDIT_IMAGE = "nebulus-gantry-backend:local"
+API_UID = 10001
+API_GID = 10001
+DEFAULT_SKIP_AUDIT_USER = f"{API_UID}:{API_GID}"
 
 
 def _validate_volume_name(name: str) -> str:
-    if "/" in name or "\\" in name or not _VOLUME_NAME_RE.match(name):
+    if "/" in name or "\\" in name or not _VOLUME_NAME_RE.fullmatch(name):
         raise RuntimeError(
             f"invalid GANTRY_DATA_VOLUME {name!r}: expected a plain docker volume name"
         )
@@ -126,11 +129,14 @@ try:
     conn.commit()
 finally:
     conn.close()
-try:
-    import os
+import os
+st = os.stat(db_path)
+if os.geteuid() == 0:
     os.chown(db_path, 10001, 10001)
-except OSError:
-    pass
+    st = os.stat(db_path)
+if os.geteuid() in (0, 10001) and (st.st_uid != 10001 or st.st_gid != 10001):
+    sys.stderr.write("gantry.db must be owned by the API user 10001:10001\n")
+    sys.exit(1)
 """
 
 
@@ -139,6 +145,23 @@ def _skip_audit_image() -> str:
     if not image or image.startswith("-"):
         raise RuntimeError("skip-audit image name must not start with '-'")
     return image
+
+
+def _skip_audit_user() -> str:
+    """API uid:gid from the image USER, never root."""
+    image = _skip_audit_image()
+    try:
+        proc = subprocess.run(
+            ["docker", "inspect", "--format", "{{.Config.User}}", image],
+            capture_output=True,
+            text=True,
+        )
+    except OSError:
+        proc = None
+    user = (proc.stdout or "").strip() if proc is not None and proc.returncode == 0 else ""
+    if not user or user in {"0", "0:0", "root", "root:root"} or user.startswith("-"):
+        user = DEFAULT_SKIP_AUDIT_USER
+    return user
 
 
 def _write_fw_skip_audit() -> None:
@@ -170,14 +193,14 @@ def _write_fw_skip_audit() -> None:
             "--pull",
             "never",
             "--user",
-            "0:0",
+            _skip_audit_user(),
             "-v",
-            f"{volume}:/data",
+            f"{volume}:/app/data",
             _skip_audit_image(),
             "python3",
             "-c",
             _SKIP_AUDIT_PY,
-            "/data/gantry.db",
+            "/app/data/gantry.db",
             datetime.now(timezone.utc).isoformat(),
             FW_SKIP_AUDIT_ACTION,
             detail,

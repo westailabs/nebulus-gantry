@@ -81,6 +81,7 @@ if [ "$cmd" = "run" ]; then
   if [ "$#" -gt 0 ]; then shift; fi
   for arg in "$@"; do
     case "$arg" in
+      /app/data/*) arg="$GANTRY_FAKE_VOLUME_MOUNT/${arg#/app/data/}" ;;
       /data/*) arg="$GANTRY_FAKE_VOLUME_MOUNT/${arg#/data/}" ;;
     esac
     set -- "$@" "$arg"

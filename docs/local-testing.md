@@ -53,7 +53,8 @@ cp .env.example .env
 # Override path: GANTRY_FW_GATE_PATH=...
 # Non-Nebulus hosts only: GANTRY_SKIP_FW_GATE=1 (exact value; WARNING + audit row)
 # Skip audit is written with a short-lived `docker run --network none` of the
-# local nebulus-gantry-backend:local image (no pull) mounting gantry-data.
+# local nebulus-gantry-backend:local image (no pull, API user 10001:10001)
+# mounting gantry-data at /app/data.
 # Host volume paths are not visible on Colima. Unverified on real Colima.
 # Gate timeout: GANTRY_FW_GATE_TIMEOUT_SECONDS (default 30; fail closed)
 ./scripts/gantry-start --detach

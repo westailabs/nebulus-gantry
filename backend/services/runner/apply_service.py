@@ -22,6 +22,8 @@ from backend.services.runner.worktree import assert_within_root, validate_task_i
 
 _GIT_TIMEOUT = 30
 _apply_lock = threading.Lock()
+# git hash-object -t tree /dev/null — the base for a repo with no commits yet.
+EMPTY_TREE_SHA = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
 
 
 @dataclass
@@ -192,6 +194,11 @@ def _head_sha(worktree: Path) -> str:
     return proc.stdout.strip()
 
 
+def _base_sha(worktree: Path) -> str:
+    """HEAD commit, or git's empty tree when the repo has no commits yet."""
+    return _head_sha(worktree) or EMPTY_TREE_SHA
+
+
 def _preview_patch(preview_id: str, intent: dict) -> str:
     stored = intent.get("diff")
     if isinstance(stored, str) and stored.strip():
@@ -210,36 +217,51 @@ def _recompute_apply_hash(
     worktree: Path, base_sha: str, diff: str, paths: list[str]
 ) -> str | None:
     """Apply ``diff`` to ``base_sha`` in a temp worktree and hash the result."""
-    if not diff or not _commit_exists(worktree, base_sha):
+    empty_base = base_sha == EMPTY_TREE_SHA
+    if not diff or (not empty_base and not _commit_exists(worktree, base_sha)):
         return None
     tmp_parent = Path(tempfile.mkdtemp(prefix="gantry-recompute-"))
     tmp = tmp_parent / "tree"
     patch_file = tmp_parent / "preview.patch"
     try:
         patch_file.write_text(diff, encoding="utf-8")
-        add = subprocess.run(
-            ["git", "worktree", "add", "--detach", str(tmp), base_sha],
-            cwd=worktree,
-            capture_output=True,
-            text=True,
-            timeout=_GIT_TIMEOUT,
-            check=False,
-        )
-        if add.returncode != 0:
-            return None
+        if empty_base:
+            tmp.mkdir()
+            init = subprocess.run(
+                ["git", "init", "--quiet"],
+                cwd=tmp,
+                capture_output=True,
+                text=True,
+                timeout=_GIT_TIMEOUT,
+                check=False,
+            )
+            if init.returncode != 0:
+                return None
+        else:
+            add = subprocess.run(
+                ["git", "worktree", "add", "--detach", str(tmp), base_sha],
+                cwd=worktree,
+                capture_output=True,
+                text=True,
+                timeout=_GIT_TIMEOUT,
+                check=False,
+            )
+            if add.returncode != 0:
+                return None
         applied = _git_apply(tmp, patch_file)
         if applied.returncode != 0:
             return None
         return _tree_hash(tmp, paths)
     finally:
-        subprocess.run(
-            ["git", "worktree", "remove", "--force", str(tmp)],
-            cwd=worktree,
-            capture_output=True,
-            text=True,
-            timeout=_GIT_TIMEOUT,
-            check=False,
-        )
+        if not empty_base:
+            subprocess.run(
+                ["git", "worktree", "remove", "--force", str(tmp)],
+                cwd=worktree,
+                capture_output=True,
+                text=True,
+                timeout=_GIT_TIMEOUT,
+                check=False,
+            )
         shutil.rmtree(tmp_parent, ignore_errors=True)
 
 
@@ -253,6 +275,8 @@ def _intent_apply_proven(worktree: Path, preview_id: str, pending_id: int) -> bo
         return False
     paths = intent.get("paths")
     base_sha = str(intent.get("base_sha") or "").strip()
+    if not base_sha and not _head_sha(worktree):
+        base_sha = EMPTY_TREE_SHA
     if not isinstance(paths, list) or not base_sha:
         return False
     path_list = [str(p) for p in paths]
@@ -437,7 +461,7 @@ def apply_diff(
             fh.write(diff)
             patch_file = Path(fh.name)
         intent = _intent_path(worktree, preview_id)
-        base_sha = _head_sha(worktree)
+        base_sha = _base_sha(worktree)
         try:
             check = _git_apply(worktree, patch_file, "--check")
             if check.returncode != 0:
