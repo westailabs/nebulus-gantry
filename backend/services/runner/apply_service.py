@@ -182,7 +182,7 @@ def preview_apply_proof_valid(preview_id: str, task_id: str, pending_id: int) ->
 
 def _head_sha(worktree: Path) -> str:
     proc = subprocess.run(
-        ["git", "rev-parse", "HEAD"],
+        ["git", "rev-parse", "--verify", "HEAD"],
         cwd=worktree,
         capture_output=True,
         text=True,
@@ -217,7 +217,10 @@ def _recompute_apply_hash(
     worktree: Path, base_sha: str, diff: str, paths: list[str]
 ) -> str | None:
     """Apply ``diff`` to ``base_sha`` in a temp worktree and hash the result."""
-    empty_base = base_sha == EMPTY_TREE_SHA
+    head = _head_sha(worktree)
+    empty_base = base_sha == EMPTY_TREE_SHA and not head
+    if base_sha == EMPTY_TREE_SHA and head:
+        return None
     if not diff or (not empty_base and not _commit_exists(worktree, base_sha)):
         return None
     tmp_parent = Path(tempfile.mkdtemp(prefix="gantry-recompute-"))
@@ -275,8 +278,14 @@ def _intent_apply_proven(worktree: Path, preview_id: str, pending_id: int) -> bo
         return False
     paths = intent.get("paths")
     base_sha = str(intent.get("base_sha") or "").strip()
-    if not base_sha and not _head_sha(worktree):
-        base_sha = EMPTY_TREE_SHA
+    head = _head_sha(worktree)
+    if not head:
+        if not base_sha:
+            base_sha = EMPTY_TREE_SHA
+        if base_sha != EMPTY_TREE_SHA:
+            return False
+    elif base_sha != head:
+        return False
     if not isinstance(paths, list) or not base_sha:
         return False
     path_list = [str(p) for p in paths]
