@@ -1,3 +1,5 @@
+> **Historical.** Start Phase 1A via `./scripts/gantry-start` (firewall gate), not `docker compose up`.
+
 # Scaling & Performance
 
 This guide covers strategies for optimizing Nebulus Gantry for high-traffic production deployments, from single-server optimizations to multi-instance scaling.

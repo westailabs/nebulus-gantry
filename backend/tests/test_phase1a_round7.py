@@ -124,9 +124,21 @@ def _start_env(tmp_path, **extra):
     env.pop("GANTRY_INTERNAL_TOKEN", None)
     env.pop("GANTRY_SKIP_FW_GATE", None)
     fake_docker = tmp_path / "docker"
-    fake_docker.write_text("#!/bin/sh\nexit 0\n")
+    fake_docker.write_text(
+        "#!/bin/sh\n"
+        "if [ \"$1\" = volume ]; then\n"
+        "  mkdir -p \"$GANTRY_FAKE_VOLUME_MOUNT\"\n"
+        "  if [ \"$2\" = inspect ]; then echo \"$GANTRY_FAKE_VOLUME_MOUNT\"; fi\n"
+        "  exit 0\n"
+        "fi\n"
+        "exit 0\n"
+    )
     fake_docker.chmod(0o755)
+    volume = tmp_path / "gantry-data-volume"
+    volume.mkdir(exist_ok=True)
     env["PATH"] = f"{tmp_path}{os.pathsep}" + env.get("PATH", "")
+    env["GANTRY_DATA_VOLUME"] = "gantry-data"
+    env["GANTRY_FAKE_VOLUME_MOUNT"] = str(volume)
     env.update(extra)
     return env
 
@@ -319,12 +331,8 @@ class TestFirewallSkipAndTimeoutPlumbR62:
         assert proc.returncode != 0
 
     def test_skip_exact_1_warns_and_writes_audit(self, tmp_path):
-        db_path = tmp_path / "skip-audit.db"
-        env = _start_env(
-            tmp_path,
-            GANTRY_SKIP_FW_GATE="1",
-            DATABASE_URL=f"sqlite:///{db_path}",
-        )
+        env = _start_env(tmp_path, GANTRY_SKIP_FW_GATE="1")
+        volume = Path(env["GANTRY_FAKE_VOLUME_MOUNT"])
         proc = subprocess.run(
             [sys.executable, str(REPO_ROOT / "scripts" / "gantry_start.py"), "--detach"],
             env=env,
@@ -336,7 +344,7 @@ class TestFirewallSkipAndTimeoutPlumbR62:
         combined = proc.stdout + proc.stderr
         assert "WARNING" in combined
         assert "GANTRY_SKIP_FW_GATE" in combined
-        engine = create_engine(f"sqlite:///{db_path}")
+        engine = create_engine(f"sqlite:///{volume / 'gantry.db'}")
         with engine.connect() as conn:
             rows = conn.exec_driver_sql(
                 "SELECT action, detail FROM audit_events"
@@ -388,11 +396,11 @@ class TestPhase0GatesW2:
     def test_line_55_does_not_mislable_n4_as_post_stream_audit(self):
         lines = (REPO_ROOT / "docs" / "phase-0-gates.md").read_text().splitlines()
         line55 = lines[54]
-        # Original Plumb N4 is post-stream / citation edge cases, not the audit item.
-        assert "citation" in line55.lower() or "citation" in "\n".join(lines[50:60]).lower()
-        assert "Plumb N4" in line55
-        assert "citation" in line55.lower()
-        assert "~~**Plumb N4:** post-stream `chat.dispatch` audit failure" not in line55
+        # W2: line 55 is the audit/citation follow-up and must not carry Plumb N4.
+        assert "Plumb N4" not in line55
+        assert "Post-stream chat.dispatch audit / citation follow-up" in line55
+        dead = next(line for line in lines if "try_connect" in line)
+        assert "Plumb N4" in dead
         text = "\n".join(lines)
         assert "chat.dispatch" in text
         assert "<think>" in text

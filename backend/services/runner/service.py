@@ -185,7 +185,7 @@ class RunnerService:
             self.tasks.update(task.id, status=ts.STATUS_DENIED)
         return denied
 
-    def _apply(self, preview: ActionPreview) -> ApplyResult:
+    def _apply(self, preview: ActionPreview, pending_id: int | None = None) -> ApplyResult:
         payload = preview.payload
         if settings.apply_url:
             data = _post_remote(
@@ -194,11 +194,17 @@ class RunnerService:
                     "preview_id": preview.preview_id,
                     "content_hash": preview.content_hash,
                     "payload": payload,
+                    "pending_id": pending_id,
                 },
                 token=apply_token(),
             )
             return ApplyResult(**data)
-        return apply_diff(preview.preview_id, payload["diff"], payload["worktree_path"])
+        return apply_diff(
+            preview.preview_id,
+            payload["diff"],
+            payload["worktree_path"],
+            pending_id=pending_id,
+        )
 
     def approve_and_apply(
         self,
@@ -208,6 +214,7 @@ class RunnerService:
         actor_role: str | None = None,
         content_hash: str,
         audit: AuditHook | None = None,
+        pending_id: int | None = None,
     ) -> tuple[ActionPreview, ApplyResult]:
         """Approve, consume once, then apply exactly the frozen diff.
 
@@ -243,7 +250,7 @@ class RunnerService:
             raise
         task = self._current_task(consumed)
         try:
-            result = self._apply(consumed)
+            result = self._apply(consumed, pending_id=pending_id)
         except (ApplyError, RunnerError) as exc:
             if task is not None:
                 self.tasks.update(task.id, status=ts.STATUS_FAILED, error=str(exc))

@@ -1,7 +1,7 @@
 # Optional override: expose a host-installed Grok CLI to gantry-runner (read-only) and use it.
 #
 #   GANTRY_GROK_BINARY_HOST=/home/you/.local/bin/grok \
-#   docker compose -f docker-compose.yml -f docker-compose.grok.yml up --build
+#   ./scripts/gantry-start --detach -f docker-compose.yml -f docker-compose.grok.yml
 #
 # The binary is mounted read-only and is not shipped in the image. It must be a Linux binary matching
 # the container architecture (linux/amd64 or linux/arm64); a macOS binary will not run in the container.

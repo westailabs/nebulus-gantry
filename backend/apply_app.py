@@ -38,6 +38,7 @@ class ApplyRequest(BaseModel):
     content_hash: str = Field(min_length=16)
     # Full frozen preview payload — hash is recomputed and must match content_hash.
     payload: dict
+    pending_id: int | None = None
 
 
 class EnsureWorktreeRequest(BaseModel):
@@ -102,7 +103,9 @@ def apply(body: ApplyRequest) -> dict:
             detail="Frozen payload must include string diff and worktree_path",
         )
     try:
-        result = apply_diff(body.preview_id, diff, worktree_path)
+        result = apply_diff(
+            body.preview_id, diff, worktree_path, pending_id=body.pending_id
+        )
     except (ApplyError, InvalidDiffError) as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     except RunnerError as exc:

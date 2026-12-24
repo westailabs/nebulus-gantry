@@ -1,3 +1,5 @@
+> **Historical.** Start Phase 1A via `./scripts/gantry-start` (firewall gate), not `docker compose up`.
+
 # Configuration Guide
 
 Comprehensive guide to configuring Nebulus Gantry through environment variables, settings, and integration options.

@@ -1,3 +1,5 @@
+> **Historical.** Start Phase 1A via `./scripts/gantry-start` (firewall gate), not `docker compose up`.
+
 # Quick Start Guide
 
 Get Nebulus Gantry running in **5 minutes** with Docker. This guide covers the fastest path to your first AI conversation.

@@ -100,7 +100,7 @@ bin/gantry start --ollama       # also start the bundled Ollama (profile "ollama
 
 The stack uses no host networking and no Docker socket. To use an Ollama already running on the host, set
 `NEBULUS_LLM_URL=http://host.docker.internal:11434` and start with
-`docker compose -f docker-compose.yml -f docker-compose.egress.yml up` (egress is off by default).
+`./scripts/gantry-start --detach -f docker-compose.yml -f docker-compose.egress.yml` (egress is off by default). Do not run the egress overlay next to the LTM without the VM packet filter.
 The previous host-network stack is kept for reference in `deploy/legacy/docker-compose.host.yml`.
 
 ### 3. Create Admin User

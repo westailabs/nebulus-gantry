@@ -364,15 +364,15 @@ def find_applied_marker(
     return None
 
 
-def _durable_apply_completed(detail: dict) -> bool:
-    """True when the worktree already recorded a successful apply (Plumb R6-1)."""
+def _durable_apply_completed(detail: dict, pending_id: int) -> bool:
+    """True when the worktree marker proves this pending apply (Plumb R7-2)."""
     preview_id = detail.get("preview_id")
     task_id = detail.get("task_id")
     if not preview_id or not task_id:
         return False
-    from backend.services.runner.apply_service import preview_apply_marker_exists
+    from backend.services.runner.apply_service import preview_apply_proof_valid
 
-    return preview_apply_marker_exists(str(preview_id), str(task_id))
+    return preview_apply_proof_valid(str(preview_id), str(task_id), int(pending_id))
 
 
 def ensure_pending_apply_result(
@@ -514,7 +514,7 @@ def abandon_stale_pending_apply_results(
             if older_than_seconds > 0 and ts > cutoff:
                 continue
         marker = find_applied_marker(db, pending_id=row.id)
-        applied = marker is not None or _durable_apply_completed(detail)
+        applied = marker is not None or _durable_apply_completed(detail, row.id)
         if applied:
             outcome = {
                 "pending_id": row.id,

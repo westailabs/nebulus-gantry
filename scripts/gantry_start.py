@@ -33,6 +33,7 @@ DEFAULT_LOG = Path(
 WORKSPACES_DIR = REPO_ROOT / "workspaces"
 DEFAULT_FW_GATE = Path.home() / ".nebulus" / "bin" / "colima_vm_firewall_gate.py"
 DEFAULT_FW_GATE_TIMEOUT_SECONDS = 30
+MAX_FW_GATE_TIMEOUT_SECONDS = 300
 FW_SKIP_AUDIT_ACTION = "gantry.fw_gate_skipped"
 
 logger = logging.getLogger("gantry_start")
@@ -62,36 +63,51 @@ def _fw_gate_timeout_seconds() -> int:
         value = int(raw)
     except ValueError:
         return DEFAULT_FW_GATE_TIMEOUT_SECONDS
-    return value if value >= 1 else DEFAULT_FW_GATE_TIMEOUT_SECONDS
+    if value < 1 or value > MAX_FW_GATE_TIMEOUT_SECONDS:
+        return DEFAULT_FW_GATE_TIMEOUT_SECONDS
+    return value
 
 
-def _sqlite_path_from_url(url: str) -> Path | None:
-    if not url.startswith("sqlite:"):
-        return None
-    rest = url.split("sqlite:", 1)[1]
-    if rest.startswith("////"):
-        return Path(rest[3:])
-    if rest.startswith("///"):
-        path = rest[3:]
-        if path == ":memory:" or path.startswith(":memory:"):
-            return None
-        return Path(path)
-    return None
+def _compose_project_name() -> str:
+    raw = (os.environ.get("COMPOSE_PROJECT_NAME") or "").strip()
+    if raw:
+        return raw
+    name = REPO_ROOT.name.lower()
+    return "".join(ch for ch in name if ch.isalnum() or ch in "-_") or "gantry"
+
+
+def _data_volume_name() -> str:
+    explicit = (os.environ.get("GANTRY_DATA_VOLUME") or "").strip()
+    if explicit:
+        return explicit
+    return f"{_compose_project_name()}_gantry-data"
+
+
+def _volume_mountpoint(volume: str) -> Path:
+    subprocess.check_call(
+        ["docker", "volume", "create", volume],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    out = subprocess.check_output(
+        ["docker", "volume", "inspect", "-f", "{{.Mountpoint}}", volume],
+        text=True,
+    ).strip()
+    if not out:
+        raise RuntimeError(f"docker volume {volume} has no mountpoint")
+    return Path(out)
 
 
 def _write_fw_skip_audit() -> None:
-    """Persist a skip audit row (fail closed if the write cannot be stored)."""
-    url = (os.environ.get("DATABASE_URL") or "").strip() or (
-        f"sqlite:///{REPO_ROOT / 'data' / 'gantry.db'}"
-    )
-    db_path = _sqlite_path_from_url(url)
-    if db_path is None:
-        db_path = REPO_ROOT / "data" / "gantry-fw-skip-audit.db"
+    """Write the skip row into the API audit DB on the gantry-data volume."""
+    mount = _volume_mountpoint(_data_volume_name())
+    db_path = mount / "gantry.db"
     db_path.parent.mkdir(parents=True, exist_ok=True)
     detail = json.dumps(
         {
             "reason": "GANTRY_SKIP_FW_GATE=1",
             "gate_path": str(_fw_gate_path()),
+            "volume": _data_volume_name(),
         }
     )
     conn = sqlite3.connect(str(db_path))
@@ -122,7 +138,13 @@ def _write_fw_skip_audit() -> None:
         conn.close()
 
 
-def _run_firewall_gate() -> int:
+def _append_log_line(path: Path, line: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a", encoding="utf-8") as fh:
+        fh.write(line + "\n")
+
+
+def _run_firewall_gate(log_path: Path | None = None) -> int:
     """Run Bosun's Colima VM firewall gate before compose up (fail closed).
 
     ``GANTRY_SKIP_FW_GATE=1`` (exact value) is an explicit opt-out for
@@ -137,14 +159,18 @@ def _run_firewall_gate() -> int:
         )
         logger.warning(warning)
         print(warning, file=sys.stderr)
+        if log_path is not None:
+            _append_log_line(log_path, warning)
         try:
             _write_fw_skip_audit()
         except Exception as exc:
-            print(
+            err = (
                 f"error: failed to write firewall-gate skip audit: {exc}; "
-                "refusing to start (fail closed).",
-                file=sys.stderr,
+                "refusing to start (fail closed)."
             )
+            print(err, file=sys.stderr)
+            if log_path is not None:
+                _append_log_line(log_path, err)
             return 2
         return 0
     gate = _fw_gate_path()
@@ -205,9 +231,29 @@ def _ensure_workspaces(dry_run: bool) -> list[str]:
     return lines
 
 
-def _inspect_compose() -> dict:
+def _compose_file_args(compose_files: list[Path]) -> list[str]:
+    args: list[str] = []
+    for path in compose_files:
+        args.extend(["-f", str(path)])
+    return args
+
+
+def _resolve_compose_files(cli_files: list[str]) -> list[Path]:
+    if not cli_files:
+        return [COMPOSE_FILE]
+    resolved: list[Path] = []
+    for raw in cli_files:
+        path = Path(raw)
+        if not path.is_absolute():
+            path = (REPO_ROOT / path).resolve()
+        resolved.append(path)
+    return resolved
+
+
+def _inspect_compose(compose_files: list[Path] | None = None) -> dict:
     """Best-effort parse of mounts/ports from `docker compose config`."""
-    cmd = ["docker", "compose", "-f", str(COMPOSE_FILE), "config"]
+    files = compose_files or [COMPOSE_FILE]
+    cmd = ["docker", "compose", *_compose_file_args(files), "config"]
     try:
         out = subprocess.check_output(cmd, cwd=str(REPO_ROOT), text=True)
     except (OSError, subprocess.CalledProcessError) as exc:
@@ -298,12 +344,23 @@ def main(argv: list[str] | None = None) -> int:
         default=str(DEFAULT_LOG),
         help="Log file path (default: data/gantry-start.log)",
     )
+    parser.add_argument(
+        "-f",
+        "--compose-file",
+        action="append",
+        default=[],
+        help="Compose file to include (repeatable), e.g. docker-compose.egress.yml",
+    )
     args = parser.parse_args(argv)
 
+    compose_files = _resolve_compose_files(list(args.compose_file))
     profiles = _profiles(list(args.profile))
     workspace_lines = _ensure_workspaces(dry_run=args.dry_run)
-    inspected = _inspect_compose()
+    inspected = _inspect_compose(compose_files)
     lines = workspace_lines + _summarize(inspected.get("raw") or "", profiles)
+    lines.append(
+        "compose_files=" + ",".join(str(path) for path in compose_files)
+    )
     if inspected.get("error"):
         lines.append(f"compose_config_warning={inspected['error']}")
 
@@ -327,11 +384,11 @@ def main(argv: list[str] | None = None) -> int:
         print(f"error: {exc}", file=sys.stderr)
         return 2
 
-    gate_rc = _run_firewall_gate()
+    gate_rc = _run_firewall_gate(log_path)
     if gate_rc != 0:
         return gate_rc
 
-    cmd = ["docker", "compose", "-f", str(COMPOSE_FILE)]
+    cmd = ["docker", "compose", *_compose_file_args(compose_files)]
     for p in profiles:
         cmd.extend(["--profile", p])
     cmd.append("up")

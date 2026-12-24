@@ -254,9 +254,14 @@ class TestDocsRound3:
 
     def test_phase0_gates_n4_not_confused_with_think_strip(self):
         text = (REPO_ROOT / "docs" / "phase-0-gates.md").read_text()
-        # W2: closed Plumb N4 is the post-stream audit item (not <think> over-strip).
+        # W2: Plumb N4 is the try_connect dead-code removal, not the audit follow-up.
         assert "Plumb N4" in text
-        assert "post-stream" in text
+        n4_line = next(line for line in text.splitlines() if "Plumb N4" in line and "try_connect" in line)
+        assert "try_connect" in n4_line
+        follow = next(
+            line for line in text.splitlines()
+            if "Post-stream chat.dispatch audit / citation follow-up" in line
+        )
+        assert "Plumb N4" not in follow
         assert "chat.dispatch" in text
-        assert "try_connect" in text
         assert "<think>" in text

@@ -106,7 +106,7 @@ are internal-only; web also joins internal so nginx can proxy to the API.
 To reach a host Ollama or give the Grok adapter outbound access:
 
 ```bash
-docker compose -f docker-compose.yml -f docker-compose.egress.yml up --build -d
+./scripts/gantry-start --detach -f docker-compose.yml -f docker-compose.egress.yml
 ```
 
 That overlay attaches api/runner to `gantry-edge` for host/outbound access.
@@ -166,7 +166,7 @@ What it does:
    GANTRY_RUNNER_ADAPTER=grok
    GANTRY_GROK_BINARY=/opt/grok/grok
    # GANTRY_GROK_BINARY_HOST=/path/on/host/to/linux-grok
-   # then: docker compose -f docker-compose.yml -f docker-compose.grok.yml up -d
+   # then: ./scripts/gantry-start --detach -f docker-compose.yml -f docker-compose.grok.yml
    ```
 
 3. Restart the stack and run a task from the UI. Plan mode only

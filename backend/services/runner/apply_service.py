@@ -57,6 +57,81 @@ def preview_apply_marker_exists(preview_id: str, task_id: str) -> bool:
         return False
 
 
+def _commit_exists(worktree: Path, sha: str) -> bool:
+    if not sha or any(ch not in "0123456789abcdef" for ch in sha.lower()) or len(sha) < 7:
+        return False
+    proc = subprocess.run(
+        ["git", "cat-file", "-e", f"{sha}^{{commit}}"],
+        cwd=worktree,
+        capture_output=True,
+        text=True,
+        timeout=_GIT_TIMEOUT,
+        check=False,
+    )
+    return proc.returncode == 0
+
+
+def preview_apply_proof_valid(preview_id: str, task_id: str, pending_id: int) -> bool:
+    """True when the marker names this pending row and its commit exists."""
+    try:
+        from backend.services.runner.worktree import worktree_path_for
+
+        worktree = worktree_path_for(task_id)
+        marker = _marker_path(worktree, preview_id)
+        if not marker.is_file():
+            return False
+        raw = marker.read_text(encoding="utf-8").strip()
+        if not raw:
+            return False
+        data = json.loads(raw)
+        if not isinstance(data, dict):
+            return False
+        marker_pending = data.get("pending_id")
+        if marker_pending is None or int(marker_pending) != int(pending_id):
+            return False
+        sha = str(data.get("commit_sha") or "").strip()
+        return _commit_exists(worktree, sha)
+    except Exception:
+        return False
+
+
+def _commit_apply(worktree: Path, preview_id: str) -> str:
+    subprocess.run(
+        ["git", "add", "-A"],
+        cwd=worktree,
+        capture_output=True,
+        text=True,
+        timeout=_GIT_TIMEOUT,
+        check=False,
+    )
+    proc = subprocess.run(
+        [
+            "git",
+            "-c",
+            "user.email=gantry-apply@local",
+            "-c",
+            "user.name=gantry-apply",
+            "commit",
+            "--allow-empty",
+            "-m",
+            f"gantry apply {preview_id}",
+        ],
+        cwd=worktree,
+        capture_output=True,
+        text=True,
+        timeout=_GIT_TIMEOUT,
+        check=False,
+    )
+    if proc.returncode != 0:
+        raise ApplyError(
+            f"Failed to commit apply proof: {proc.stderr.strip() or proc.stdout.strip()}"
+        )
+    sha = subprocess.check_output(
+        ["git", "rev-parse", "HEAD"], cwd=worktree, text=True, timeout=_GIT_TIMEOUT
+    ).strip()
+    return sha
+
+
 def _git_apply(worktree: Path, patch_file: Path, *extra: str) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         ["git", "apply", "--whitespace=nowarn", *extra, str(patch_file)],
@@ -142,7 +217,14 @@ def _rollback_apply(worktree: Path, patch_file: Path) -> None:
     _git_apply(worktree, patch_file, "--reverse")
 
 
-def apply_diff(preview_id: str, diff: str, worktree_path: str, *, root: str | Path | None = None) -> ApplyResult:
+def apply_diff(
+    preview_id: str,
+    diff: str,
+    worktree_path: str,
+    *,
+    root: str | Path | None = None,
+    pending_id: int | None = None,
+) -> ApplyResult:
     """Apply ``diff`` to ``worktree_path`` exactly once for ``preview_id``.
 
     Raises :class:`ApplyError`/``InvalidDiffError`` without modifying files when
@@ -186,13 +268,16 @@ def apply_diff(preview_id: str, diff: str, worktree_path: str, *, root: str | Pa
             patch_file.unlink(missing_ok=True)
         now = datetime.now(timezone.utc).isoformat()
         post_hash = _tree_hash(worktree, paths)
+        commit_sha = _commit_apply(worktree, preview_id)
         marker.parent.mkdir(parents=True, exist_ok=True)
         marker.write_text(
             json.dumps(
                 {
                     "preview_id": preview_id,
+                    "pending_id": pending_id,
                     "diff_sha256": digest,
                     "post_hash": post_hash,
+                    "commit_sha": commit_sha,
                     "paths": paths,
                     "applied_at": now,
                 },

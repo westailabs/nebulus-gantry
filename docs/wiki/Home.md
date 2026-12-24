@@ -1,3 +1,5 @@
+> **Historical.** Start Phase 1A via `./scripts/gantry-start` (firewall gate), not `docker compose up`.
+
 # Nebulus Gantry Documentation
 
 Welcome to the comprehensive documentation for **Nebulus Gantry** — a production-ready, self-hosted AI chat interface with memory, RAG, and enterprise features.

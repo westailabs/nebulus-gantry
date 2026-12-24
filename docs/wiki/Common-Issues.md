@@ -1,3 +1,5 @@
+> **Historical.** Start Phase 1A via `./scripts/gantry-start` (firewall gate), not `docker compose up`.
+
 # Common Issues
 
 Frequently asked questions and solutions for typical problems encountered with Nebulus Gantry.

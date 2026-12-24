@@ -140,6 +140,6 @@ or LLM calls. Rehearsal threads are deleted afterwards unless you pass `--keep-t
   or WORM storage). There is no retention policy, and unauthenticated failed logins
   (`auth.login_failed` rows) aren't rate-limited.
 - Literal `<think>` / `</think>` text in a real answer is over-stripped (PR #4 review note; not Plumb N4 in
-  `docs/phase-0-gates.md`, which is the still-open post-stream / citation edge-case item). This is acceptable for
+  `docs/phase-0-gates.md`, which is the `sandbox_contract.try_connect` dead-code removal). This is acceptable for
   the demo.
 - `client_ip` uses the socket peer address. `X-Forwarded-For` behind a trusted proxy is not handled yet.

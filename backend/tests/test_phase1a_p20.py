@@ -293,7 +293,9 @@ class TestLegacyComposeMoved:
 class TestPhase0GatesN4Label:
     def test_n4_describes_post_stream_audit_not_think_strip(self):
         text = (REPO_ROOT / "docs" / "phase-0-gates.md").read_text()
-        # W2: N4 must be the post-stream audit item, not <think> over-strip.
+        # W2: Plumb N4 is the try_connect dead-code removal.
         assert "Plumb N4" in text
-        assert "post-stream" in text or "chat.dispatch" in text
-        assert "not Plumb N4" in text or "PR #4" in text
+        n4_line = next(line for line in text.splitlines() if "Plumb N4" in line)
+        assert "try_connect" in n4_line
+        assert "Post-stream chat.dispatch audit / citation follow-up" in text
+        assert "PR #4" in text or "<think>" in text

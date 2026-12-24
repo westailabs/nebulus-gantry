@@ -1,7 +1,7 @@
 # Opt-in egress override (OFF by default). Enables host reachability for host Ollama
 # and/or a host-installed Grok CLI. Attach only when you explicitly need it:
 #
-#   docker compose -f docker-compose.yml -f docker-compose.egress.yml up --build
+#   ./scripts/gantry-start --detach -f docker-compose.yml -f docker-compose.egress.yml
 #
 # Default stack: gantry-edge is NOT internal but only carries gantry-web.
 # gantry-api / runner / apply stay on gantry-internal (internal:true). This

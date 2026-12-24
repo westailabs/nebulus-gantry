@@ -372,6 +372,7 @@ def _approve_preview_locked(
                 actor_role=user.role,
                 content_hash=body.content_hash,
                 audit=_audit_hook(db, request, user, task_id),
+                pending_id=pending_event.id,
             )
         except (PreviewError, AuditWriteError, RunnerError) as exc:
             # Close the pending row for apply failures and races (Lookout R5-1).
