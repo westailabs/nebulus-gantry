@@ -1,3 +1,5 @@
+> **Historical.** Start Phase 1A via `./scripts/gantry-start` (firewall gate), not `docker compose up`.
+
 # Installation Guide
 
 This guide covers installing Nebulus Gantry using Docker (recommended) or manually for development. Choose the method that fits your needs.

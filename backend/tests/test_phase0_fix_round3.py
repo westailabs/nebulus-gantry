@@ -141,7 +141,7 @@ class TestR2AuditBeforeApprove:
             ):
                 resp = client.post(
                     f"/api/overlord/previews/{preview.preview_id}/approve",
-                    json={"content_hash": preview.content_hash},
+                    json={"content_hash": preview.content_hash, "confirm": True},
                 )
         finally:
             app.dependency_overrides.pop(overlord_router._get_service, None)
@@ -167,7 +167,7 @@ class TestR2AuditBeforeApprove:
         ):
             resp = client.post(
                 f"/api/mcp/tools/previews/{preview.preview_id}/approve",
-                json={"content_hash": preview.content_hash},
+                json={"content_hash": preview.content_hash, "confirm": True},
             )
         assert resp.status_code == 503
         assert store.get(preview.preview_id).state == "created"
@@ -211,7 +211,7 @@ class TestN1McpAdminOnly:
         _auth(client, regular_user[1])
         resp = client.post(
             f"/api/mcp/tools/previews/{preview.preview_id}/approve",
-            json={"content_hash": preview.content_hash},
+            json={"content_hash": preview.content_hash, "confirm": True},
         )
         assert resp.status_code == 403
         assert store.get(preview.preview_id).state == "created"

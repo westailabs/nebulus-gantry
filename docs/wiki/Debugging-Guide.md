@@ -1,3 +1,5 @@
+> **Historical.** Start Phase 1A via `./scripts/gantry-start` (firewall gate), not `docker compose up`.
+
 # Debugging Guide
 
 Comprehensive guide for diagnosing and resolving issues in Nebulus Gantry, including log analysis, error diagnosis, and troubleshooting tools.

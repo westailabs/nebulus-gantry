@@ -1,3 +1,5 @@
+> **Historical.** Start Phase 1A via `./scripts/gantry-start` (firewall gate), not `docker compose up`.
+
 # Development Setup
 
 Complete guide for setting up a local development environment for Nebulus Gantry, including hot reload, debugging tools, and development workflows.

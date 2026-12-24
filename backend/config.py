@@ -9,6 +9,9 @@ logger = logging.getLogger(__name__)
 
 DATA_DIR = Path(os.getenv("GANTRY_DATA_DIR", "data"))
 
+# Safe default lifetime of a frozen preview; override with GANTRY_PREVIEW_TTL_SECONDS.
+DEFAULT_PREVIEW_TTL_SECONDS = 900
+
 
 def _get_database_url() -> str:
     return os.getenv("DATABASE_URL", f"sqlite:///./{DATA_DIR}/gantry.db")
@@ -113,6 +116,12 @@ def _get_docker_allowed_projects() -> list[str]:
     return _csv_env("GANTRY_DOCKER_ALLOWED_PROJECTS")
 
 
+DOCKER_LOG_MAX_LINES_CEILING = 100_000
+DOCKER_LOG_MAX_SECONDS_CEILING = 3600.0
+DOCKER_LOG_MAX_BYTES_CEILING = 50_000_000
+DOCKER_LOG_MAX_BYTES_DEFAULT = 1_000_000
+
+
 def _get_docker_log_max_lines() -> int:
     """Max lines per admin log stream (GANTRY_DOCKER_LOG_MAX_LINES)."""
     raw = os.getenv("GANTRY_DOCKER_LOG_MAX_LINES")
@@ -124,7 +133,21 @@ def _get_docker_log_max_lines() -> int:
         raise ValueError(
             "GANTRY_DOCKER_LOG_MAX_LINES must be an integer"
         ) from exc
-    return max(1, value)
+    return min(max(1, value), DOCKER_LOG_MAX_LINES_CEILING)
+
+
+def _get_docker_log_max_bytes() -> int:
+    """Max bytes per admin log stream (GANTRY_DOCKER_LOG_MAX_BYTES)."""
+    raw = os.getenv("GANTRY_DOCKER_LOG_MAX_BYTES")
+    if raw is None or not str(raw).strip():
+        return DOCKER_LOG_MAX_BYTES_DEFAULT
+    try:
+        value = int(str(raw).strip())
+    except ValueError as exc:
+        raise ValueError(
+            "GANTRY_DOCKER_LOG_MAX_BYTES must be an integer"
+        ) from exc
+    return min(max(1, value), DOCKER_LOG_MAX_BYTES_CEILING)
 
 
 def _get_docker_log_max_seconds() -> float:
@@ -142,7 +165,7 @@ def _get_docker_log_max_seconds() -> float:
         raise ValueError(
             "GANTRY_DOCKER_LOG_MAX_SECONDS must be a finite number"
         )
-    return max(1.0, value)
+    return min(max(1.0, value), DOCKER_LOG_MAX_SECONDS_CEILING)
 
 
 def _get_atom_base_url() -> str:
@@ -159,6 +182,69 @@ def _get_demo_firm_name() -> str:
     return (os.getenv("GANTRY_DEMO_FIRM_NAME") or "").strip()
 
 
+def _get_bool_env(name: str, default: bool = False) -> bool:
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return default
+    return raw.strip().lower() in ("true", "1", "yes", "on")
+
+
+def _get_runner_adapter() -> str:
+    """Runner adapter (GANTRY_RUNNER_ADAPTER): ``mock`` (local) or ``grok``.
+
+    Mock requires ``GANTRY_ENV`` in ``dev`` / ``test`` / ``local`` (see adapters).
+    """
+    return (os.getenv("GANTRY_RUNNER_ADAPTER") or "mock").strip().lower()
+
+
+def _get_gantry_env() -> str:
+    """Deployment label (GANTRY_ENV). Compose defaults to ``dev`` for local mock."""
+    return (os.getenv("GANTRY_ENV") or "").strip().lower()
+
+
+def _get_worktree_root() -> str:
+    """Writable root for per-task worktrees (GANTRY_WORKTREE_ROOT).
+
+    Defaults to ``/var/lib/gantry/worktrees`` inside a container and
+    ``<data dir>/worktrees`` otherwise. Only gantry-apply mounts this RW.
+    """
+    explicit = (os.getenv("GANTRY_WORKTREE_ROOT") or "").strip()
+    if explicit:
+        return explicit
+    if Path("/.dockerenv").exists():
+        return "/var/lib/gantry/worktrees"
+    return str(DATA_DIR / "worktrees")
+
+
+def _get_url_env(name: str) -> str:
+    return (os.getenv(name) or "").strip().rstrip("/")
+
+
+def _get_projects_allowed() -> list[str]:
+    """Project names the runner may touch (GANTRY_PROJECTS_ALLOWED). Empty/false means none."""
+    values = _csv_env("GANTRY_PROJECTS_ALLOWED")
+    return [v for v in values if v.lower() not in ("false", "0", "no", "off", "none")]
+
+
+def _get_preview_ttl_seconds() -> int:
+    """Preview lifetime (GANTRY_PREVIEW_TTL_SECONDS). Default 900s; invalid or <1 falls back to default."""
+    value = _get_int_env("GANTRY_PREVIEW_TTL_SECONDS", DEFAULT_PREVIEW_TTL_SECONDS)
+    return value if value >= 1 else DEFAULT_PREVIEW_TTL_SECONDS
+
+
+def _get_mcp_read_roots() -> list[str]:
+    """Absolute roots MCP read tools may realpath into (GANTRY_MCP_READ_ROOTS).
+
+    Empty means fail closed: path args are refused until roots are set.
+    Compose defaults to ``/workspaces``.
+    """
+    return _csv_env("GANTRY_MCP_READ_ROOTS")
+
+
+def _token_env(name: str) -> str:
+    return (os.getenv(name) or "").strip()
+
+
 @dataclass
 class Settings:
     database_url: str = field(default_factory=_get_database_url)
@@ -173,9 +259,38 @@ class Settings:
     docker_allowed_projects: list[str] = field(default_factory=_get_docker_allowed_projects)
     docker_log_max_lines: int = field(default_factory=_get_docker_log_max_lines)
     docker_log_max_seconds: float = field(default_factory=_get_docker_log_max_seconds)
+    docker_log_max_bytes: int = field(default_factory=_get_docker_log_max_bytes)
     atom_base_url: str = field(default_factory=_get_atom_base_url)
     demo_mode: bool = field(default_factory=_get_demo_mode)
     demo_firm_name: str = field(default_factory=_get_demo_firm_name)
+    # Phase 1A runner (plan -> frozen preview -> approve/deny -> apply once).
+    runner_adapter: str = field(default_factory=_get_runner_adapter)
+    gantry_env: str = field(default_factory=_get_gantry_env)
+    worktree_root: str = field(default_factory=_get_worktree_root)
+    grok_binary: str = field(default_factory=lambda: (os.getenv("GANTRY_GROK_BINARY") or "grok").strip() or "grok")
+    # Empty URL means in-process; set to proxy plan/apply to the runner/apply services.
+    runner_url: str = field(default_factory=lambda: _get_url_env("GANTRY_RUNNER_URL"))
+    apply_url: str = field(default_factory=lambda: _get_url_env("GANTRY_APPLY_URL"))
+    # Separate secrets for runner vs apply (no shared GANTRY_INTERNAL_TOKEN fallback).
+    runner_token: str = field(
+        default_factory=lambda: _token_env("GANTRY_RUNNER_TOKEN"),
+        repr=False,
+    )
+    apply_token: str = field(
+        default_factory=lambda: _token_env("GANTRY_APPLY_TOKEN"),
+        repr=False,
+    )
+    # Deprecated alias: runner token only (do not use as a shared secret).
+    internal_token: str = field(
+        default_factory=lambda: _token_env("GANTRY_RUNNER_TOKEN"),
+        repr=False,
+    )
+    runner_tasks_file: str = field(default_factory=lambda: (os.getenv("GANTRY_RUNNER_TASKS_FILE") or "").strip())
+    preview_ttl_seconds: int = field(default_factory=_get_preview_ttl_seconds)
+    mcp_read_roots: list[str] = field(default_factory=_get_mcp_read_roots)
+    connectors_enabled: bool = field(default_factory=lambda: _get_bool_env("GANTRY_CONNECTORS_ENABLED"))
+    projects_allowed: list[str] = field(default_factory=_get_projects_allowed)
+    openrouter_enabled: bool = field(default_factory=lambda: _get_bool_env("GANTRY_OPENROUTER_ENABLED"))
     # Failed-login rate limiting (see backend/utils/rate_limit.py).
     login_rate_limit_enabled: bool = field(
         default_factory=lambda: _get_flag_default_on("LOGIN_RATE_LIMIT_ENABLED")

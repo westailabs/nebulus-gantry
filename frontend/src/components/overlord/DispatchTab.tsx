@@ -73,14 +73,18 @@ export function DispatchTab() {
     }
   };
 
+  const [confirmApprove, setConfirmApprove] = useState(false);
+  const [confirmProposalId, setConfirmProposalId] = useState<string | null>(null);
+
   const handleApprovePreview = async () => {
-    if (!frozenPreview) return;
+    if (!frozenPreview || !confirmApprove) return;
     setApproving(true);
     setError(null);
     try {
       const approved = await overlordApi.approvePreview(
         frozenPreview.preview_id,
         frozenPreview.content_hash,
+        true,
       );
       setFrozenPreview({
         preview_id: approved.preview_id,
@@ -118,14 +122,19 @@ export function DispatchTab() {
   };
 
   const handleApprove = async (id: string) => {
+    if (confirmProposalId !== id) {
+      setConfirmProposalId(id);
+      return;
+    }
     try {
       const preview = await overlordApi.createProposalPreview(id);
-      await overlordApi.approvePreview(preview.preview_id, preview.content_hash);
+      await overlordApi.approvePreview(preview.preview_id, preview.content_hash, true);
       await overlordApi.approveProposal(
         id,
         preview.preview_id,
         preview.content_hash,
       );
+      setConfirmProposalId(null);
       loadProposals();
     } catch (err) {
       setError((err as Error).message);
@@ -168,9 +177,23 @@ export function DispatchTab() {
           >
             {previewBusy ? 'Creating...' : 'Create Preview'}
           </button>
+          <label className="flex items-center gap-2 text-xs text-gray-400">
+            <input
+              type="checkbox"
+              checked={confirmApprove}
+              onChange={(e) => setConfirmApprove(e.target.checked)}
+              data-testid="overlord-confirm-approve"
+            />
+            Confirm approve
+          </label>
           <button
             onClick={handleApprovePreview}
-            disabled={approving || !frozenPreview || frozenPreview.state === 'approved'}
+            disabled={
+              approving ||
+              !frozenPreview ||
+              frozenPreview.state === 'approved' ||
+              !confirmApprove
+            }
             className="flex items-center gap-1.5 px-4 py-2 text-sm font-medium text-yellow-100 bg-yellow-800/80 hover:bg-yellow-700 rounded-lg transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
           >
             {approving ? 'Approving...' : 'Approve Preview'}
@@ -301,8 +324,9 @@ export function DispatchTab() {
                   <button
                     onClick={() => handleApprove(p.id)}
                     className="px-3 py-1.5 text-xs font-medium text-green-400 bg-green-900/30 hover:bg-green-900/50 border border-green-800 rounded-lg transition-colors"
+                    data-testid={`proposal-approve-${p.id}`}
                   >
-                    Approve
+                    {confirmProposalId === p.id ? 'Confirm approve' : 'Approve'}
                   </button>
                   <button
                     onClick={() => handleDeny(p.id)}

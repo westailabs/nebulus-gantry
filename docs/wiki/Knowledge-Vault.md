@@ -1,3 +1,5 @@
+> **Historical.** Start Phase 1A via `./scripts/gantry-start` (firewall gate), not `docker compose up`.
+
 # Knowledge Vault
 
 Comprehensive guide to Gantry's Knowledge Vault - a Retrieval-Augmented Generation (RAG) system for uploading documents and getting AI answers with source citations.

@@ -147,6 +147,9 @@ export function Layout({ children }: LayoutProps) {
                 <NavLink to="/" end className={navLinkClass}>
                   Home
                 </NavLink>
+                <NavLink to="/tasks" className={navLinkClass}>
+                  Tasks
+                </NavLink>
                 {user.role === 'admin' && (
                   <>
                     {overlordAvailable && (

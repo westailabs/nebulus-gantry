@@ -7,8 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Phase 1A local MVP: self-contained Compose stack (`gantry-web` only published on
+  `127.0.0.1:${GANTRY_HOST_PORT:-3002}`, plus internal `gantry-api` / `gantry-runner` /
+  `gantry-apply`, optional `ollama` profile). No host networking and no Docker socket.
+  Mock and Grok CLI plan adapters with plan → frozen preview → deny/approve (confirm
+  required) → apply-once. Tasks UI, `scripts/gantry-start --dry-run`, `make smoke`,
+  and `docs/local-testing.md` (WSL2 + Apple Silicon). See `docs/features/phase-1a-local-mvp.md`.
+
 ### Security
 
+- Phase 1A carry-overs: MCP read-path checks decode percent-encoding (nested), normalize backslashes/NFKC and cover more path-like arg names; gated dispatch ignores the client `trust_level` (server-set `standard`); a failed trailing `chat.dispatch` audit now sends an SSE `error` (`audit_failed`) instead of passing silently; frozen dispatch steps are type- and reference-validated (unique ids, existing dependencies, no cycles); previews default to a 900 s TTL (`GANTRY_PREVIEW_TTL_SECONDS`); CLI `--deny-tool`/`--json-schema` allow internal spaces while flag names with surrounding whitespace are rejected; admin log streams gain `GANTRY_DOCKER_LOG_MAX_BYTES`, hard upper bounds and secret redaction. See `docs/phase-0-gates.md`.
 - Admin service restart and log routes (and the services list) are limited to Gantry's own containers: an exact-name allowlist or a Docker Compose project label, deny by default with `403`. `shared-*` containers (the shared LTM) are always denied. See `docs/admin-docker-access.md`.
 - The Docker connection is now explicit (`GANTRY_DOCKER_HOST` only, `unix://` only) and no longer falls back to `DOCKER_HOST` or the Docker CLI context. If it is unset, Docker management is disabled with a clear error; leaving it unset keeps the admin buttons off.
 - `docker` is pinned to `>=7.0.0,<8`.

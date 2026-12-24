@@ -34,15 +34,15 @@ def _load_adapter() -> Optional[object]:
 
 
 def get_llm_base_url() -> str:
-    """Return the LLM endpoint URL (without /v1 suffix).
+    """Return the LLM endpoint URL (without /v1 suffix), or ``\"\"`` if unset.
 
     Gantry services append /v1/... themselves, so this must return
     only the scheme+host+port (e.g. http://localhost:8080).
 
     Priority: NEBULUS_LLM_URL → TABBY_HOST (backward compat) →
-              adapter.llm_base_url → default.
+              adapter.llm_base_url → empty string (no silent localhost fallback).
     """
-    env = os.getenv("NEBULUS_LLM_URL") or os.getenv("TABBY_HOST")
+    env = (os.getenv("NEBULUS_LLM_URL") or os.getenv("TABBY_HOST") or "").strip()
     if env:
         return env.rstrip("/").removesuffix("/v1")
     adapter = _load_adapter()
@@ -52,7 +52,7 @@ def get_llm_base_url() -> str:
             return url.rstrip("/").removesuffix("/v1")
         except Exception:
             pass
-    return "http://localhost:5000"
+    return ""
 
 
 def get_chroma_settings() -> dict:

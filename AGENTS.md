@@ -14,9 +14,9 @@ Prerequisites: Docker and Docker Compose v2 (recommended), or Python 3.12+ and N
 
 ```bash
 # Start / stop the stack (canonical)
-bin/gantry start        # docker compose up --build
+bin/gantry start        # scripts/gantry_start.py (firewall gate, then compose up --build)
 bin/gantry stop         # docker compose down
-bin/gantry rebuild      # docker compose up -d --build
+bin/gantry rebuild      # scripts/gantry_start.py --detach
 bin/gantry restart      # docker compose restart
 bin/gantry logs         # docker compose logs -f
 bin/gantry status       # docker compose ps
@@ -33,7 +33,7 @@ bin/gantry test-frontend
 bin/gantry validate     # pre-commit run --all-files
 ```
 
-On this branch, Docker publishes the frontend at <http://localhost:3002> (container port 3000). The backend listens on port 8000 (compose uses `network_mode: host` for the backend). API docs: <http://localhost:8000/docs>. The Vite dev server uses 5173 if you run `npm run dev` outside Docker.
+Phase 1A compose publishes **only** `gantry-web` at <http://127.0.0.1:3002> (override with `GANTRY_HOST_PORT` / `GANTRY_HOST_BIND`) on **`gantry-edge` (not internal)**. `gantry-api` / runner / apply / ollama stay on `gantry-internal` (`internal: true`); web also joins internal so nginx can proxy `/api/` and `/health`. There is no host networking and no Docker socket mount. On Colima/lima, `host.docker.internal` reaches Mac loopback — binding host LTM ports to `127.0.0.1` does **not** isolate them from the edge bridge; use a VM packet filter (IaC) before co-locating LTM. Optional LLM: `docker compose --profile ollama up`. Host Ollama / egress needs opt-in `docker-compose.egress.yml` (prefer an allowlisting egress proxy; not shipped). See `docs/local-testing.md`. The Vite dev server uses 5173 if you run `npm run dev` outside Docker. Legacy host-network compose is `deploy/legacy/docker-compose.host.yml` (reference only).
 
 Do not use `bin/gantry promote` — it points at a playbook path that is not in this tree.
 
@@ -98,7 +98,7 @@ Current environment variable names (values belong in `.env`, not here):
 
 - Shared RAG in the West AI Labs ecosystem is `shared-rag` on port **8002**. The old **shared** ChromaDB on port 8001 is retired; do not treat Gantry as a client of that shared instance.
 - Gantry may still use a **private** Chroma for its own long-term memory. On this branch, compose sets `NEBULUS_CHROMA_URL=http://127.0.0.1:8001`. That process is external — this `docker-compose.yml` does not start it.
-- LLM URL defaults to `http://localhost:5000` in code if unset. This branch's compose default is `NEBULUS_LLM_URL=http://127.0.0.1:18789`. Prefer the env var over hardcoded ports.
+- `NEBULUS_LLM_URL` empty means unset (no silent `localhost:5000` fallback); health reports `LLM not configured`. Compose leaves it empty until you set it (e.g. `http://ollama:11434` after seeding, or host via `docker-compose.egress.yml`).
 - Optional integration with Nebulus Atom via `ATOM_BASE_URL` (default `http://localhost:8010`) and overlord/orchestrator routes.
 
 ## Key files and directories

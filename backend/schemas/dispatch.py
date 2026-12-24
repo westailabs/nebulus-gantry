@@ -16,6 +16,8 @@ class DispatchContext(BaseModel):
     """Contextual metadata for routing decisions."""
 
     active_project: str | None = None
+    # Accepted for wire compatibility only: IGNORED by gated dispatch, which
+    # always uses the server-set trust level (see conversation_router).
     trust_level: str = "standard"  # minimal | cautious | standard | elevated | full
     token_budget: int = 50000
 

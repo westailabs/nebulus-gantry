@@ -79,3 +79,6 @@ _corrupted_backup/
 
 # Local pytest / tool output
 test_output.txt
+
+# Phase 1A local stack: host directory mounted read-only into runner/apply
+workspaces/

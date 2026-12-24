@@ -1,3 +1,5 @@
+> **Historical.** Start Phase 1A via `./scripts/gantry-start` (firewall gate), not `docker compose up`.
+
 # Production Checklist
 
 This comprehensive checklist ensures your Nebulus Gantry deployment is secure, reliable, and production-ready. Follow these steps before exposing your instance to users or the internet.

@@ -1,3 +1,5 @@
+> **Historical.** Start Phase 1A via `./scripts/gantry-start` (firewall gate), not `docker compose up`.
+
 # Docker Deployment
 
 Production Docker deployment guide for Nebulus Gantry including compose configuration, networking, volumes, and best practices.

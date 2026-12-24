@@ -213,8 +213,12 @@ def approve_preview(
 
     Audit runs *before* state change so a failed audit never leaves an
     approved preview. Phase 0: self-approval is accepted (single-operator).
+    Requires ``confirm: true`` (R3-4 / P20-6).
     """
     from backend.services.preview_store import get_preview_store
+
+    if body.confirm is not True:
+        raise HTTPException(status_code=400, detail="Approval requires confirm=true")
 
     try:
         store = get_preview_store()

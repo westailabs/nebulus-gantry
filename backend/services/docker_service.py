@@ -30,7 +30,14 @@ import threading
 import time
 from typing import Generator, Optional
 
-from backend.config import settings
+from backend.config import (
+    DOCKER_LOG_MAX_BYTES_CEILING,
+    DOCKER_LOG_MAX_BYTES_DEFAULT,
+    DOCKER_LOG_MAX_LINES_CEILING,
+    DOCKER_LOG_MAX_SECONDS_CEILING,
+    settings,
+)
+from backend.services.redact import redact_log_line
 
 logger = logging.getLogger(__name__)
 
@@ -54,6 +61,10 @@ DOCKER_NOT_CONFIGURED_MESSAGE = (
 # Caps for admin log streaming (follow=True otherwise has no end).
 DEFAULT_LOG_MAX_LINES = 1000
 DEFAULT_LOG_MAX_SECONDS = 60.0
+DEFAULT_LOG_MAX_BYTES = DOCKER_LOG_MAX_BYTES_DEFAULT
+LOG_MAX_LINES_CEILING = DOCKER_LOG_MAX_LINES_CEILING
+LOG_MAX_SECONDS_CEILING = DOCKER_LOG_MAX_SECONDS_CEILING
+LOG_MAX_BYTES_CEILING = DOCKER_LOG_MAX_BYTES_CEILING
 MAX_CONCURRENT_LOG_STREAMS = 3
 _LOG_STREAM_SLOTS = threading.BoundedSemaphore(MAX_CONCURRENT_LOG_STREAMS)
 _LOG_STREAM_SENTINEL = object()
@@ -240,13 +251,21 @@ class DockerService:
 
     @staticmethod
     def _log_stream_limits(
-        max_lines: Optional[int], max_seconds: Optional[float]
-    ) -> tuple[int, float]:
+        max_lines: Optional[int],
+        max_seconds: Optional[float],
+        max_bytes: Optional[int] = None,
+    ) -> tuple[int, float, int]:
         if max_lines is None:
             max_lines = settings.docker_log_max_lines
         if max_seconds is None:
             max_seconds = settings.docker_log_max_seconds
-        return max(1, int(max_lines)), max(1.0, float(max_seconds))
+        if max_bytes is None:
+            max_bytes = settings.docker_log_max_bytes
+        return (
+            min(max(1, int(max_lines)), LOG_MAX_LINES_CEILING),
+            min(max(1.0, float(max_seconds)), LOG_MAX_SECONDS_CEILING),
+            min(max(1, int(max_bytes)), LOG_MAX_BYTES_CEILING),
+        )
 
     @staticmethod
     def _close_log_iterator(log_iter: object) -> None:
@@ -258,29 +277,46 @@ class DockerService:
                 pass
 
     @staticmethod
-    def _iter_capped_log_lines(
+    def _iter_capped_log_lines(  # noqa: C901
         log_iter: object,
         max_lines: int,
         max_seconds: float,
         stop_event: Optional[threading.Event] = None,
+        max_bytes: Optional[int] = None,
     ) -> Generator[str, None, None]:
-        """Yield decoded log lines until line/time caps; works for idle streams."""
+        """Yield redacted log lines until line/byte/time caps; works for idle streams."""
+        if max_bytes is None:
+            max_bytes = settings.docker_log_max_bytes
         deadline = time.monotonic() + max_seconds
         chunks: queue.Queue = queue.Queue(maxsize=1)
+        reader_stop = threading.Event()
+
+        def _put(item: object) -> bool:
+            """Block on a full queue only until the consumer stops or closes."""
+            while not reader_stop.is_set():
+                try:
+                    chunks.put(item, timeout=_LOG_STREAM_POLL_SECONDS)
+                    return True
+                except queue.Full:
+                    continue
+            return False
 
         def _reader() -> None:
             try:
                 for chunk in log_iter:  # type: ignore[attr-defined]
-                    chunks.put(chunk)
+                    if reader_stop.is_set() or not _put(chunk):
+                        return
             except Exception:
-                logger.warning("Failed to stream logs for a container")
+                if not reader_stop.is_set():
+                    logger.warning("Failed to stream logs for a container")
             finally:
-                chunks.put(_LOG_STREAM_SENTINEL)
+                _put(_LOG_STREAM_SENTINEL)
 
         reader = threading.Thread(target=_reader, name="gantry-docker-logs", daemon=True)
         reader.start()
         try:
             yielded = 0
+            total_bytes = 0
             while yielded < max_lines:
                 if stop_event is not None and stop_event.is_set():
                     break
@@ -295,11 +331,15 @@ class DockerService:
                     continue
                 if item is _LOG_STREAM_SENTINEL:
                     break
-                yield item.decode("utf-8", errors="replace").rstrip("\n")
+                total_bytes += len(item)
+                if total_bytes > max_bytes:
+                    break
+                line = item.decode("utf-8", errors="replace").rstrip("\n")
+                yield redact_log_line(line)
                 yielded += 1
         finally:
+            reader_stop.set()
             DockerService._close_log_iterator(log_iter)
-            # Unblock a reader stuck in chunks.put when maxsize is full.
             try:
                 chunks.get_nowait()
             except queue.Empty:
@@ -312,15 +352,18 @@ class DockerService:
         tail: int = 100,
         max_lines: Optional[int] = None,
         max_seconds: Optional[float] = None,
+        max_bytes: Optional[int] = None,
         *,
         slot_reserved: bool = False,
         stop_event: Optional[threading.Event] = None,
     ) -> Generator[str, None, None]:
         """Stream log lines from one of Gantry's own containers by exact name.
 
-        The stream is capped by line count and duration (defaults from settings /
-        GANTRY_DOCKER_LOG_MAX_LINES / GANTRY_DOCKER_LOG_MAX_SECONDS). Concurrent
-        streams are limited to MAX_CONCURRENT_LOG_STREAMS.
+        The stream is capped by line count, bytes and duration (defaults from
+        settings / GANTRY_DOCKER_LOG_MAX_LINES / GANTRY_DOCKER_LOG_MAX_BYTES /
+        GANTRY_DOCKER_LOG_MAX_SECONDS), each with a hard ceiling. Lines are
+        redacted (tokens, bearer values, password=) before they are yielded.
+        Concurrent streams are limited to MAX_CONCURRENT_LOG_STREAMS.
 
         The duration deadline is enforced even when the container is quiet: a
         reader thread feeds a queue, and the consumer waits with a timeout so an
@@ -338,7 +381,10 @@ class DockerService:
         container = self.authorize(service_name)
         if container is None or not self.available:
             return
-        max_lines, max_seconds = self._log_stream_limits(max_lines, max_seconds)
+        tail = min(max(0, int(tail)), LOG_MAX_LINES_CEILING)
+        max_lines, max_seconds, max_bytes = self._log_stream_limits(
+            max_lines, max_seconds, max_bytes
+        )
         if not slot_reserved and not try_acquire_log_stream_slot():
             raise DockerUnavailable("Too many log streams are already active")
         try:
@@ -350,7 +396,11 @@ class DockerService:
                 logger.warning("Failed to stream logs for a container")
                 return
             yield from self._iter_capped_log_lines(
-                log_iter, max_lines, max_seconds, stop_event=stop_event
+                log_iter,
+                max_lines,
+                max_seconds,
+                stop_event=stop_event,
+                max_bytes=max_bytes,
             )
         except DockerUnavailable:
             raise

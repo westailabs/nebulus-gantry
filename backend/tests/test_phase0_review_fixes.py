@@ -305,7 +305,7 @@ class TestSApproveDistinctStep:
         try:
             approve = client.post(
                 f"/api/overlord/previews/{preview.preview_id}/approve",
-                json={"content_hash": preview.content_hash},
+                json={"content_hash": preview.content_hash, "confirm": True},
             )
             assert approve.status_code == 200
             assert approve.json()["state"] == "approved"
@@ -393,7 +393,7 @@ class TestSHaltPreviewFlow:
             ch = mint.json()["content_hash"]
             approve = client.post(
                 f"/api/overlord/previews/{pid}/approve",
-                json={"content_hash": ch},
+                json={"content_hash": ch, "confirm": True},
             )
             assert approve.status_code == 200
             halt = client.post(

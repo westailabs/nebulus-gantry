@@ -7,7 +7,6 @@ credentials in the environment, no arbitrary network egress, and no git push.
 from __future__ import annotations
 
 import os
-import socket
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Iterable, Mapping, Sequence
@@ -107,15 +106,6 @@ def assert_git_push_blocked(allow_git_push: bool = False) -> None:
     if allow_git_push:
         return
     raise SandboxEscapeError("git push is blocked in the sandbox runner")
-
-
-def try_connect(host: str, port: int = 443, timeout: float = 0.5) -> bool:
-    """Best-effort TCP connect used by the escape harness when network is live."""
-    try:
-        with socket.create_connection((host, port), timeout=timeout):
-            return True
-    except OSError:
-        return False
 
 
 def docker_available() -> bool:

@@ -1,60 +1,269 @@
-services:
-  backend:
-    build: ./backend
-    restart: unless-stopped
-    network_mode: host
-    environment:
-      - DATABASE_URL=sqlite:///./data/gantry.db
-      - NEBULUS_CHROMA_URL=http://127.0.0.1:8001
-      - NEBULUS_LLM_URL=${NEBULUS_LLM_URL:-http://127.0.0.1:18789}
-      - NEBULUS_LLM_API_KEY=${NEBULUS_LLM_API_KEY:-}
-      - NEBULUS_DEFAULT_MODEL=${NEBULUS_DEFAULT_MODEL:-gemma4:26b}
-      - GANTRY_MIN_SOURCE_SIMILARITY=${GANTRY_MIN_SOURCE_SIMILARITY:-0.42}
-      - GANTRY_KEYWORD_BOOST=${GANTRY_KEYWORD_BOOST:-on}
-      - GANTRY_KEYWORD_BOOST_MAX=${GANTRY_KEYWORD_BOOST_MAX:-0.05}
-      - GANTRY_KEYWORD_BOOST_WINDOW=${GANTRY_KEYWORD_BOOST_WINDOW:-0.06}
-      - GANTRY_KEYWORD_BOOST_MIN_SCORE=${GANTRY_KEYWORD_BOOST_MIN_SCORE:-0.5}
-      - GANTRY_REASONING_PREFILLED=${GANTRY_REASONING_PREFILLED:-false}
-      # CPA demo mode (off by default; see docs/cpa-demo-mode.md)
-      - GANTRY_DEMO_MODE=${GANTRY_DEMO_MODE:-false}
-      - GANTRY_DEMO_FIRM_NAME=${GANTRY_DEMO_FIRM_NAME:-}
-      - CORS_ORIGINS=${CORS_ORIGINS:-http://localhost:5173,http://localhost:3000,http://localhost:3001}
-      # Loopback by default (network_mode: host). Put a TLS proxy in front: docs/tls-front.md
-      - BIND_HOST=${BIND_HOST:-127.0.0.1}
-      - HTTPS_ENABLED=${HTTPS_ENABLED:-false}
-      # Reserved signing key (sessions are DB tokens). No key in this file.
-      # Unset/blank: the backend generates a random per-install key in
-      # ./data/.secret_key (0600, persisted by the volume). Set SECRET_KEY in the environment
-      # or .env to supply your own (e.g. shared across replicas).
-      - SECRET_KEY=${SECRET_KEY:-}
-      - PYTHONPATH=/app:/atom:/core
-    volumes:
-      - ./data:/app/data
-      - ./backend:/app/backend
-      - /var/run/docker.sock:/var/run/docker.sock
-      - ../nebulus-core/src:/core:ro
-      - ../nebulus-atom:/atom:ro
-      - ${HOME}/.atom:/root/.atom:ro
-    command: uvicorn backend.main:app --host ${BIND_HOST:-127.0.0.1} --port 8000 --proxy-headers --forwarded-allow-ips 127.0.0.1 --reload
+# Nebulus Gantry: self-contained local stack (Phase 1A, hardened).
+#
+#   cp .env.example .env
+#   # Set GANTRY_RUNNER_TOKEN and GANTRY_APPLY_TOKEN (required; blank refused at start)
+#   ./scripts/gantry-start --detach
+#
+# Only gantry-web is published (loopback by default). gantry-edge is NOT internal:
+# it carries gantry-web only (published UI). gantry-api / runner / apply / ollama
+# live on gantry-internal (internal: true, no host egress). gantry-web also joins
+# gantry-internal so nginx can proxy to the API. Host LLM / host.docker.internal
+# requires the opt-in override: docker-compose.egress.yml (off by default).
+# Outbound from api/runner should go through an allowlisting egress proxy (not
+# shipped here); do not assume 127.0.0.1 host binds protect Colima/lima LTM.
+#
+# Legacy host-network stack: deploy/legacy/docker-compose.host.yml (reference only).
 
-  # Dev only (Vite + --reload). Production: serve a static frontend build behind the TLS proxy.
-  frontend:
-    build: ./frontend
+x-backend-image: &backend-image
+  image: nebulus-gantry-backend:local
+  build:
+    context: ./backend
+
+x-hardened: &hardened
+  user: "10001:10001"
+  read_only: true
+  cap_drop:
+    - ALL
+  security_opt:
+    - no-new-privileges:true
+  pids_limit: 256
+  tmpfs:
+    - /tmp:size=128m,mode=1777
+  restart: unless-stopped
+
+services:
+  gantry-web:
+    build:
+      context: .
+      dockerfile: deploy/web/Dockerfile
+    image: nebulus-gantry-web:local
     restart: unless-stopped
+    depends_on:
+      gantry-api:
+        condition: service_started
     ports:
-      - "127.0.0.1:3002:3000"
+      - "${GANTRY_HOST_BIND:-127.0.0.1}:${GANTRY_HOST_PORT:-3002}:8080"
+    user: "101:101"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 128
+    tmpfs:
+      - /var/cache/nginx:size=16m,mode=1777
+      - /var/run:size=1m,mode=1777
+      - /tmp:size=8m,mode=1777
+    networks:
+      # Published UI only on the non-internal edge bridge.
+      gantry-edge:
+        ipv4_address: 172.30.0.10
+      # Reach gantry-api on the internal bridge (proxy).
+      gantry-internal:
+        ipv4_address: 172.31.0.10
+
+  gantry-api:
+    <<: [*backend-image, *hardened]
     environment:
-      - VITE_API_URL=
-      # The backend is network_mode: host and binds BIND_HOST. A bridge-network container cannot reach a
-      # backend bound to 127.0.0.1. Either run Vite on the host with GANTRY_API_PROXY=http://127.0.0.1:8000,
-      # or set BIND_HOST to the docker bridge gateway address (default below) for this dev stack only.
-      - GANTRY_API_PROXY=${GANTRY_API_PROXY:-http://172.17.0.1:8000}
+      DATABASE_URL: sqlite:///./data/gantry.db
+      SECRET_KEY: ${SECRET_KEY:-}
+      SESSION_EXPIRE_HOURS: ${SESSION_EXPIRE_HOURS:-24}
+      BIND_HOST: 0.0.0.0
+      GANTRY_APP_PORT: "8000"
+      # Trust X-Forwarded-* only from gantry-web's fixed *internal* IP (proxy path).
+      FORWARDED_ALLOW_IPS: "172.31.0.10"
+      HTTPS_ENABLED: ${HTTPS_ENABLED:-false}
+      CORS_ORIGINS: ${CORS_ORIGINS:-http://127.0.0.1:${GANTRY_HOST_PORT:-3002},http://localhost:${GANTRY_HOST_PORT:-3002}}
+      # Default is empty (chat degrades until set). With --profile ollama use http://ollama:11434
+      # after seeding models (see docs/local-testing.md). Host LLM needs docker-compose.egress.yml.
+      NEBULUS_LLM_URL: ${NEBULUS_LLM_URL:-}
+      NEBULUS_LLM_API_KEY: ${NEBULUS_LLM_API_KEY:-}
+      NEBULUS_DEFAULT_MODEL: ${NEBULUS_DEFAULT_MODEL:-}
+      NEBULUS_CHROMA_URL: ${NEBULUS_CHROMA_URL:-}
+      GANTRY_MIN_SOURCE_SIMILARITY: ${GANTRY_MIN_SOURCE_SIMILARITY:-0.42}
+      GANTRY_KEYWORD_BOOST: ${GANTRY_KEYWORD_BOOST:-on}
+      GANTRY_KEYWORD_BOOST_MAX: ${GANTRY_KEYWORD_BOOST_MAX:-0.05}
+      GANTRY_KEYWORD_BOOST_WINDOW: ${GANTRY_KEYWORD_BOOST_WINDOW:-0.06}
+      GANTRY_KEYWORD_BOOST_MIN_SCORE: ${GANTRY_KEYWORD_BOOST_MIN_SCORE:-0.5}
+      GANTRY_REASONING_PREFILLED: ${GANTRY_REASONING_PREFILLED:-false}
+      GANTRY_DEMO_MODE: ${GANTRY_DEMO_MODE:-false}
+      GANTRY_DEMO_FIRM_NAME: ${GANTRY_DEMO_FIRM_NAME:-}
+      GANTRY_CONNECTORS_ENABLED: ${GANTRY_CONNECTORS_ENABLED:-false}
+      GANTRY_OPENROUTER_ENABLED: ${GANTRY_OPENROUTER_ENABLED:-false}
+      GANTRY_PROJECTS_ALLOWED: ${GANTRY_PROJECTS_ALLOWED:-}
+      GANTRY_RUNNER_ADAPTER: ${GANTRY_RUNNER_ADAPTER:-mock}
+      # Mock adapter requires an explicit local env (dev/test/local).
+      GANTRY_ENV: ${GANTRY_ENV:-dev}
+      GANTRY_WORKTREE_ROOT: ${GANTRY_WORKTREE_ROOT:-/var/lib/gantry/worktrees}
+      GANTRY_PREVIEW_TTL_SECONDS: ${GANTRY_PREVIEW_TTL_SECONDS:-900}
+      GANTRY_RUNNER_URL: http://gantry-runner:8001
+      GANTRY_APPLY_URL: http://gantry-apply:8002
+      # Pair validation at api startup (both required, ≥32, distinct). Services
+      # below receive only their own token (R3-1).
+      GANTRY_RUNNER_TOKEN: ${GANTRY_RUNNER_TOKEN:?GANTRY_RUNNER_TOKEN must be set}
+      GANTRY_APPLY_TOKEN: ${GANTRY_APPLY_TOKEN:?GANTRY_APPLY_TOKEN must be set}
+      GANTRY_MCP_READ_ROOTS: ${GANTRY_MCP_READ_ROOTS:-/workspaces}
+    command:
+      - sh
+      - -c
+      - exec uvicorn backend.main:app --host "$$BIND_HOST" --port 8000 --proxy-headers --forwarded-allow-ips "$$FORWARDED_ALLOW_IPS"
     volumes:
-      - ./frontend:/app
-      - /app/node_modules
-    command: npm run dev -- --host 0.0.0.0 --port 3000
+      - gantry-data:/app/data
+      - type: volume
+        source: gantry-worktrees
+        target: /var/lib/gantry/worktrees
+        read_only: true
+      - type: volume
+        source: gantry-workspaces
+        target: /workspaces
+        read_only: true
+    networks:
+      gantry-internal:
+        ipv4_address: 172.31.0.11
+
+  gantry-runner:
+    <<: [*backend-image, *hardened]
+    environment:
+      BIND_HOST: 0.0.0.0
+      GANTRY_APP_PORT: "8001"
+      GANTRY_DATA_DIR: /tmp/gantry-data
+      DATABASE_URL: sqlite:////tmp/gantry-data/gantry.db
+      GANTRY_RUNNER_ADAPTER: ${GANTRY_RUNNER_ADAPTER:-mock}
+      GANTRY_ENV: ${GANTRY_ENV:-dev}
+      # Own secret only — never GANTRY_APPLY_TOKEN (R3-1 / Lookout 40).
+      GANTRY_RUNNER_TOKEN: ${GANTRY_RUNNER_TOKEN:?GANTRY_RUNNER_TOKEN must be set}
+      GANTRY_GROK_BINARY: ${GANTRY_GROK_BINARY:-/opt/grok/grok}
+      GANTRY_WORKTREE_ROOT: ${GANTRY_WORKTREE_ROOT:-/var/lib/gantry/worktrees}
+      GANTRY_WORKSPACES_ROOT: /workspaces
+      GANTRY_PREVIEW_TTL_SECONDS: ${GANTRY_PREVIEW_TTL_SECONDS:-900}
+      GANTRY_PROJECTS_ALLOWED: ${GANTRY_PROJECTS_ALLOWED:-}
+      GANTRY_CONNECTORS_ENABLED: "false"
+      GANTRY_OPENROUTER_ENABLED: "false"
+    command:
+      - sh
+      - -c
+      - exec uvicorn backend.runner_app:app --host "$$BIND_HOST" --port 8001
+    volumes:
+      # READ-ONLY: runner never creates or writes worktrees (apply is the only writer).
+      - type: volume
+        source: gantry-worktrees
+        target: /var/lib/gantry/worktrees
+        read_only: true
+      - type: volume
+        source: gantry-workspaces
+        target: /workspaces
+        read_only: true
+    networks:
+      - gantry-internal
+
+  gantry-apply:
+    <<: [*backend-image, *hardened]
+    environment:
+      BIND_HOST: 0.0.0.0
+      GANTRY_APP_PORT: "8002"
+      # Own secret only — never GANTRY_RUNNER_TOKEN (R3-1).
+      GANTRY_APPLY_TOKEN: ${GANTRY_APPLY_TOKEN:?GANTRY_APPLY_TOKEN must be set}
+      GANTRY_DATA_DIR: /tmp/gantry-data
+      DATABASE_URL: sqlite:////tmp/gantry-data/gantry.db
+      GANTRY_WORKTREE_ROOT: ${GANTRY_WORKTREE_ROOT:-/var/lib/gantry/worktrees}
+      GANTRY_WORKSPACES_ROOT: /workspaces
+      GANTRY_PREVIEW_TTL_SECONDS: ${GANTRY_PREVIEW_TTL_SECONDS:-900}
+      GANTRY_PROJECTS_ALLOWED: ${GANTRY_PROJECTS_ALLOWED:-}
+      GANTRY_CONNECTORS_ENABLED: "false"
+      GANTRY_OPENROUTER_ENABLED: "false"
+    command:
+      - sh
+      - -c
+      - exec uvicorn backend.apply_app:app --host "$$BIND_HOST" --port 8002
+    volumes:
+      # Sole writer of task worktrees.
+      - gantry-worktrees:/var/lib/gantry/worktrees
+      - type: volume
+        source: gantry-workspaces
+        target: /workspaces
+        read_only: true
+    networks:
+      - gantry-internal
+
+  # One-shot: named volumes mount as root-owned; create dir + chown for uid 10001 (R2-1).
+  # Lookout R4-1: drop all caps except what chown needs; no-new-privileges; read-only root.
+  ollama-init:
+    profiles:
+      - ollama
+    image: busybox:1.36.1
+    user: "0:0"
+    restart: "no"
+    read_only: true
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN
+      - DAC_OVERRIDE
+      - FOWNER
+    security_opt:
+      - no-new-privileges:true
+    volumes:
+      - ollama-models:/var/lib/ollama
+    command:
+      - sh
+      - -c
+      - mkdir -p /var/lib/ollama/models && chown -R 10001:10001 /var/lib/ollama
+    networks:
+      - gantry-internal
+
+  ollama:
+    profiles:
+      - ollama
+    # Pin a release tag (do not use :latest). Models live under HOME (uid 10001).
+    image: ollama/ollama:0.6.5
+    restart: unless-stopped
+    depends_on:
+      ollama-init:
+        condition: service_completed_successfully
+    user: "10001:10001"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 256
+    environment:
+      HOME: /var/lib/ollama
+      OLLAMA_MODELS: /var/lib/ollama/models
+    tmpfs:
+      - /tmp:size=256m,mode=1777
+    volumes:
+      # Writable models dir owned by the runtime user (not /root/.ollama).
+      - ollama-models:/var/lib/ollama
+    networks:
+      - gantry-internal
+    # gantry-internal is internal:true — ollama cannot pull from the internet.
+    # Seed models first (docs/local-testing.md), or temporarily attach egress.
 
 networks:
-  nebulus:
-    external: true
-    name: ${NEBULUS_NETWORK:-nebulus-prime_ai-network}
+  gantry-internal:
+    driver: bridge
+    internal: true
+    name: gantry-internal
+    driver_opts:
+      com.docker.network.bridge.name: br-gantry-internal
+    ipam:
+      config:
+        - subnet: 172.31.0.0/24
+  gantry-edge:
+    # NOT internal: published web UI only. On Colima/lima, containers on this
+    # bridge can reach Mac loopback via host.docker.internal — bind host LTM
+    # ports to 127.0.0.1 does NOT isolate them; use a VM packet filter (IaC).
+    driver: bridge
+    name: gantry-edge
+    driver_opts:
+      com.docker.network.bridge.name: br-gantry-edge
+    ipam:
+      config:
+        - subnet: 172.30.0.0/24
+
+volumes:
+  gantry-data:
+  gantry-worktrees:
+  gantry-workspaces:
+  ollama-models:

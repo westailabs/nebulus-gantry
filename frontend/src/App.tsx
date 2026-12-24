@@ -13,6 +13,7 @@ import { Settings } from './pages/Settings';
 import { Overlord } from './pages/Overlord';
 import { Personas } from './pages/Personas';
 import { Orchestrator } from './pages/Orchestrator';
+import { Tasks } from './pages/Tasks';
 
 function App() {
   const checkAuth = useAuthStore((state) => state.checkAuth);
@@ -36,6 +37,7 @@ function App() {
               <Layout>
                 <Routes>
                   <Route path="/" element={<Chat />} />
+                  <Route path="/tasks" element={<Tasks />} />
                   <Route path="/admin" element={<Admin />} />
                   <Route path="/overlord" element={<Overlord />} />
                   <Route path="/orchestrator" element={<DemoAdminRoute><Orchestrator /></DemoAdminRoute>} />

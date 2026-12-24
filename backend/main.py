@@ -5,13 +5,38 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from backend.config import CORS_ALLOW_CREDENTIALS, log_transport_warnings, settings, validate_cors_config
 from backend.routers import (
-    admin, auth, chat, config, csv, documents, health, mcp, models, orchestrator, overlord, personas, suggestions,
+    admin, auth, chat, config, csv, documents, health, mcp, models, orchestrator, overlord, personas, suggestions, tasks,
 )
 from backend.services.chroma_pool import close_chroma_client
+from backend.services.token_pair import (
+    MissingInternalTokenError,
+    validate_token_pair,
+)
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    # Pair check lives here (and in gantry-start); runner/apply hold only their own token.
+    try:
+        validate_token_pair()
+    except MissingInternalTokenError:
+        # Local pytest / in-process runs often omit tokens; only enforce when either is set.
+        import os
+
+        if (os.getenv("GANTRY_RUNNER_TOKEN") or os.getenv("GANTRY_APPLY_TOKEN") or "").strip():
+            raise
+    # Plumb R4-2: close orphan pending apply_result rows left by crashes / old bugs.
+    try:
+        from backend.dependencies import SessionLocal
+        from backend.services.audit_service import abandon_stale_pending_apply_results
+
+        db = SessionLocal()
+        try:
+            abandon_stale_pending_apply_results(db)  # uses GANTRY_PENDING_ABANDON_SECONDS
+        finally:
+            db.close()
+    except Exception:  # pragma: no cover - startup best-effort
+        pass
     yield
     close_chroma_client()
     admin.shutdown_docker_service()
@@ -43,9 +68,24 @@ app.include_router(orchestrator.router)
 app.include_router(overlord.router)
 app.include_router(personas.router)
 app.include_router(suggestions.router)
+app.include_router(tasks.router)
 app.include_router(health.router)
 
 
 @app.get("/health")
 def health_check():
-    return {"status": "healthy"}
+    adapter = getattr(settings, "runner_adapter", None)
+    if not isinstance(adapter, str) or not adapter:
+        adapter = "mock"
+    gantry_env = getattr(settings, "gantry_env", None)
+    if not isinstance(gantry_env, str):
+        gantry_env = None
+    payload = {
+        "status": "healthy",
+        "runner_adapter": adapter,
+        "mock_adapter": adapter == "mock",
+        "gantry_env": gantry_env or None,
+    }
+    if adapter == "mock":
+        payload["warning"] = "MOCK_ADAPTER_ACTIVE"
+    return payload

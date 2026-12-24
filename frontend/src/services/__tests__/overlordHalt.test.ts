@@ -50,7 +50,11 @@ describe('overlordApi.haltAll (R1)', () => {
       });
     global.fetch = fetchMock;
 
-    const result = await overlordApi.haltAll();
+    await expect(overlordApi.haltAll(false as unknown as true)).rejects.toThrow(
+      /confirm/i,
+    );
+
+    const result = await overlordApi.haltAll(true);
 
     expect(result.tasks_cancelled).toBe(1);
     expect(fetchMock).toHaveBeenCalledTimes(3);
@@ -70,6 +74,7 @@ describe('overlordApi.haltAll (R1)', () => {
     );
     expect(JSON.parse(fetchMock.mock.calls[1][1].body as string)).toEqual({
       content_hash: 'hash-1',
+      confirm: true,
     });
 
     expect(fetchMock.mock.calls[2][0]).toBe(

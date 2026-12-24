@@ -1,3 +1,5 @@
+> **Historical.** Start Phase 1A via `./scripts/gantry-start` (firewall gate), not `docker compose up`.
+
 # Reverse Proxy Setup
 
 A reverse proxy sits between your users and Nebulus Gantry, handling HTTPS/SSL termination, load balancing, and security. This guide covers three popular options: Nginx, Caddy, and Traefik.

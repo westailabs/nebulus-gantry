@@ -39,6 +39,7 @@ import type {
   UIConfig,
   MessageAuditEntry,
 } from '../types/api';
+import type { RunnerPreview, RunnerTask } from '../types/tasks';
 
 export type ChatStreamEvent =
   | { type: 'content'; content: string }
@@ -519,7 +520,8 @@ export const overlordApi = {
       body: JSON.stringify({ task }),
     }),
 
-  approvePreview: (previewId: string, contentHash?: string) =>
+  /** Overlord approve requires an explicit ``confirm: true`` (R2-3); never default it. */
+  approvePreview: (previewId: string, contentHash: string | undefined, confirm: true) =>
     fetchApi<{
       preview_id: string;
       content_hash: string;
@@ -531,6 +533,7 @@ export const overlordApi = {
       method: 'POST',
       body: JSON.stringify({
         ...(contentHash ? { content_hash: contentHash } : {}),
+        confirm,
       }),
     }),
 
@@ -623,13 +626,17 @@ export const overlordApi = {
 
   /**
    * Emergency halt: create halt preview → explicit approve → execute.
-   * Phase 0 single-operator mode allows the same admin to approve.
+   * Requires ``confirm: true`` from a separate UI confirm step (R2-3).
    */
-  haltAll: async () => {
+  haltAll: async (confirm: true) => {
+    if (confirm !== true) {
+      throw new Error('Halt requires an explicit confirm step');
+    }
     const preview = await overlordApi.createHaltPreview('halt');
     const approved = await overlordApi.approvePreview(
       preview.preview_id,
       preview.content_hash,
+      true,
     );
     return overlordApi.haltWithPreview(
       approved.preview_id,
@@ -694,5 +701,122 @@ export const dispatchApi = {
     } finally {
       reader.releaseLock();
     }
+  },
+};
+
+// ─── Phase 1A runner tasks ────────────────────────────────────────────────
+
+function normalizeTask(raw: Record<string, unknown>): RunnerTask {
+  const plan = (raw.plan as Record<string, unknown> | undefined) || {};
+  const steps = (plan.steps || raw.plan_steps || []) as RunnerTask['plan_steps'];
+  return {
+    task_id: String(raw.task_id || raw.id || ''),
+    prompt: String(raw.prompt || ''),
+    status: (raw.status as RunnerTask['status']) || 'created',
+    preview_id: (raw.preview_id as string | null | undefined) ?? null,
+    content_hash: (raw.content_hash as string | null | undefined) ?? null,
+    plan_summary:
+      (plan.summary as string | undefined) ||
+      (raw.plan_summary as string | undefined) ||
+      null,
+    plan_steps: Array.isArray(steps)
+      ? steps.map((s, i) =>
+          typeof s === 'string'
+            ? { id: String(i + 1), action: s }
+            : {
+                id: String((s as { id?: string }).id || i + 1),
+                action: String((s as { action?: string }).action || s),
+                summary: (s as { summary?: string }).summary,
+              },
+        )
+      : [],
+    diff: (raw.diff as string | null | undefined) ?? null,
+    worktree_path: (raw.worktree_path as string | null | undefined) ?? null,
+    error: (raw.error as string | null | undefined) ?? null,
+    created_at: raw.created_at as string | undefined,
+    updated_at: raw.updated_at as string | undefined,
+  };
+}
+
+export const tasksApi = {
+  create: async (prompt: string) => {
+    const raw = await fetchApi<Record<string, unknown>>('/api/tasks', {
+      method: 'POST',
+      body: JSON.stringify({ prompt }),
+    });
+    return normalizeTask(raw);
+  },
+
+  get: async (taskId: string) => {
+    const raw = await fetchApi<Record<string, unknown>>(
+      `/api/tasks/${encodeURIComponent(taskId)}`,
+    );
+    return normalizeTask(raw);
+  },
+
+  list: async () => {
+    const data = await fetchApi<{ tasks: Record<string, unknown>[] }>(
+      '/api/tasks',
+    );
+    return { tasks: (data.tasks || []).map((t) => normalizeTask(t)) };
+  },
+
+  runPlan: async (taskId: string) => {
+    const data = await fetchApi<{
+      task: Record<string, unknown>;
+      preview: RunnerPreview;
+    }>(`/api/tasks/${encodeURIComponent(taskId)}/plan`, {
+      method: 'POST',
+      body: JSON.stringify({}),
+    });
+    const task = normalizeTask(data.task);
+    task.preview_id = data.preview?.preview_id ?? task.preview_id;
+    task.content_hash = data.preview?.content_hash ?? task.content_hash;
+    task.diff =
+      (data.preview?.payload?.diff as string | undefined) || task.diff;
+    if (data.preview?.payload?.plan_summary) {
+      task.plan_summary = String(data.preview.payload.plan_summary);
+    }
+    return task;
+  },
+
+  getPreview: (previewId: string) =>
+    fetchApi<RunnerPreview>(
+      `/api/tasks/previews/${encodeURIComponent(previewId)}`,
+    ),
+
+  denyPreview: (previewId: string, contentHash?: string) =>
+    fetchApi<RunnerPreview>(
+      `/api/tasks/previews/${encodeURIComponent(previewId)}/deny`,
+      {
+        method: 'POST',
+        body: JSON.stringify(
+          contentHash ? { content_hash: contentHash } : {},
+        ),
+      },
+    ),
+
+  /** Approve requires an explicit confirm step (R3-4); never auto-approve. */
+  approvePreview: async (
+    previewId: string,
+    contentHash: string,
+    confirm: true,
+  ) => {
+    const data = await fetchApi<{
+      task: Record<string, unknown>;
+      preview: RunnerPreview;
+      result: Record<string, unknown>;
+      audit_incomplete?: boolean;
+    }>(`/api/tasks/previews/${encodeURIComponent(previewId)}/approve`, {
+      method: 'POST',
+      body: JSON.stringify({
+        content_hash: contentHash,
+        confirm,
+      }),
+    });
+    return {
+      task: normalizeTask(data.task),
+      auditIncomplete: Boolean(data.audit_incomplete),
+    };
   },
 };
