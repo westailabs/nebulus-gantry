@@ -46,6 +46,17 @@ def _marker_path(worktree: Path, preview_id: str) -> Path:
     return worktree / ".git" / "gantry" / f"applied-{safe}.json"
 
 
+def preview_apply_marker_exists(preview_id: str, task_id: str) -> bool:
+    """True when the durable worktree apply marker for this preview exists."""
+    try:
+        from backend.services.runner.worktree import worktree_path_for
+
+        marker = _marker_path(worktree_path_for(task_id), preview_id)
+        return marker.is_file()
+    except Exception:
+        return False
+
+
 def _git_apply(worktree: Path, patch_file: Path, *extra: str) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         ["git", "apply", "--whitespace=nowarn", *extra, str(patch_file)],

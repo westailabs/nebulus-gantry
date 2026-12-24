@@ -39,7 +39,7 @@ uvicorn main:app --reload --port 8000
 cd frontend && npm install && npm run dev
 
 # Docker
-docker-compose up --build
+./scripts/gantry-start
 
 # Tests
 cd backend && python -m pytest tests/ -v

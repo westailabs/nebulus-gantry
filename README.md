@@ -88,9 +88,9 @@ Set `NEBULUS_LLM_URL` for your model server (see `.env.example`). Never commit `
 ### 2. Run with Docker
 
 ```bash
-bin/gantry start                # or: docker compose up --build
+bin/gantry start                # runs scripts/gantry_start.py (firewall gate, then compose)
 bin/gantry start --ollama       # also start the bundled Ollama (profile "ollama")
-# detached: docker compose up -d --build
+# detached: ./scripts/gantry-start --detach
 ```
 
 **Access Points:**
@@ -218,7 +218,7 @@ Comprehensive guides available in the [GitHub Wiki](../../wiki):
 - 🦙 **Beautiful UI for local LLMs** - Llama, Mistral, Qwen, Yi, DeepSeek, etc.
 - 📚 **Built-in RAG** - Upload PDFs, query your documents with citations
 - 🧠 **Memory system** - AI remembers context across sessions
-- 🐳 **One-command deploy** - `docker compose up` and you're running
+- 🐳 **One-command deploy** - `bin/gantry start` (via `scripts/gantry_start.py`) and you're running
 - 🎨 **Claude.AI-inspired UX** - Professional dark theme, smooth animations
 
 ---
@@ -277,7 +277,7 @@ See [Contributing Guide](../../wiki/Contributing) for:
 
 ```bash
 # Production deployment
-docker compose up -d
+./scripts/gantry-start --detach
 
 # View logs
 docker compose logs -f

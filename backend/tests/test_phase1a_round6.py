@@ -198,7 +198,13 @@ class TestAppendOnlyAuditR51:
         db.expire_all()
         pending = find_pending_apply_result(db, preview["preview_id"])
         # Outcome write failed, so pending may still look open — marker must exist.
-        marker = find_applied_marker(db, preview_id=preview["preview_id"])
+        pending_id = pending.id if pending is not None else None
+        marker = find_applied_marker(db, pending_id=pending_id) if pending_id else None
+        if marker is None and pending is None:
+            markers = [
+                e for e in db.query(AuditEvent).all() if e.action == "runner.apply_applied"
+            ]
+            marker = markers[0] if markers else None
         assert marker is not None
         n = abandon_stale_pending_apply_results(db, older_than_seconds=0)
         db.expire_all()

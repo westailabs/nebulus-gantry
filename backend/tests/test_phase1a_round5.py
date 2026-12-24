@@ -41,6 +41,7 @@ class TestTokenPairStdlibR41:
         start = (REPO_ROOT / "scripts" / "gantry_start.py").read_text()
         assert "from backend.services.token_pair import" in start
         assert "from backend.services.runner.internal_auth" not in start
+        assert "sys.path.insert" in start
 
     def test_validate_rules(self, monkeypatch):
         monkeypatch.delenv("GANTRY_INTERNAL_TOKEN", raising=False)

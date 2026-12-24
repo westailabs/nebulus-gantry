@@ -51,10 +51,11 @@ cp .env.example .env
 # Start (detached). Runs the Colima VM firewall gate first (fail closed).
 # Default gate: ~/.nebulus/bin/colima_vm_firewall_gate.py
 # Override path: GANTRY_FW_GATE_PATH=...
-# Non-Nebulus hosts only: GANTRY_SKIP_FW_GATE=1 (prints a warning)
+# Non-Nebulus hosts only: GANTRY_SKIP_FW_GATE=1 (exact value; WARNING + audit row)
+# Gate timeout: GANTRY_FW_GATE_TIMEOUT_SECONDS (default 30; fail closed)
 ./scripts/gantry-start --detach
 # or: make start
-# or: docker compose up --build -d
+# or: bin/gantry start
 ```
 
 Open `http://127.0.0.1:3002/` (or your `GANTRY_HOST_PORT`).

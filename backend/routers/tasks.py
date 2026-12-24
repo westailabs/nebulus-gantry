@@ -9,7 +9,8 @@ from __future__ import annotations
 import json
 import logging
 import threading
-from typing import Any
+from contextlib import contextmanager
+from typing import Any, Iterator
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from sqlalchemy.orm import Session as DBSession
@@ -23,9 +24,13 @@ from backend.services.audit_service import (
     AuditService,
     AuditWriteError,
     append_apply_outcome,
+    clear_apply_in_progress,
+    clear_preview_locked,
     client_ip,
     ensure_pending_apply_result,
     event_to_dict,
+    mark_apply_in_progress,
+    mark_preview_locked,
     record_applied_marker,
 )
 from backend.services.preview_store import (
@@ -55,12 +60,40 @@ router = APIRouter(prefix="/api/tasks", tags=["tasks"])
 
 RESOURCE_TYPE = "runner_task"
 
-# Serialize approve+pending per preview so concurrent requests cannot orphan rows.
+# Serialize approve/deny per preview so concurrent requests cannot orphan rows.
 _approve_locks: dict[str, threading.Lock] = {}
+_approve_lock_refs: dict[str, int] = {}
 _approve_locks_guard = threading.Lock()
 
 
-def _preview_approve_lock(preview_id: str) -> threading.Lock:
+@contextmanager
+def _preview_approve_lock(preview_id: str) -> Iterator[threading.Lock]:
+    with _approve_locks_guard:
+        lock = _approve_locks.get(preview_id)
+        if lock is None:
+            lock = threading.Lock()
+            _approve_locks[preview_id] = lock
+        _approve_lock_refs[preview_id] = _approve_lock_refs.get(preview_id, 0) + 1
+    lock.acquire()
+    mark_preview_locked(preview_id)
+    try:
+        yield lock
+    finally:
+        clear_preview_locked(preview_id)
+        lock.release()
+        with _approve_locks_guard:
+            remaining = _approve_lock_refs.get(preview_id, 1) - 1
+            if remaining <= 0:
+                _approve_lock_refs.pop(preview_id, None)
+                current = _approve_locks.get(preview_id)
+                if current is lock:
+                    _approve_locks.pop(preview_id, None)
+            else:
+                _approve_lock_refs[preview_id] = remaining
+
+
+def acquire_preview_lock_for_test(preview_id: str) -> threading.Lock:
+    """Return the raw lock object (tests hold it with ``with lock``)."""
     with _approve_locks_guard:
         lock = _approve_locks.get(preview_id)
         if lock is None:
@@ -182,17 +215,18 @@ def deny_preview(
     svc: RunnerService = Depends(get_runner_service),
     db: DBSession = Depends(get_db),
 ):
-    preview = _load_preview(svc, preview_id, user)
-    try:
-        denied = svc.deny_preview(
-            preview_id,
-            actor_id=user.id,
-            actor_role=user.role,
-            audit=_audit_hook(db, request, user, preview.payload.get("task_id")),
-        )
-    except (PreviewError, AuditWriteError) as exc:
-        raise _preview_http_error(exc) from exc
-    return _preview_view(denied)
+    with _preview_approve_lock(preview_id):
+        preview = _load_preview(svc, preview_id, user)
+        try:
+            denied = svc.deny_preview(
+                preview_id,
+                actor_id=user.id,
+                actor_role=user.role,
+                audit=_audit_hook(db, request, user, preview.payload.get("task_id")),
+            )
+        except (PreviewError, AuditWriteError) as exc:
+            raise _preview_http_error(exc) from exc
+        return _preview_view(denied)
 
 
 def _append_apply_error(
@@ -329,40 +363,44 @@ def _approve_preview_locked(
             status_code=503,
             detail=f"Cannot record pending apply audit: {audit_exc}",
         ) from audit_exc
+    mark_apply_in_progress(pending_event.id, preview_id)
     try:
-        consumed, result = svc.approve_and_apply(
-            preview_id,
-            actor_id=user.id,
-            actor_role=user.role,
-            content_hash=body.content_hash,
-            audit=_audit_hook(db, request, user, task_id),
-        )
-    except (PreviewError, AuditWriteError, RunnerError) as exc:
-        # Close the pending row for apply failures and races (Lookout R5-1).
-        _append_apply_error(
+        try:
+            consumed, result = svc.approve_and_apply(
+                preview_id,
+                actor_id=user.id,
+                actor_role=user.role,
+                content_hash=body.content_hash,
+                audit=_audit_hook(db, request, user, task_id),
+            )
+        except (PreviewError, AuditWriteError, RunnerError) as exc:
+            # Close the pending row for apply failures and races (Lookout R5-1).
+            _append_apply_error(
+                db,
+                pending_event,
+                user=user,
+                request=request,
+                preview_id=preview_id,
+                task_id=task_id,
+                exc=exc,
+            )
+            raise _preview_http_error(exc) from exc
+        result_detail = {
+            "preview_id": preview_id,
+            "task_id": task_id,
+            "outcome": "applied" if result.applied else "noop",
+            "post_hash": result.post_hash,
+            "paths": result.paths,
+        }
+        audit_incomplete = _append_apply_success(
             db,
             pending_event,
             user=user,
             request=request,
-            preview_id=preview_id,
-            task_id=task_id,
-            exc=exc,
+            result_detail=result_detail,
         )
-        raise _preview_http_error(exc) from exc
-    result_detail = {
-        "preview_id": preview_id,
-        "task_id": task_id,
-        "outcome": "applied" if result.applied else "noop",
-        "post_hash": result.post_hash,
-        "paths": result.paths,
-    }
-    audit_incomplete = _append_apply_success(
-        db,
-        pending_event,
-        user=user,
-        request=request,
-        result_detail=result_detail,
-    )
+    finally:
+        clear_apply_in_progress(pending_event.id, preview_id)
     payload = {
         "preview": _preview_view(consumed),
         "result": result.to_dict(),

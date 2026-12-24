@@ -14,9 +14,9 @@ Prerequisites: Docker and Docker Compose v2 (recommended), or Python 3.12+ and N
 
 ```bash
 # Start / stop the stack (canonical)
-bin/gantry start        # docker compose up --build
+bin/gantry start        # scripts/gantry_start.py (firewall gate, then compose up --build)
 bin/gantry stop         # docker compose down
-bin/gantry rebuild      # docker compose up -d --build
+bin/gantry rebuild      # scripts/gantry_start.py --detach
 bin/gantry restart      # docker compose restart
 bin/gantry logs         # docker compose logs -f
 bin/gantry status       # docker compose ps

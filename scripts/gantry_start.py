@@ -12,13 +12,19 @@ to a bind mount override; the default compose uses the named volume
 from __future__ import annotations
 
 import argparse
+import json
+import logging
 import os
+import sqlite3
 import subprocess
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
 COMPOSE_FILE = REPO_ROOT / "docker-compose.yml"
 DEFAULT_LOG = Path(
     (os.environ.get("GANTRY_START_LOG") or "").strip()
@@ -26,6 +32,17 @@ DEFAULT_LOG = Path(
 )
 WORKSPACES_DIR = REPO_ROOT / "workspaces"
 DEFAULT_FW_GATE = Path.home() / ".nebulus" / "bin" / "colima_vm_firewall_gate.py"
+DEFAULT_FW_GATE_TIMEOUT_SECONDS = 30
+FW_SKIP_AUDIT_ACTION = "gantry.fw_gate_skipped"
+
+logger = logging.getLogger("gantry_start")
+
+# Stdlib-only pair check (R4-1 / Plumb R6-3). Import after sys.path so
+# ``./scripts/gantry-start`` works with PYTHONPATH unset.
+from backend.services.token_pair import (  # noqa: E402
+    MissingInternalTokenError,
+    validate_token_pair,
+)
 
 
 def _env(name: str, default: str) -> str:
@@ -37,19 +54,98 @@ def _fw_gate_path() -> Path:
     return Path(raw) if raw else DEFAULT_FW_GATE
 
 
+def _fw_gate_timeout_seconds() -> int:
+    raw = (os.environ.get("GANTRY_FW_GATE_TIMEOUT_SECONDS") or "").strip()
+    if not raw:
+        return DEFAULT_FW_GATE_TIMEOUT_SECONDS
+    try:
+        value = int(raw)
+    except ValueError:
+        return DEFAULT_FW_GATE_TIMEOUT_SECONDS
+    return value if value >= 1 else DEFAULT_FW_GATE_TIMEOUT_SECONDS
+
+
+def _sqlite_path_from_url(url: str) -> Path | None:
+    if not url.startswith("sqlite:"):
+        return None
+    rest = url.split("sqlite:", 1)[1]
+    if rest.startswith("////"):
+        return Path(rest[3:])
+    if rest.startswith("///"):
+        path = rest[3:]
+        if path == ":memory:" or path.startswith(":memory:"):
+            return None
+        return Path(path)
+    return None
+
+
+def _write_fw_skip_audit() -> None:
+    """Persist a skip audit row (fail closed if the write cannot be stored)."""
+    url = (os.environ.get("DATABASE_URL") or "").strip() or (
+        f"sqlite:///{REPO_ROOT / 'data' / 'gantry.db'}"
+    )
+    db_path = _sqlite_path_from_url(url)
+    if db_path is None:
+        db_path = REPO_ROOT / "data" / "gantry-fw-skip-audit.db"
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    detail = json.dumps(
+        {
+            "reason": "GANTRY_SKIP_FW_GATE=1",
+            "gate_path": str(_fw_gate_path()),
+        }
+    )
+    conn = sqlite3.connect(str(db_path))
+    try:
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS audit_events (
+                id INTEGER PRIMARY KEY,
+                timestamp DATETIME NOT NULL,
+                user_id INTEGER,
+                user_email VARCHAR(255),
+                action VARCHAR(64) NOT NULL,
+                resource_type VARCHAR(64),
+                resource_id INTEGER,
+                doc_ids TEXT,
+                query_text TEXT,
+                detail TEXT,
+                ip_address VARCHAR(64)
+            )
+            """
+        )
+        conn.execute(
+            "INSERT INTO audit_events (timestamp, action, detail) VALUES (?, ?, ?)",
+            (datetime.now(timezone.utc).isoformat(), FW_SKIP_AUDIT_ACTION, detail),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
 def _run_firewall_gate() -> int:
     """Run Bosun's Colima VM firewall gate before compose up (fail closed).
 
-    ``GANTRY_SKIP_FW_GATE=1`` is an explicit opt-out for non-Nebulus hosts only.
+    ``GANTRY_SKIP_FW_GATE=1`` (exact value) is an explicit opt-out for
+    non-Nebulus hosts only. ``true`` / ``yes`` do not skip.
     """
-    skip = (os.environ.get("GANTRY_SKIP_FW_GATE") or "").strip().lower()
-    if skip in ("1", "true", "yes"):
-        print(
-            "WARNING: GANTRY_SKIP_FW_GATE is set — skipping the Colima VM "
+    skip = os.environ.get("GANTRY_SKIP_FW_GATE") or ""
+    if skip == "1":
+        warning = (
+            "WARNING: GANTRY_SKIP_FW_GATE=1 — skipping the Colima VM "
             "firewall gate. This opt-out is only for non-Nebulus dev hosts "
-            "and is never the default.",
-            file=sys.stderr,
+            "and is never the default."
         )
+        logger.warning(warning)
+        print(warning, file=sys.stderr)
+        try:
+            _write_fw_skip_audit()
+        except Exception as exc:
+            print(
+                f"error: failed to write firewall-gate skip audit: {exc}; "
+                "refusing to start (fail closed).",
+                file=sys.stderr,
+            )
+            return 2
         return 0
     gate = _fw_gate_path()
     if not gate.is_file():
@@ -62,7 +158,19 @@ def _run_firewall_gate() -> int:
         )
         return 2
     print(f"firewall_gate={gate}")
-    rc = subprocess.call([sys.executable, str(gate)])
+    timeout = _fw_gate_timeout_seconds()
+    try:
+        rc = subprocess.call(
+            [sys.executable, str(gate)],
+            timeout=timeout,
+        )
+    except subprocess.TimeoutExpired:
+        print(
+            f"error: firewall gate {gate} timed out after {timeout}s; "
+            "refusing compose up (fail closed).",
+            file=sys.stderr,
+        )
+        return 2
     if rc != 0:
         print(
             f"error: firewall gate {gate} exited {rc}; "
@@ -214,11 +322,6 @@ def main(argv: list[str] | None = None) -> int:
 
     # Stdlib-only pair check (R4-1) — must not import FastAPI/internal_auth.
     try:
-        from backend.services.token_pair import (
-            MissingInternalTokenError,
-            validate_token_pair,
-        )
-
         validate_token_pair()
     except MissingInternalTokenError as exc:
         print(f"error: {exc}", file=sys.stderr)

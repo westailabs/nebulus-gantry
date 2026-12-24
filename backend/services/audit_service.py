@@ -20,6 +20,7 @@ import json
 import logging
 import os
 import re
+import threading
 from datetime import timezone
 
 from sqlalchemy.orm import Session as DBSession
@@ -250,6 +251,39 @@ OUTCOME_VALUES = frozenset(
     {"applied", "noop", "error", "abandoned", "applied_incomplete"}
 )
 
+_in_progress_pending_ids: set[int] = set()
+_locked_preview_ids: set[str] = set()
+_apply_progress_guard = threading.Lock()
+
+
+def mark_apply_in_progress(pending_id: int, preview_id: str | None = None) -> None:
+    with _apply_progress_guard:
+        _in_progress_pending_ids.add(int(pending_id))
+
+
+def clear_apply_in_progress(pending_id: int, preview_id: str | None = None) -> None:
+    with _apply_progress_guard:
+        _in_progress_pending_ids.discard(int(pending_id))
+
+
+def mark_preview_locked(preview_id: str) -> None:
+    with _apply_progress_guard:
+        _locked_preview_ids.add(str(preview_id))
+
+
+def clear_preview_locked(preview_id: str) -> None:
+    with _apply_progress_guard:
+        _locked_preview_ids.discard(str(preview_id))
+
+
+def apply_is_in_progress(pending_id: int, preview_id: str | None = None) -> bool:
+    with _apply_progress_guard:
+        if int(pending_id) in _in_progress_pending_ids:
+            return True
+        if preview_id and str(preview_id) in _locked_preview_ids:
+            return True
+        return False
+
 
 def _detail_dict(event: AuditEvent) -> dict:
     try:
@@ -306,7 +340,13 @@ def find_applied_marker(
     pending_id: int | None = None,
     preview_id: str | None = None,
 ) -> AuditEvent | None:
-    """Return the applied marker for a pending row / preview, if one exists."""
+    """Return the applied marker for a pending row, matching ``pending_id`` only.
+
+    ``preview_id`` is ignored for matching (R6-4): a later pending row for the
+    same preview must not inherit an earlier apply marker.
+    """
+    if pending_id is None:
+        return None
     rows = (
         db.query(AuditEvent)
         .filter(AuditEvent.action == APPLY_MARKER_ACTION)
@@ -315,11 +355,24 @@ def find_applied_marker(
     )
     for row in rows:
         detail = _detail_dict(row)
-        if pending_id is not None and detail.get("pending_id") == pending_id:
-            return row
-        if preview_id is not None and detail.get("preview_id") == preview_id:
-            return row
+        marker_pending = detail.get("pending_id")
+        try:
+            if marker_pending is not None and int(marker_pending) == int(pending_id):
+                return row
+        except (TypeError, ValueError):
+            continue
     return None
+
+
+def _durable_apply_completed(detail: dict) -> bool:
+    """True when the worktree already recorded a successful apply (Plumb R6-1)."""
+    preview_id = detail.get("preview_id")
+    task_id = detail.get("task_id")
+    if not preview_id or not task_id:
+        return False
+    from backend.services.runner.apply_service import preview_apply_marker_exists
+
+    return preview_apply_marker_exists(str(preview_id), str(task_id))
 
 
 def ensure_pending_apply_result(
@@ -452,16 +505,17 @@ def abandon_stale_pending_apply_results(
         detail = _detail_dict(row)
         if detail.get("outcome") != "pending" or row.id in closed:
             continue
+        if apply_is_in_progress(row.id, detail.get("preview_id")):
+            continue
         ts = row.timestamp
         if ts is not None:
             if ts.tzinfo is None:
                 ts = ts.replace(tzinfo=timezone.utc)
             if older_than_seconds > 0 and ts > cutoff:
                 continue
-        marker = find_applied_marker(
-            db, pending_id=row.id, preview_id=detail.get("preview_id")
-        )
-        if marker is not None:
+        marker = find_applied_marker(db, pending_id=row.id)
+        applied = marker is not None or _durable_apply_completed(detail)
+        if applied:
             outcome = {
                 "pending_id": row.id,
                 "preview_id": detail.get("preview_id"),

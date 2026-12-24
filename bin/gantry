@@ -12,7 +12,7 @@ case $COMMAND in
     echo "Usage: bin/gantry [command]"
     echo ""
     echo "Available Commands:"
-    echo "  start       Start Gantry stack (docker compose up --build); add --ollama for the bundled Ollama"
+    echo "  start       Start Gantry via scripts/gantry_start.py (firewall gate); add --ollama for bundled Ollama"
     echo "  stop        Stop Gantry stack (docker compose down)"
     echo "  test        Run backend unit tests (pytest)"
     echo "  test-frontend  Run frontend unit tests (vitest)"
@@ -33,12 +33,12 @@ case $COMMAND in
     ;;
 
   start)
-    echo "Starting Gantry via Docker (web on http://${GANTRY_HOST_BIND:-127.0.0.1}:${GANTRY_HOST_PORT:-3002})..."
-    PROFILE_ARGS=()
+    echo "Starting Gantry via scripts/gantry_start.py (web on http://${GANTRY_HOST_BIND:-127.0.0.1}:${GANTRY_HOST_PORT:-3002})..."
+    START_ARGS=()
     if [ "$2" = "--ollama" ]; then
-      PROFILE_ARGS=(--profile ollama)
+      START_ARGS=(--profile ollama)
     fi
-    docker compose "${PROFILE_ARGS[@]}" up --build
+    python3 "$BIN_DIR/../scripts/gantry_start.py" "${START_ARGS[@]}"
     ;;
 
   stop)
@@ -67,7 +67,7 @@ case $COMMAND in
 
   rebuild)
     echo "Rebuilding and restarting Neo-Nebulus Gantry..."
-    docker compose up -d --build
+    python3 "$BIN_DIR/../scripts/gantry_start.py" --detach
     ;;
 
   logs)
