@@ -8,6 +8,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import shutil
 import subprocess
 import tempfile
 import threading
@@ -177,6 +178,97 @@ def preview_apply_proof_valid(preview_id: str, task_id: str, pending_id: int) ->
         return False
 
 
+def _head_sha(worktree: Path) -> str:
+    proc = subprocess.run(
+        ["git", "rev-parse", "HEAD"],
+        cwd=worktree,
+        capture_output=True,
+        text=True,
+        timeout=_GIT_TIMEOUT,
+        check=False,
+    )
+    if proc.returncode != 0:
+        return ""
+    return proc.stdout.strip()
+
+
+def _preview_patch(preview_id: str, intent: dict) -> str:
+    stored = intent.get("diff")
+    if isinstance(stored, str) and stored.strip():
+        return stored
+    try:
+        from backend.services.preview_store import get_preview_store
+
+        preview = get_preview_store().get(preview_id)
+        diff = preview.payload.get("diff")
+        return diff if isinstance(diff, str) else ""
+    except Exception:
+        return ""
+
+
+def _recompute_apply_hash(
+    worktree: Path, base_sha: str, diff: str, paths: list[str]
+) -> str | None:
+    """Apply ``diff`` to ``base_sha`` in a temp worktree and hash the result."""
+    if not diff or not _commit_exists(worktree, base_sha):
+        return None
+    tmp_parent = Path(tempfile.mkdtemp(prefix="gantry-recompute-"))
+    tmp = tmp_parent / "tree"
+    patch_file = tmp_parent / "preview.patch"
+    try:
+        patch_file.write_text(diff, encoding="utf-8")
+        add = subprocess.run(
+            ["git", "worktree", "add", "--detach", str(tmp), base_sha],
+            cwd=worktree,
+            capture_output=True,
+            text=True,
+            timeout=_GIT_TIMEOUT,
+            check=False,
+        )
+        if add.returncode != 0:
+            return None
+        applied = _git_apply(tmp, patch_file)
+        if applied.returncode != 0:
+            return None
+        return _tree_hash(tmp, paths)
+    finally:
+        subprocess.run(
+            ["git", "worktree", "remove", "--force", str(tmp)],
+            cwd=worktree,
+            capture_output=True,
+            text=True,
+            timeout=_GIT_TIMEOUT,
+            check=False,
+        )
+        shutil.rmtree(tmp_parent, ignore_errors=True)
+
+
+def _intent_apply_proven(worktree: Path, preview_id: str, pending_id: int) -> bool:
+    """True when recomputed apply tree differs from base and matches worktree/HEAD."""
+    intent = _load_marker(_intent_path(worktree, preview_id))
+    if intent is None:
+        return False
+    intent_pending = intent.get("pending_id")
+    if intent_pending is None or int(intent_pending) != int(pending_id):
+        return False
+    paths = intent.get("paths")
+    base_sha = str(intent.get("base_sha") or "").strip()
+    if not isinstance(paths, list) or not base_sha:
+        return False
+    path_list = [str(p) for p in paths]
+    diff = _preview_patch(preview_id, intent)
+    recomputed = _recompute_apply_hash(worktree, base_sha, diff, path_list)
+    if not recomputed:
+        return False
+    base_hash = _tree_hash_at_commit(worktree, base_sha, path_list)
+    if recomputed == base_hash:
+        return False
+    current = _tree_hash(worktree, path_list)
+    head = _head_sha(worktree)
+    head_hash = _tree_hash_at_commit(worktree, head, path_list) if head else ""
+    return recomputed == current or recomputed == head_hash
+
+
 def preview_apply_completed(preview_id: str, task_id: str, pending_id: int) -> bool:
     """True when apply is durable even if the marker write did not finish."""
     if preview_apply_proof_valid(preview_id, task_id, pending_id):
@@ -187,17 +279,7 @@ def preview_apply_completed(preview_id: str, task_id: str, pending_id: int) -> b
         worktree = worktree_path_for(task_id)
         if _find_apply_commit(worktree, preview_id):
             return True
-        intent = _load_marker(_intent_path(worktree, preview_id))
-        if intent is None:
-            return False
-        intent_pending = intent.get("pending_id")
-        if intent_pending is None or int(intent_pending) != int(pending_id):
-            return False
-        paths = intent.get("paths")
-        post_hash = str(intent.get("post_hash") or "").strip()
-        if not isinstance(paths, list) or not post_hash:
-            return False
-        return _tree_hash(worktree, [str(p) for p in paths]) == post_hash
+        return _intent_apply_proven(worktree, preview_id, pending_id)
     except Exception:
         return False
 
@@ -355,6 +437,7 @@ def apply_diff(
             fh.write(diff)
             patch_file = Path(fh.name)
         intent = _intent_path(worktree, preview_id)
+        base_sha = _head_sha(worktree)
         try:
             check = _git_apply(worktree, patch_file, "--check")
             if check.returncode != 0:
@@ -381,6 +464,8 @@ def apply_diff(
                         "preview_id": preview_id,
                         "pending_id": pending_id,
                         "diff_sha256": digest,
+                        "diff": diff,
+                        "base_sha": base_sha,
                         "post_hash": post_hash,
                         "paths": paths,
                         "applied_at": now,

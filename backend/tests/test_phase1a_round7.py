@@ -138,7 +138,7 @@ def _start_env(tmp_path, **extra):
         "  while [ \"$#\" -gt 0 ]; do\n"
         "    case \"$1\" in\n"
         "      --rm) shift ;;\n"
-        "      --user|-u|-v|--volume|-e|--env|-w|--workdir) shift; shift ;;\n"
+        "      --network|--pull|--user|-u|-v|--volume|-e|--env|-w|--workdir) shift; shift ;;\n"
         "      -*) shift ;;\n"
         "      *) break ;;\n"
         "    esac\n"

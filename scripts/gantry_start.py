@@ -15,6 +15,7 @@ import argparse
 import json
 import logging
 import os
+import re
 import subprocess
 import sys
 from datetime import datetime, timezone
@@ -75,11 +76,23 @@ def _compose_project_name() -> str:
     return "".join(ch for ch in name if ch.isalnum() or ch in "-_") or "gantry"
 
 
+_VOLUME_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
+SKIP_AUDIT_IMAGE = "nebulus-gantry-backend:local"
+
+
+def _validate_volume_name(name: str) -> str:
+    if "/" in name or "\\" in name or not _VOLUME_NAME_RE.match(name):
+        raise RuntimeError(
+            f"invalid GANTRY_DATA_VOLUME {name!r}: expected a plain docker volume name"
+        )
+    return name
+
+
 def _data_volume_name() -> str:
     explicit = (os.environ.get("GANTRY_DATA_VOLUME") or "").strip()
     if explicit:
-        return explicit
-    return f"{_compose_project_name()}_gantry-data"
+        return _validate_volume_name(explicit)
+    return _validate_volume_name(f"{_compose_project_name()}_gantry-data")
 
 
 _SKIP_AUDIT_PY = r"""
@@ -113,12 +126,19 @@ try:
     conn.commit()
 finally:
     conn.close()
+try:
+    import os
+    os.chown(db_path, 10001, 10001)
+except OSError:
+    pass
 """
 
 
 def _skip_audit_image() -> str:
-    raw = (os.environ.get("GANTRY_SKIP_AUDIT_IMAGE") or "").strip()
-    return raw or "python:3.12-slim"
+    image = SKIP_AUDIT_IMAGE
+    if not image or image.startswith("-"):
+        raise RuntimeError("skip-audit image name must not start with '-'")
+    return image
 
 
 def _write_fw_skip_audit() -> None:
@@ -145,6 +165,12 @@ def _write_fw_skip_audit() -> None:
             "docker",
             "run",
             "--rm",
+            "--network",
+            "none",
+            "--pull",
+            "never",
+            "--user",
+            "0:0",
             "-v",
             f"{volume}:/data",
             _skip_audit_image(),

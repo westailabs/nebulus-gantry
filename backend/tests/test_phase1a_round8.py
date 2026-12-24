@@ -58,8 +58,8 @@ if [ "$cmd" = "run" ]; then
   while [ "$#" -gt 0 ]; do
     case "$1" in
       --rm) shift ;;
-      --user|-u|-v|--volume|-e|--env|-w|--workdir) shift; shift ;;
-      --user=*|--volume=*|-v=*|-e=*|-w=*) shift ;;
+      --network|--pull|--user|-u|-v|--volume|-e|--env|-w|--workdir) shift; shift ;;
+      --network=*|--pull=*|--user=*|--volume=*|-v=*|-e=*|-w=*) shift ;;
       -*) shift ;;
       *) break ;;
     esac

@@ -61,12 +61,12 @@ if [ "$cmd" = "run" ]; then
   # Execute the container command locally against the fake volume mount.
   while [ "$#" -gt 0 ]; do
     case "$1" in
-      --rm|--user|-u|-v|--volume|-e|--env|-w|--workdir)
+      --rm|--network|--pull|--user|-u|-v|--volume|-e|--env|-w|--workdir)
         if [ "$1" = "--rm" ]; then shift; continue; fi
         shift
         shift
         ;;
-      --user=*|--volume=*|-v=*|-e=*|-w=*)
+      --network=*|--pull=*|--user=*|--volume=*|-v=*|-e=*|-w=*)
         shift
         ;;
       -*)
