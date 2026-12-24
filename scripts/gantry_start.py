@@ -25,13 +25,56 @@ DEFAULT_LOG = Path(
     or str(REPO_ROOT / "data" / "gantry-start.log")
 )
 WORKSPACES_DIR = REPO_ROOT / "workspaces"
+DEFAULT_FW_GATE = Path.home() / ".nebulus" / "bin" / "colima_vm_firewall_gate.py"
 
 
 def _env(name: str, default: str) -> str:
     return (os.environ.get(name) or default).strip() or default
 
 
+def _fw_gate_path() -> Path:
+    raw = (os.environ.get("GANTRY_FW_GATE_PATH") or "").strip()
+    return Path(raw) if raw else DEFAULT_FW_GATE
+
+
+def _run_firewall_gate() -> int:
+    """Run Bosun's Colima VM firewall gate before compose up (fail closed).
+
+    ``GANTRY_SKIP_FW_GATE=1`` is an explicit opt-out for non-Nebulus hosts only.
+    """
+    skip = (os.environ.get("GANTRY_SKIP_FW_GATE") or "").strip().lower()
+    if skip in ("1", "true", "yes"):
+        print(
+            "WARNING: GANTRY_SKIP_FW_GATE is set — skipping the Colima VM "
+            "firewall gate. This opt-out is only for non-Nebulus dev hosts "
+            "and is never the default.",
+            file=sys.stderr,
+        )
+        return 0
+    gate = _fw_gate_path()
+    if not gate.is_file():
+        print(
+            f"error: firewall gate not found at {gate} "
+            "(set GANTRY_FW_GATE_PATH or install "
+            "~/.nebulus/bin/colima_vm_firewall_gate.py). "
+            "Refusing to start (fail closed).",
+            file=sys.stderr,
+        )
+        return 2
+    print(f"firewall_gate={gate}")
+    rc = subprocess.call([sys.executable, str(gate)])
+    if rc != 0:
+        print(
+            f"error: firewall gate {gate} exited {rc}; "
+            "refusing compose up (fail closed).",
+            file=sys.stderr,
+        )
+        return rc if rc != 0 else 2
+    return 0
+
+
 def _profiles(cli_profiles: list[str]) -> list[str]:
+
     if cli_profiles:
         return cli_profiles
     raw = _env("COMPOSE_PROFILES", "")
@@ -180,6 +223,10 @@ def main(argv: list[str] | None = None) -> int:
     except MissingInternalTokenError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
+
+    gate_rc = _run_firewall_gate()
+    if gate_rc != 0:
+        return gate_rc
 
     cmd = ["docker", "compose", "-f", str(COMPOSE_FILE)]
     for p in profiles:

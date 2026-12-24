@@ -32,7 +32,7 @@ async def lifespan(app: FastAPI):
 
         db = SessionLocal()
         try:
-            abandon_stale_pending_apply_results(db)
+            abandon_stale_pending_apply_results(db)  # uses GANTRY_PENDING_ABANDON_SECONDS
         finally:
             db.close()
     except Exception:  # pragma: no cover - startup best-effort

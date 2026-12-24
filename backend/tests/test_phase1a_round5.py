@@ -19,8 +19,8 @@ from backend.database import Base  # noqa: E402
 from backend.models.audit_event import AuditEvent  # noqa: E402
 from backend.services.audit_service import (  # noqa: E402
     abandon_stale_pending_apply_results,
+    append_apply_outcome,
     ensure_pending_apply_result,
-    finalize_apply_result,
     find_pending_apply_result,
 )
 from backend.services.token_pair import (  # noqa: E402
@@ -104,6 +104,9 @@ class TestTokenPairStdlibR41:
         fake_docker.write_text("#!/bin/sh\nexit 0\n")
         fake_docker.chmod(0o755)
         env["PATH"] = f"{tmp_path}{os.pathsep}" + env.get("PATH", "")
+        gate = tmp_path / "colima_vm_firewall_gate.py"
+        gate.write_text("raise SystemExit(0)\n")
+        env["GANTRY_FW_GATE_PATH"] = str(gate)
         ok = subprocess.run(
             [sys.executable, str(start), "--detach"],
             env=env,
@@ -133,7 +136,7 @@ class TestPendingAuditR42R43:
             Base.metadata.drop_all(bind=engine)
             engine.dispose()
 
-    def test_ensure_reuses_pending_and_finalize_updates_in_place(self, db):
+    def test_ensure_reuses_pending_and_appends_outcome(self, db):
         first = ensure_pending_apply_result(
             db, detail={"preview_id": "p1", "task_id": "t1", "outcome": "pending"}
         )
@@ -142,26 +145,35 @@ class TestPendingAuditR42R43:
         )
         assert first.id == second.id
         assert db.query(AuditEvent).filter_by(action="runner.apply_result").count() == 1
-        assert finalize_apply_result(
+        assert append_apply_outcome(
             db, first, detail={"outcome": "applied", "post_hash": "abc"}
         )
         rows = db.query(AuditEvent).filter_by(action="runner.apply_result").all()
-        assert len(rows) == 1
-        detail = json.loads(rows[0].detail)
+        assert len(rows) == 2
+        pending = next(r for r in rows if r.id == first.id)
+        assert json.loads(pending.detail)["outcome"] == "pending"
+        final = next(r for r in rows if r.id != first.id)
+        detail = json.loads(final.detail)
         assert detail["outcome"] == "applied"
-        assert detail["preview_id"] == "p1"
+        assert detail["pending_id"] == first.id
         assert find_pending_apply_result(db, "p1") is None
 
     def test_abandon_stale_pending(self, db):
-        ensure_pending_apply_result(
+        pending = ensure_pending_apply_result(
             db, detail={"preview_id": "orphan", "outcome": "pending"}
         )
         n = abandon_stale_pending_apply_results(db, older_than_seconds=0)
         assert n == 1
-        row = db.query(AuditEvent).filter_by(action="runner.apply_result").one()
-        detail = json.loads(row.detail)
-        assert detail["outcome"] == "abandoned"
-        assert "abandoned_at" in detail
+        db.expire_all()
+        still = db.query(AuditEvent).filter_by(id=pending.id).one()
+        assert json.loads(still.detail)["outcome"] == "pending"
+        abandoned = [
+            r for r in db.query(AuditEvent).filter_by(action="runner.apply_result").all()
+            if json.loads(r.detail).get("outcome") == "abandoned"
+        ]
+        assert len(abandoned) == 1
+        assert json.loads(abandoned[0].detail)["pending_id"] == pending.id
+        assert "abandoned_at" in json.loads(abandoned[0].detail)
 
     def test_abandon_respects_age(self, db):
         row = ensure_pending_apply_result(

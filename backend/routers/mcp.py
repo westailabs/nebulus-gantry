@@ -78,7 +78,9 @@ _TILDE_LOOKALIKES = (
     "\u223d",  # ∽ REVERSED TILDE
     "\u301c",  # 〜 WAVE DASH
     "\uff5e",  # ～ FULLWIDTH TILDE (NFKC → ~)
+    "\u02f7",  # ˷ MODIFIER LETTER LOW TILDE
 )
+_COMBINING_TILDES = ("\u0303", "\u0306", "\u0334", "\u033e")
 _PATH_LIKE_VALUE_RE = re.compile(
     r"(?:^~)|(?:[/\\])|(?:\.\.)|(?:^[a-zA-Z]:)|(?:^\.{1,2}$)"
 )
@@ -189,18 +191,29 @@ def _looks_path_like_value(text: str) -> bool:
     s = text.strip()
     if not s:
         return False
-    if any(s.startswith(t) for t in _TILDE_LOOKALIKES):
+    if _segment_has_tilde(s) or any(t in s for t in _TILDE_LOOKALIKES):
         return True
     return bool(_PATH_LIKE_VALUE_RE.search(s))
+
+
+def _segment_has_tilde(seg: str) -> bool:
+    """True when a path segment is home-relative via ``~`` or a lookalike."""
+    trimmed = seg.strip()
+    if not trimmed:
+        return False
+    if any(trimmed.startswith(t) for t in _TILDE_LOOKALIKES):
+        return True
+    if any(t in trimmed for t in _TILDE_LOOKALIKES):
+        return True
+    if any(mark in trimmed for mark in _COMBINING_TILDES):
+        return True
+    return False
 
 
 def _is_home_relative(text: str) -> bool:
     """True for ``~`` / tilde-lookalike home paths (before or after NFKC)."""
     s = text.lstrip()
-    if any(s.startswith(t) for t in _TILDE_LOOKALIKES):
-        return True
-    # NFKC maps SMALL TILDE / BREVE to space + combining mark — still home-ish.
-    if s.startswith(("\u0303", "\u0306")):  # combining tilde / breve
+    if _segment_has_tilde(s.split("/")[0] if s else s):
         return True
     if s[:1] == "~":
         return True
@@ -208,7 +221,7 @@ def _is_home_relative(text: str) -> bool:
 
 
 def _assert_traversal_and_home(text: str) -> None:
-    """Refuse home-relative and ``..`` traversal on every string (Lookout R4-2)."""
+    """Refuse home-relative and ``..`` traversal on every string (Lookout R4-2 / R5-5)."""
     if _is_home_relative(text):
         raise ValueError("Home-relative paths (~) rejected for MCP reads")
     scheme = _SCHEME_RE.match(text)
@@ -221,6 +234,8 @@ def _assert_traversal_and_home(text: str) -> None:
             raise ValueError("Home-relative paths (~) rejected for MCP reads")
     for seg in check.split("/"):
         _assert_segment_safe(seg)
+        if _segment_has_tilde(seg):
+            raise ValueError("Home-relative paths (~) rejected for MCP reads")
 
 
 def _mcp_read_roots() -> list:
@@ -314,7 +329,7 @@ def _assert_segment_safe(seg: str) -> None:
     # Windows ignores trailing dots/spaces, so ``...`` / ``.. `` resolve to ``..``.
     if len(trimmed) >= 2 and not trimmed.strip("."):
         raise ValueError("Path traversal rejected")
-    if any(trimmed.startswith(t) for t in _TILDE_LOOKALIKES):
+    if _segment_has_tilde(trimmed):
         raise ValueError("Home-relative paths (~) rejected for MCP reads")
 
 
@@ -329,9 +344,12 @@ def _walk_path_args(value: Any, *, in_path_key: bool) -> None:
             _walk_path_args(child, in_path_key=in_path_key)
     elif value is not None:
         raw = str(value)
-        # Lookout R4-2: catch tilde lookalikes on the raw value (some NFKC away),
-        # then normalize every string before traversal / home checks.
-        if _is_home_relative(raw.strip()):
+        # Lookout R4-2 / R5-5: catch tilde lookalikes on the raw value (some NFKC
+        # away), including later path segments, then normalize every string.
+        raw_stripped = raw.strip()
+        if _is_home_relative(raw_stripped) or any(
+            _segment_has_tilde(seg) for seg in raw_stripped.replace("\\", "/").split("/")
+        ):
             raise ValueError("Home-relative paths (~) rejected for MCP reads")
         try:
             normalized = _normalize_pathish(raw).strip()

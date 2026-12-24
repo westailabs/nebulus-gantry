@@ -356,15 +356,17 @@ class TestAudit:
         events = client.get(f"/api/tasks/{task_id}/audit").json()["events"]
         actions_seq = [e["action"] for e in events]
         assert actions_seq[0:2] == ["runner.plan", "runner.preview"]
-        # Pending apply_result is written before approve, then updated in place (R4-3).
-        assert actions_seq.count("runner.apply_result") == 1
+        # Pending apply_result is appended before approve; outcome is a second row (R5-1).
+        apply_rows = [e for e in events if e["action"] == "runner.apply_result"]
+        assert len(apply_rows) == 2
+        pending = next(e for e in apply_rows if e["detail"].get("outcome") == "pending")
         final = next(
-            e for e in events
-            if e["action"] == "runner.apply_result"
+            e for e in apply_rows if e["detail"].get("outcome") in ("applied", "noop")
         )
-        assert final["detail"].get("outcome") in ("applied", "noop")
-        assert actions_seq.index("runner.apply_result") < actions_seq.index("runner.approve")
+        assert final["detail"].get("pending_id") == pending["id"]
+        assert events.index(pending) < actions_seq.index("runner.approve")
         assert actions_seq.index("runner.approve") < actions_seq.index("runner.apply")
+        assert events.index(final) > events.index(pending)
         assert all(e["detail"]["task_id"] == task_id for e in events)
 
     def test_deny_is_audited(self, owner, db):
@@ -418,29 +420,37 @@ class TestAudit:
         client = _client(owner[1])
         _, data = _plan(client)
         preview = data["preview"]
-        calls = {"n": 0}
 
-        def flaky_finalize(db_arg, event, *, detail, fail_closed=True):
-            calls["n"] += 1
-            if fail_closed:
+        def flaky_append(db_arg, pending_event, *, detail, fail_closed=True, **kwargs):
+            if fail_closed and detail.get("outcome") in ("applied", "noop"):
                 raise AuditWriteError("result audit down")
-            # Best-effort path: still update in place.
-            from backend.services.audit_service import finalize_apply_result as real
+            from backend.services.audit_service import append_apply_outcome as real
 
-            return real(db_arg, event, detail=detail, fail_closed=False)
+            return real(
+                db_arg,
+                pending_event,
+                detail=detail,
+                fail_closed=fail_closed,
+                **kwargs,
+            )
 
-        with patch("backend.routers.tasks.finalize_apply_result", flaky_finalize):
+        with patch("backend.routers.tasks.append_apply_outcome", flaky_append):
             resp = _approve(client, preview)
         assert resp.status_code == 200
         body = resp.json()
         assert body.get("audit_incomplete") is True
         assert _mock_file(preview).exists()
-        assert calls["n"] >= 2
+        db.expire_all()
         rows = [
             e for e in db.query(AuditEvent).order_by(AuditEvent.id).all()
             if e.action == "runner.apply_result"
         ]
-        assert len(rows) == 1
+        pending = next(e for e in rows if json.loads(e.detail).get("outcome") == "pending")
+        assert json.loads(pending.detail)["outcome"] == "pending"
+        markers = [
+            e for e in db.query(AuditEvent).all() if e.action == "runner.apply_applied"
+        ]
+        assert markers
 
     def test_409_before_pending_leaves_no_apply_result(self, owner, db):
         """Plumb R4-2: validation failures must not write a pending apply_result."""
@@ -477,10 +487,12 @@ class TestAudit:
             .order_by(AuditEvent.id)
             .all()
         )
-        assert len(rows) == 1
-        assert rows[0].id == orphan_id
-        detail = json.loads(rows[0].detail)
-        assert detail["outcome"] in ("applied", "noop")
+        pending = next(e for e in rows if e.id == orphan_id)
+        assert json.loads(pending.detail)["outcome"] == "pending"
+        final = next(
+            e for e in rows if json.loads(e.detail).get("outcome") in ("applied", "noop")
+        )
+        assert json.loads(final.detail)["pending_id"] == orphan_id
 
     def test_plan_fails_closed_when_audit_fails(self, owner):
         client = _client(owner[1])

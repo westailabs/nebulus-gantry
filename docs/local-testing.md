@@ -48,7 +48,10 @@ cp .env.example .env
 ./scripts/gantry-start --dry-run
 # or: make dry-run
 
-# Start (detached)
+# Start (detached). Runs the Colima VM firewall gate first (fail closed).
+# Default gate: ~/.nebulus/bin/colima_vm_firewall_gate.py
+# Override path: GANTRY_FW_GATE_PATH=...
+# Non-Nebulus hosts only: GANTRY_SKIP_FW_GATE=1 (prints a warning)
 ./scripts/gantry-start --detach
 # or: make start
 # or: docker compose up --build -d

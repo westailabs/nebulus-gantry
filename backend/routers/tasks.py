@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import logging
+import threading
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Request
@@ -21,10 +22,11 @@ from backend.schemas.tasks import ApprovePreviewRequest, CreateTaskRequest
 from backend.services.audit_service import (
     AuditService,
     AuditWriteError,
+    append_apply_outcome,
     client_ip,
     ensure_pending_apply_result,
     event_to_dict,
-    finalize_apply_result,
+    record_applied_marker,
 )
 from backend.services.preview_store import (
     ActionPreview,
@@ -52,6 +54,19 @@ logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/tasks", tags=["tasks"])
 
 RESOURCE_TYPE = "runner_task"
+
+# Serialize approve+pending per preview so concurrent requests cannot orphan rows.
+_approve_locks: dict[str, threading.Lock] = {}
+_approve_locks_guard = threading.Lock()
+
+
+def _preview_approve_lock(preview_id: str) -> threading.Lock:
+    with _approve_locks_guard:
+        lock = _approve_locks.get(preview_id)
+        if lock is None:
+            lock = threading.Lock()
+            _approve_locks[preview_id] = lock
+        return lock
 
 
 def _is_admin(user) -> bool:
@@ -180,19 +195,24 @@ def deny_preview(
     return _preview_view(denied)
 
 
-def _finalize_apply_error(
+def _append_apply_error(
     db: DBSession,
     pending_event,
     *,
+    user,
+    request: Request,
     preview_id: str,
     task_id: str | None,
     exc: Exception,
 ) -> None:
-    """Update pending apply_result to error; raise 503 if audit finalize fails."""
+    """Append an error outcome for ``pending_event``; raise 503 if that write fails."""
     try:
-        finalize_apply_result(
+        append_apply_outcome(
             db,
             pending_event,
+            user=user,
+            resource_type=RESOURCE_TYPE,
+            ip_address=client_ip(request),
             detail={
                 "preview_id": preview_id,
                 "task_id": task_id,
@@ -208,41 +228,76 @@ def _finalize_apply_error(
         ) from audit_exc
 
 
-def _finalize_apply_success(
+def _append_apply_success(
     db: DBSession,
     pending_event,
     *,
+    user,
+    request: Request,
     result_detail: dict[str, Any],
 ) -> bool:
-    """Update pending to final outcome. Returns True when audit is incomplete."""
+    """Append applied marker then outcome. Returns True when audit is incomplete."""
     try:
-        finalize_apply_result(
-            db, pending_event, detail=result_detail, fail_closed=True
+        record_applied_marker(
+            db,
+            pending_id=pending_event.id,
+            preview_id=str(result_detail.get("preview_id")),
+            task_id=result_detail.get("task_id"),
+            user=user,
+            resource_type=RESOURCE_TYPE,
+            ip_address=client_ip(request),
+            extra={
+                "post_hash": result_detail.get("post_hash"),
+                "paths": result_detail.get("paths"),
+            },
+        )
+    except AuditWriteError:
+        # Marker is best-effort after a successful apply; still try the outcome row.
+        AuditService(db).record(
+            "runner.apply_applied",
+            user,
+            resource_type=RESOURCE_TYPE,
+            ip_address=client_ip(request),
+            detail={
+                "pending_id": pending_event.id,
+                "preview_id": result_detail.get("preview_id"),
+                "task_id": result_detail.get("task_id"),
+                "outcome": "applied_marker",
+                "audit_degraded": True,
+            },
+        )
+    try:
+        append_apply_outcome(
+            db,
+            pending_event,
+            user=user,
+            resource_type=RESOURCE_TYPE,
+            ip_address=client_ip(request),
+            detail=result_detail,
+            fail_closed=True,
         )
         return False
     except AuditWriteError:
-        # Apply already succeeded — best-effort finalize same row (R2-7 / R4-3).
-        finalize_apply_result(
+        append_apply_outcome(
             db,
             pending_event,
-            detail={**result_detail, "audit_degraded": True},
+            user=user,
+            resource_type=RESOURCE_TYPE,
+            ip_address=client_ip(request),
+            detail={**result_detail, "audit_degraded": True, "audit_incomplete": True},
             fail_closed=False,
         )
         return True
 
 
-@router.post("/previews/{preview_id}/approve")
-def approve_preview(
+def _approve_preview_locked(
     preview_id: str,
     body: ApprovePreviewRequest,
     request: Request,
-    user=Depends(require_admin),
-    svc: RunnerService = Depends(get_runner_service),
-    db: DBSession = Depends(get_db),
+    user,
+    svc: RunnerService,
+    db: DBSession,
 ):
-    """Approve and apply the frozen diff once. Requires ``confirm: true`` (separate confirm step)."""
-    if body.confirm is not True:
-        raise HTTPException(status_code=400, detail="Approval requires confirm=true")
     preview = _load_preview(svc, preview_id, user)
     task_id = preview.payload.get("task_id")
     # Plumb R4-2: validate before writing pending so 409s leave no orphan row.
@@ -283,10 +338,16 @@ def approve_preview(
             audit=_audit_hook(db, request, user, task_id),
         )
     except (PreviewError, AuditWriteError, RunnerError) as exc:
-        if isinstance(exc, (ApplyError, InvalidDiffError, RemoteServiceError)):
-            _finalize_apply_error(
-                db, pending_event, preview_id=preview_id, task_id=task_id, exc=exc
-            )
+        # Close the pending row for apply failures and races (Lookout R5-1).
+        _append_apply_error(
+            db,
+            pending_event,
+            user=user,
+            request=request,
+            preview_id=preview_id,
+            task_id=task_id,
+            exc=exc,
+        )
         raise _preview_http_error(exc) from exc
     result_detail = {
         "preview_id": preview_id,
@@ -295,8 +356,12 @@ def approve_preview(
         "post_hash": result.post_hash,
         "paths": result.paths,
     }
-    audit_incomplete = _finalize_apply_success(
-        db, pending_event, result_detail=result_detail
+    audit_incomplete = _append_apply_success(
+        db,
+        pending_event,
+        user=user,
+        request=request,
+        result_detail=result_detail,
     )
     payload = {
         "preview": _preview_view(consumed),
@@ -306,6 +371,22 @@ def approve_preview(
     if audit_incomplete:
         payload["audit_incomplete"] = True
     return payload
+
+
+@router.post("/previews/{preview_id}/approve")
+def approve_preview(
+    preview_id: str,
+    body: ApprovePreviewRequest,
+    request: Request,
+    user=Depends(require_admin),
+    svc: RunnerService = Depends(get_runner_service),
+    db: DBSession = Depends(get_db),
+):
+    """Approve and apply the frozen diff once. Requires ``confirm: true`` (separate confirm step)."""
+    if body.confirm is not True:
+        raise HTTPException(status_code=400, detail="Approval requires confirm=true")
+    with _preview_approve_lock(preview_id):
+        return _approve_preview_locked(preview_id, body, request, user, svc, db)
 
 
 @router.get("/{task_id}")

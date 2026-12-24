@@ -245,6 +245,10 @@ def client_ip(request) -> str | None:
 
 
 APPLY_RESULT_ACTION = "runner.apply_result"
+APPLY_MARKER_ACTION = "runner.apply_applied"
+OUTCOME_VALUES = frozenset(
+    {"applied", "noop", "error", "abandoned", "applied_incomplete"}
+)
 
 
 def _detail_dict(event: AuditEvent) -> dict:
@@ -254,20 +258,66 @@ def _detail_dict(event: AuditEvent) -> dict:
         return {}
 
 
-def find_pending_apply_result(
-    db: DBSession,
-    preview_id: str,
-) -> AuditEvent | None:
-    """Return the open pending apply_result row for ``preview_id``, if any."""
-    rows = (
+def _apply_result_rows(db: DBSession) -> list[AuditEvent]:
+    return (
         db.query(AuditEvent)
         .filter(AuditEvent.action == APPLY_RESULT_ACTION)
         .order_by(AuditEvent.id.asc())
         .all()
     )
+
+
+def _outcome_pending_ids(db: DBSession) -> set[int]:
+    ids: set[int] = set()
+    for row in _apply_result_rows(db):
+        detail = _detail_dict(row)
+        if detail.get("outcome") in OUTCOME_VALUES and detail.get("pending_id") is not None:
+            try:
+                ids.add(int(detail["pending_id"]))
+            except (TypeError, ValueError):
+                continue
+    return ids
+
+
+def find_pending_apply_result(
+    db: DBSession,
+    preview_id: str,
+) -> AuditEvent | None:
+    """Return the open pending apply_result row for ``preview_id``, if any.
+
+    A pending row is open when no later outcome row references its id
+    (append-only; Plumb R5-1).
+    """
+    closed = _outcome_pending_ids(db)
+    for row in _apply_result_rows(db):
+        detail = _detail_dict(row)
+        if (
+            detail.get("preview_id") == preview_id
+            and detail.get("outcome") == "pending"
+            and row.id not in closed
+        ):
+            return row
+    return None
+
+
+def find_applied_marker(
+    db: DBSession,
+    *,
+    pending_id: int | None = None,
+    preview_id: str | None = None,
+) -> AuditEvent | None:
+    """Return the applied marker for a pending row / preview, if one exists."""
+    rows = (
+        db.query(AuditEvent)
+        .filter(AuditEvent.action == APPLY_MARKER_ACTION)
+        .order_by(AuditEvent.id.asc())
+        .all()
+    )
     for row in rows:
         detail = _detail_dict(row)
-        if detail.get("preview_id") == preview_id and detail.get("outcome") == "pending":
+        if pending_id is not None and detail.get("pending_id") == pending_id:
+            return row
+        if preview_id is not None and detail.get("preview_id") == preview_id:
             return row
     return None
 
@@ -280,9 +330,10 @@ def ensure_pending_apply_result(
     ip_address: str | None = None,
     detail: dict | None = None,
 ) -> AuditEvent:
-    """Create or reuse a pending ``runner.apply_result`` row (Lookout R4-3).
+    """Append (or reuse an open) pending ``runner.apply_result`` row.
 
     Fail-closed: raises :class:`AuditWriteError` if the row cannot be persisted.
+    Never mutates an existing row.
     """
     detail = dict(detail or {})
     detail.setdefault("outcome", "pending")
@@ -307,74 +358,99 @@ def ensure_pending_apply_result(
     return row
 
 
-def finalize_apply_result(
+def record_applied_marker(
     db: DBSession,
-    event: AuditEvent,
+    *,
+    pending_id: int,
+    preview_id: str,
+    task_id: str | None = None,
+    user=None,
+    resource_type: str | None = None,
+    ip_address: str | None = None,
+    extra: dict | None = None,
+) -> None:
+    """Append an applied marker so reconcile never abandons a successful apply."""
+    detail = {
+        "pending_id": pending_id,
+        "preview_id": preview_id,
+        "task_id": task_id,
+        "outcome": "applied_marker",
+    }
+    if extra:
+        detail.update(extra)
+    AuditService(db).record_required(
+        APPLY_MARKER_ACTION,
+        user=user,
+        resource_type=resource_type,
+        ip_address=ip_address,
+        detail=detail,
+    )
+
+
+def append_apply_outcome(
+    db: DBSession,
+    pending_event: AuditEvent,
     *,
     detail: dict,
+    user=None,
+    resource_type: str | None = None,
+    ip_address: str | None = None,
     fail_closed: bool = True,
 ) -> bool:
-    """Update a pending apply_result row in place to its final outcome.
+    """Append an outcome row that references ``pending_event.id`` (never in-place).
 
     Returns True on success. When ``fail_closed`` is True, raises
     :class:`AuditWriteError` on failure; otherwise returns False.
     """
-    global write_failures
-    merged = {**_detail_dict(event), **detail}
-    try:
-        if not db.is_active:
-            db.rollback()
-        event.detail = json.dumps(merged)
-        # Bump timestamp so abandoned/final rows show when they closed.
-        from datetime import datetime, timezone
+    pending_detail = _detail_dict(pending_event)
+    payload = {
+        **detail,
+        "pending_id": pending_event.id,
+        "preview_id": detail.get("preview_id") or pending_detail.get("preview_id"),
+        "task_id": detail.get("task_id") if "task_id" in detail else pending_detail.get("task_id"),
+    }
+    ok = AuditService(db).record(
+        APPLY_RESULT_ACTION,
+        user,
+        resource_type=resource_type,
+        ip_address=ip_address,
+        detail=payload,
+        fail_closed=fail_closed,
+    )
+    return bool(ok)
 
-        event.timestamp = datetime.now(timezone.utc)
-        db.add(event)
-        db.commit()
-        return True
-    except Exception:
-        try:
-            db.rollback()
-        except Exception:  # noqa: S110 -- best effort
-            pass
-        write_failures += 1
-        logger.exception(
-            "AUDIT FINALIZE FAILED for %s (%d failures so far)",
-            APPLY_RESULT_ACTION,
-            write_failures,
-        )
-        if fail_closed:
-            raise AuditWriteError(
-                f"Audit finalize failed for {APPLY_RESULT_ACTION}"
-            ) from None
-        return False
+
+def get_pending_abandon_seconds() -> int:
+    """Age cutoff for abandoning orphan pending rows (Lookout R5-3). Default 900s."""
+    from backend.config import DEFAULT_PREVIEW_TTL_SECONDS, _get_int_env
+
+    value = _get_int_env("GANTRY_PENDING_ABANDON_SECONDS", DEFAULT_PREVIEW_TTL_SECONDS)
+    return value if value >= 1 else DEFAULT_PREVIEW_TTL_SECONDS
 
 
 def abandon_stale_pending_apply_results(
     db: DBSession,
     *,
-    older_than_seconds: int = 0,
+    older_than_seconds: int | None = None,
 ) -> int:
-    """Mark orphan pending apply_result rows as ``abandoned`` (Plumb R4-2).
+    """Reconcile open pending apply_result rows (Plumb R5-1 / Lookout R5-3).
 
-    A pending row is stale when its outcome is still ``pending``. When
-    ``older_than_seconds`` > 0, only rows older than that age are closed.
-    Returns the number of rows abandoned.
+    Appends an ``abandoned`` outcome only when no outcome row exists for that
+    pending id. If an applied marker exists, appends ``applied`` with
+    ``audit_incomplete`` instead of abandoning. Never mutates existing rows.
+    Returns the number of outcome rows appended.
     """
     from datetime import datetime, timedelta, timezone
 
+    if older_than_seconds is None:
+        older_than_seconds = get_pending_abandon_seconds()
     now = datetime.now(timezone.utc)
     cutoff = now - timedelta(seconds=max(0, older_than_seconds))
-    rows = (
-        db.query(AuditEvent)
-        .filter(AuditEvent.action == APPLY_RESULT_ACTION)
-        .order_by(AuditEvent.id.asc())
-        .all()
-    )
-    abandoned = 0
-    for row in rows:
+    closed = _outcome_pending_ids(db)
+    appended = 0
+    for row in _apply_result_rows(db):
         detail = _detail_dict(row)
-        if detail.get("outcome") != "pending":
+        if detail.get("outcome") != "pending" or row.id in closed:
             continue
         ts = row.timestamp
         if ts is not None:
@@ -382,18 +458,35 @@ def abandon_stale_pending_apply_results(
                 ts = ts.replace(tzinfo=timezone.utc)
             if older_than_seconds > 0 and ts > cutoff:
                 continue
-        detail["outcome"] = "abandoned"
-        detail["abandoned_at"] = now.isoformat()
+        marker = find_applied_marker(
+            db, pending_id=row.id, preview_id=detail.get("preview_id")
+        )
+        if marker is not None:
+            outcome = {
+                "pending_id": row.id,
+                "preview_id": detail.get("preview_id"),
+                "task_id": detail.get("task_id"),
+                "outcome": "applied",
+                "audit_incomplete": True,
+                "reconciled_at": now.isoformat(),
+            }
+        else:
+            outcome = {
+                "pending_id": row.id,
+                "preview_id": detail.get("preview_id"),
+                "task_id": detail.get("task_id"),
+                "outcome": "abandoned",
+                "abandoned_at": now.isoformat(),
+            }
         try:
-            row.detail = json.dumps(detail)
-            row.timestamp = now
-            db.add(row)
-            db.commit()
-            abandoned += 1
-        except Exception:
-            try:
-                db.rollback()
-            except Exception:  # noqa: S110
-                pass
-            logger.exception("Failed to abandon pending apply_result id=%s", row.id)
-    return abandoned
+            AuditService(db).record_required(
+                APPLY_RESULT_ACTION,
+                detail=outcome,
+            )
+            appended += 1
+            closed.add(row.id)
+        except AuditWriteError:
+            logger.exception(
+                "Failed to reconcile pending apply_result id=%s", row.id
+            )
+    return appended
