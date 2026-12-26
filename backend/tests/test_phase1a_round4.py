@@ -77,7 +77,7 @@ class TestNetworkP202:
         assert internal.get("internal") is True
         assert edge.get("internal") is not True
         assert internal["driver_opts"]["com.docker.network.bridge.name"] == (
-            "br-gantry-internal"
+            "br-gantry-int"
         )
         assert edge["driver_opts"]["com.docker.network.bridge.name"] == "br-gantry-edge"
         assert internal["ipam"]["config"][0]["subnet"] == "172.31.0.0/24"
@@ -180,3 +180,26 @@ class TestGantryStartLogDoc:
         text = (REPO_ROOT / "scripts" / "gantry_start.py").read_text()
         assert "GANTRY_START_LOG" in text
         assert 'os.environ.get("GANTRY_START_LOG")' in text
+
+
+def test_compose_bridge_names_fit_linux_ifname_limit():
+    """Linux interface names are at most 15 characters (IFNAMSIZ - 1).
+
+    A longer com.docker.network.bridge.name makes docker network create fail
+    with "numerical result out of range" (seen on Colima, Dec 25, 2026).
+    """
+    root = Path(__file__).resolve().parents[2]
+    checked = 0
+    for path in sorted(root.glob("docker-compose*.yml")):
+        data = yaml.safe_load(path.read_text()) or {}
+        for net_name, net in (data.get("networks") or {}).items():
+            opts = (net or {}).get("driver_opts") or {}
+            bridge = opts.get("com.docker.network.bridge.name")
+            if bridge is None:
+                continue
+            checked += 1
+            assert len(str(bridge)) <= 15, (
+                f"{path.name}: network {net_name} bridge name {bridge!r} "
+                f"is {len(str(bridge))} characters; max is 15"
+            )
+    assert checked >= 2, "expected bridge names on gantry-internal and edge"
