@@ -1,4 +1,4 @@
-"""Round 6: append-only apply audit, concurrency, path tildes, firewall gate."""
+"""Round 6: append-only apply audit, concurrency, path tildes, isolation gate."""
 from __future__ import annotations
 
 import json
@@ -316,24 +316,28 @@ class TestPathLookalikesR55:
             assert_mcp_read_path_safe({"path": value})
 
 
-class TestFirewallGate:
+class TestIsolationGate:
     def _env(self, tmp_path, **extra):
+        from backend.tests.gantry_start_fake_docker import FAKE_DOCKER
+
         env = os.environ.copy()
         env["GANTRY_RUNNER_TOKEN"] = "r" * 32
         env["GANTRY_APPLY_TOKEN"] = "a" * 32
         env.pop("GANTRY_INTERNAL_TOKEN", None)
-        env.pop("GANTRY_SKIP_FW_GATE", None)
+        env.pop("GANTRY_SKIP_ISOLATION_GATE", None)
         fake_docker = tmp_path / "docker"
-        fake_docker.write_text("#!/bin/sh\nexit 0\n")
+        fake_docker.write_text(FAKE_DOCKER)
         fake_docker.chmod(0o755)
+        volume = tmp_path / "gantry-data-volume"
+        volume.mkdir()
         env["PATH"] = f"{tmp_path}{os.pathsep}" + env.get("PATH", "")
+        env["GANTRY_DATA_VOLUME"] = "gantry-data"
+        env["GANTRY_FAKE_VOLUME_MOUNT"] = str(volume)
         env.update(extra)
         return env
 
     def test_gate_pass(self, tmp_path):
-        gate = tmp_path / "gate.py"
-        gate.write_text("raise SystemExit(0)\n")
-        env = self._env(tmp_path, GANTRY_FW_GATE_PATH=str(gate))
+        env = self._env(tmp_path)
         proc = subprocess.run(
             [sys.executable, str(REPO_ROOT / "scripts" / "gantry_start.py"), "--detach"],
             env=env,
@@ -344,9 +348,7 @@ class TestFirewallGate:
         assert proc.returncode == 0, proc.stdout + proc.stderr
 
     def test_gate_fail(self, tmp_path):
-        gate = tmp_path / "gate.py"
-        gate.write_text("raise SystemExit(7)\n")
-        env = self._env(tmp_path, GANTRY_FW_GATE_PATH=str(gate))
+        env = self._env(tmp_path, GANTRY_FAKE_NETWORK_INTERNAL="false")
         proc = subprocess.run(
             [sys.executable, str(REPO_ROOT / "scripts" / "gantry_start.py"), "--detach"],
             env=env,
@@ -355,11 +357,10 @@ class TestFirewallGate:
             text=True,
         )
         assert proc.returncode != 0
-        assert "fail closed" in proc.stderr.lower() or "exited 7" in proc.stderr
+        assert "fail closed" in proc.stderr.lower() or "internal" in proc.stderr.lower()
 
-    def test_gate_missing(self, tmp_path):
-        missing = tmp_path / "no-such-gate.py"
-        env = self._env(tmp_path, GANTRY_FW_GATE_PATH=str(missing))
+    def test_gate_probe_fail(self, tmp_path):
+        env = self._env(tmp_path, GANTRY_FAKE_PROBE_REACHABLE="1")
         proc = subprocess.run(
             [sys.executable, str(REPO_ROOT / "scripts" / "gantry_start.py"), "--detach"],
             env=env,
@@ -368,5 +369,4 @@ class TestFirewallGate:
             text=True,
         )
         assert proc.returncode != 0
-        assert "not found" in proc.stderr.lower()
         assert "fail closed" in proc.stderr.lower()

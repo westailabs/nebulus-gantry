@@ -1,0 +1,45 @@
+#!/usr/bin/env bash
+# docker compose wrapper: `up` always runs the isolation start gate.
+set -euo pipefail
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+
+is_up=0
+detach=0
+start_args=()
+compose_args=()
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    up)
+      is_up=1
+      shift
+      ;;
+    -d|--detach)
+      detach=1
+      compose_args+=("$1")
+      shift
+      ;;
+    -f|--file|--compose-file)
+      compose_args+=("$1" "$2")
+      start_args+=("-f" "$2")
+      shift 2
+      ;;
+    --profile)
+      compose_args+=("$1" "$2")
+      start_args+=("--profile" "$2")
+      shift 2
+      ;;
+    *)
+      compose_args+=("$1")
+      shift
+      ;;
+  esac
+done
+
+if [ "$is_up" -eq 1 ]; then
+  if [ "$detach" -eq 1 ]; then
+    start_args+=("--detach")
+  fi
+  exec python3 "$ROOT/scripts/gantry_start.py" "${start_args[@]}"
+fi
+
+exec docker compose "${compose_args[@]}"

@@ -26,71 +26,9 @@ from backend.services.runner.apply_service import apply_diff  # noqa: E402
 from backend.services.runner.diffs import make_file_diff  # noqa: E402
 from backend.services.runner.errors import ApplyError  # noqa: E402
 from backend.services.runner.worktree import get_or_create_worktree  # noqa: E402
+from backend.tests.gantry_start_fake_docker import FAKE_DOCKER  # noqa: E402
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-
-
-FAKE_DOCKER = r'''#!/bin/sh
-# Minimal docker stub for gantry-start tests.
-cmd="$1"
-shift
-if [ "$cmd" = "volume" ]; then
-  sub="$1"
-  shift
-  if [ "$sub" = "create" ]; then
-    mkdir -p "$GANTRY_FAKE_VOLUME_MOUNT"
-    echo "$GANTRY_DATA_VOLUME"
-    exit 0
-  fi
-  if [ "$sub" = "inspect" ]; then
-    if [ "${GANTRY_FAKE_VOLUME_FAIL:-}" = "1" ]; then
-      echo "volume missing" >&2
-      exit 1
-    fi
-    mkdir -p "$GANTRY_FAKE_VOLUME_MOUNT"
-    echo "$GANTRY_FAKE_VOLUME_MOUNT"
-    exit 0
-  fi
-fi
-if [ "$cmd" = "run" ]; then
-  if [ "${GANTRY_FAKE_VOLUME_FAIL:-}" = "1" ]; then
-    echo "volume missing" >&2
-    exit 1
-  fi
-  mkdir -p "$GANTRY_FAKE_VOLUME_MOUNT"
-  # Execute the container command locally against the fake volume mount.
-  while [ "$#" -gt 0 ]; do
-    case "$1" in
-      --rm|--network|--pull|--user|-u|-v|--volume|-e|--env|-w|--workdir)
-        if [ "$1" = "--rm" ]; then shift; continue; fi
-        shift
-        shift
-        ;;
-      --network=*|--pull=*|--user=*|--volume=*|-v=*|-e=*|-w=*)
-        shift
-        ;;
-      -*)
-        shift
-        ;;
-      *)
-        break
-        ;;
-    esac
-  done
-  # Drop image name.
-  if [ "$#" -gt 0 ]; then shift; fi
-  for arg in "$@"; do
-    case "$arg" in
-      /app/data/*) arg="$GANTRY_FAKE_VOLUME_MOUNT/${arg#/app/data/}" ;;
-      /data/*) arg="$GANTRY_FAKE_VOLUME_MOUNT/${arg#/data/}" ;;
-    esac
-    set -- "$@" "$arg"
-    shift
-  done
-  exec "$@"
-fi
-exit 0
-'''
 
 
 def _start_env(tmp_path, **extra):
@@ -99,6 +37,7 @@ def _start_env(tmp_path, **extra):
     env["GANTRY_RUNNER_TOKEN"] = "r" * 32
     env["GANTRY_APPLY_TOKEN"] = "a" * 32
     env.pop("GANTRY_INTERNAL_TOKEN", None)
+    env.pop("GANTRY_SKIP_ISOLATION_GATE", None)
     env.pop("GANTRY_SKIP_FW_GATE", None)
     fake_docker = tmp_path / "docker"
     fake_docker.write_text(FAKE_DOCKER)
@@ -253,7 +192,7 @@ class TestApplyMarkerCrashR82:
 
 class TestSkipAuditDockerRunR83:
     def test_skip_audit_uses_docker_run_against_volume(self, tmp_path):
-        env, volume, _ = _start_env(tmp_path, GANTRY_SKIP_FW_GATE="1")
+        env, volume, _ = _start_env(tmp_path, GANTRY_SKIP_ISOLATION_GATE="1")
         proc = subprocess.run(
             [sys.executable, str(REPO_ROOT / "scripts" / "gantry_start.py"), "--detach"],
             env=env,
@@ -274,7 +213,7 @@ class TestSkipAuditDockerRunR83:
     def test_skip_audit_docker_run_failure_refuses_start(self, tmp_path):
         env, _, _ = _start_env(
             tmp_path,
-            GANTRY_SKIP_FW_GATE="1",
+            GANTRY_SKIP_ISOLATION_GATE="1",
             GANTRY_FAKE_VOLUME_FAIL="1",
         )
         proc = subprocess.run(

@@ -12,7 +12,7 @@ case $COMMAND in
     echo "Usage: bin/gantry [command]"
     echo ""
     echo "Available Commands:"
-    echo "  start       Start Gantry via scripts/gantry_start.py (firewall gate); add --ollama for bundled Ollama"
+    echo "  start       Start Gantry via scripts/gantry_start.py (isolation gate); add --ollama for bundled Ollama"
     echo "  stop        Stop Gantry stack (docker compose down)"
     echo "  test        Run backend unit tests (pytest)"
     echo "  test-frontend  Run frontend unit tests (vitest)"

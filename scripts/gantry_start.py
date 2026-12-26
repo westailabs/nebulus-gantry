@@ -8,6 +8,9 @@ address, and which compose profiles are on. Always writes a log under
 Ensures a local ``workspaces/`` directory exists for operators who switch back
 to a bind mount override; the default compose uses the named volume
 ``gantry-workspaces`` instead (B2).
+
+Before ``compose up``, runs the network isolation gate (fail closed).
+``GANTRY_SKIP_ISOLATION_GATE=1`` is an audited opt-out only.
 """
 from __future__ import annotations
 
@@ -31,10 +34,7 @@ DEFAULT_LOG = Path(
     or str(REPO_ROOT / "data" / "gantry-start.log")
 )
 WORKSPACES_DIR = REPO_ROOT / "workspaces"
-DEFAULT_FW_GATE = Path.home() / ".nebulus" / "bin" / "colima_vm_firewall_gate.py"
-DEFAULT_FW_GATE_TIMEOUT_SECONDS = 30
-MAX_FW_GATE_TIMEOUT_SECONDS = 300
-FW_SKIP_AUDIT_ACTION = "gantry.fw_gate_skipped"
+ISOLATION_SKIP_AUDIT_ACTION = "gantry.isolation_gate_skipped"
 
 logger = logging.getLogger("gantry_start")
 
@@ -44,28 +44,16 @@ from backend.services.token_pair import (  # noqa: E402
     MissingInternalTokenError,
     validate_token_pair,
 )
+from scripts.isolation_gate import (  # noqa: E402
+    DockerCLI,
+    check_compose_static,
+    merge_compose_files,
+    run_isolation_checks,
+)
 
 
 def _env(name: str, default: str) -> str:
     return (os.environ.get(name) or default).strip() or default
-
-
-def _fw_gate_path() -> Path:
-    raw = (os.environ.get("GANTRY_FW_GATE_PATH") or "").strip()
-    return Path(raw) if raw else DEFAULT_FW_GATE
-
-
-def _fw_gate_timeout_seconds() -> int:
-    raw = (os.environ.get("GANTRY_FW_GATE_TIMEOUT_SECONDS") or "").strip()
-    if not raw:
-        return DEFAULT_FW_GATE_TIMEOUT_SECONDS
-    try:
-        value = int(raw)
-    except ValueError:
-        return DEFAULT_FW_GATE_TIMEOUT_SECONDS
-    if value < 1 or value > MAX_FW_GATE_TIMEOUT_SECONDS:
-        return DEFAULT_FW_GATE_TIMEOUT_SECONDS
-    return value
 
 
 def _compose_project_name() -> str:
@@ -164,7 +152,7 @@ def _skip_audit_user() -> str:
     return user
 
 
-def _write_fw_skip_audit() -> None:
+def _write_isolation_skip_audit() -> None:
     """Write the skip row into the API audit DB via a short-lived docker run.
 
     Host-side volume mountpoints are not visible on Colima, so the write
@@ -178,8 +166,8 @@ def _write_fw_skip_audit() -> None:
     )
     detail = json.dumps(
         {
-            "reason": "GANTRY_SKIP_FW_GATE=1",
-            "gate_path": str(_fw_gate_path()),
+            "reason": "GANTRY_SKIP_ISOLATION_GATE=1",
+            "gate": "network-isolation",
             "volume": volume,
         }
     )
@@ -202,7 +190,7 @@ def _write_fw_skip_audit() -> None:
             _SKIP_AUDIT_PY,
             "/app/data/gantry.db",
             datetime.now(timezone.utc).isoformat(),
-            FW_SKIP_AUDIT_ACTION,
+            ISOLATION_SKIP_AUDIT_ACTION,
             detail,
         ],
         capture_output=True,
@@ -219,66 +207,115 @@ def _append_log_line(path: Path, line: str) -> None:
         fh.write(line + "\n")
 
 
-def _run_firewall_gate(log_path: Path | None = None) -> int:
-    """Run Bosun's Colima VM firewall gate before compose up (fail closed).
+def _compose_cmd(compose_files: list[Path], profiles: list[str]) -> list[str]:
+    cmd = ["docker", "compose", *_compose_file_args(compose_files)]
+    for profile in profiles:
+        cmd.extend(["--profile", profile])
+    return cmd
 
-    ``GANTRY_SKIP_FW_GATE=1`` (exact value) is an explicit opt-out for
-    non-Nebulus hosts only. ``true`` / ``yes`` do not skip.
-    """
-    skip = os.environ.get("GANTRY_SKIP_FW_GATE") or ""
-    if skip == "1":
-        warning = (
-            "WARNING: GANTRY_SKIP_FW_GATE=1 — skipping the Colima VM "
-            "firewall gate. This opt-out is only for non-Nebulus dev hosts "
-            "and is never the default."
-        )
-        logger.warning(warning)
-        print(warning, file=sys.stderr)
-        if log_path is not None:
-            _append_log_line(log_path, warning)
-        try:
-            _write_fw_skip_audit()
-        except Exception as exc:
-            err = (
-                f"error: failed to write firewall-gate skip audit: {exc}; "
-                "refusing to start (fail closed)."
-            )
-            print(err, file=sys.stderr)
-            if log_path is not None:
-                _append_log_line(log_path, err)
-            return 2
-        return 0
-    gate = _fw_gate_path()
-    if not gate.is_file():
-        print(
-            f"error: firewall gate not found at {gate} "
-            "(set GANTRY_FW_GATE_PATH or install "
-            "~/.nebulus/bin/colima_vm_firewall_gate.py). "
-            "Refusing to start (fail closed).",
-            file=sys.stderr,
-        )
-        return 2
-    print(f"firewall_gate={gate}")
-    timeout = _fw_gate_timeout_seconds()
+
+def _skip_isolation_gate(log_path: Path | None) -> int:
+    warning = (
+        "WARNING: GANTRY_SKIP_ISOLATION_GATE=1 — skipping the network "
+        "isolation gate. This opt-out is only for non-Nebulus dev hosts "
+        "and is never the default."
+    )
+    logger.warning(warning)
+    print(warning, file=sys.stderr)
+    if log_path is not None:
+        _append_log_line(log_path, warning)
     try:
-        rc = subprocess.call(
-            [sys.executable, str(gate)],
-            timeout=timeout,
+        _write_isolation_skip_audit()
+    except Exception as exc:
+        err = (
+            f"error: failed to write isolation-gate skip audit: {exc}; "
+            "refusing to start (fail closed)."
         )
-    except subprocess.TimeoutExpired:
+        print(err, file=sys.stderr)
+        if log_path is not None:
+            _append_log_line(log_path, err)
+        return 2
+    return 0
+
+
+def _prepare_live_stack(compose_files: list[Path], profiles: list[str]) -> int:
+    for suffix in (["build"], ["create"]):
+        cmd = _compose_cmd(compose_files, profiles) + suffix
+        rc = subprocess.call(cmd, cwd=str(REPO_ROOT))
+        if rc != 0:
+            print(
+                f"error: {' '.join(cmd)} exited {rc}; "
+                "refusing to start (fail closed).",
+                file=sys.stderr,
+            )
+            return rc if rc != 0 else 2
+    return 0
+
+
+def _report_isolation_failures(
+    failures: list[str],
+    compose_files: list[Path],
+    profiles: list[str],
+    log_path: Path | None,
+    live: bool,
+) -> int:
+    print(
+        "error: network isolation gate failed; refusing to start "
+        "(fail closed).",
+        file=sys.stderr,
+    )
+    for item in failures:
+        print(f"  {item}", file=sys.stderr)
+        if log_path is not None:
+            _append_log_line(log_path, item)
+    if live:
+        subprocess.call(
+            _compose_cmd(compose_files, profiles) + ["down"],
+            cwd=str(REPO_ROOT),
+        )
+    return 2
+
+
+def _run_isolation_gate(
+    compose_files: list[Path],
+    profiles: list[str],
+    log_path: Path | None = None,
+    *,
+    live: bool = True,
+) -> int:
+    """Verify work containers are isolated from the host and the LTM.
+
+    ``GANTRY_SKIP_ISOLATION_GATE=1`` (exact value) is an explicit opt-out.
+    ``true`` / ``yes`` do not skip. Skip still writes a WARNING and audit row.
+    """
+    skip = os.environ.get("GANTRY_SKIP_ISOLATION_GATE") or ""
+    if skip == "1":
+        return _skip_isolation_gate(log_path)
+
+    try:
+        compose = merge_compose_files(compose_files)
+    except Exception as exc:
         print(
-            f"error: firewall gate {gate} timed out after {timeout}s; "
-            "refusing compose up (fail closed).",
+            f"error: failed to read compose files for isolation gate: {exc}; "
+            "refusing to start (fail closed).",
             file=sys.stderr,
         )
         return 2
-    if rc != 0:
-        print(
-            f"error: firewall gate {gate} exited {rc}; "
-            "refusing compose up (fail closed).",
-            file=sys.stderr,
+
+    if not live:
+        failures = check_compose_static(compose)
+    else:
+        prep = _prepare_live_stack(compose_files, profiles)
+        if prep != 0:
+            return prep
+        failures = run_isolation_checks(
+            compose=compose, docker=DockerCLI(REPO_ROOT)
         )
-        return rc if rc != 0 else 2
+    if failures:
+        return _report_isolation_failures(
+            failures, compose_files, profiles, log_path, live
+        )
+    print("isolation_gate=pass")
     return 0
 
 
@@ -378,8 +415,7 @@ def _summarize(config_raw: str, profiles: list[str]) -> list[str]:
             "(api/runner/apply; avoids missing-dir bind failure)",
             "no_mount: /var/run/docker.sock",
             "no_network_mode: host",
-            "no_extra_hosts: host.docker.internal "
-            "(use docker-compose.egress.yml to opt in)",
+            "no_extra_hosts: host.docker.internal",
             "tokens: GANTRY_RUNNER_TOKEN + GANTRY_APPLY_TOKEN required (blank refused)",
         ]
     )
@@ -449,6 +485,11 @@ def main(argv: list[str] | None = None) -> int:
     print(f"log={log_path}")
 
     if args.dry_run:
+        gate_rc = _run_isolation_gate(
+            compose_files, profiles, log_path, live=False
+        )
+        if gate_rc != 0:
+            return gate_rc
         print("dry-run: not starting containers")
         return 0
 
@@ -459,7 +500,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"error: {exc}", file=sys.stderr)
         return 2
 
-    gate_rc = _run_firewall_gate(log_path)
+    gate_rc = _run_isolation_gate(compose_files, profiles, log_path, live=True)
     if gate_rc != 0:
         return gate_rc
 

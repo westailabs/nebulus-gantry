@@ -164,6 +164,6 @@ class TestSkipAuditApiUserR102:
         assert _skip_audit_user() == "10001:10001"
         assert '"--user"' in source or "'--user'" in source
         assert "_skip_audit_user()" in source
-        assert '"0:0"' not in source.split("def _write_fw_skip_audit")[1]
+        assert '"0:0"' not in source.split("def _write_isolation_skip_audit")[1]
         assert "st_uid" in source
         assert "10001:10001" in source

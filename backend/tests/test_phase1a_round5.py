@@ -101,13 +101,16 @@ class TestTokenPairStdlibR41:
         env["GANTRY_RUNNER_TOKEN"] = "r" * 32
         env["GANTRY_APPLY_TOKEN"] = "a" * 32
         # Stub docker so we never start containers after a successful token check.
+        from backend.tests.gantry_start_fake_docker import FAKE_DOCKER
+
         fake_docker = tmp_path / "docker"
-        fake_docker.write_text("#!/bin/sh\nexit 0\n")
+        fake_docker.write_text(FAKE_DOCKER)
         fake_docker.chmod(0o755)
         env["PATH"] = f"{tmp_path}{os.pathsep}" + env.get("PATH", "")
-        gate = tmp_path / "colima_vm_firewall_gate.py"
-        gate.write_text("raise SystemExit(0)\n")
-        env["GANTRY_FW_GATE_PATH"] = str(gate)
+        volume = tmp_path / "gantry-data-volume"
+        volume.mkdir()
+        env["GANTRY_FAKE_VOLUME_MOUNT"] = str(volume)
+        env["GANTRY_DATA_VOLUME"] = "gantry-data"
         ok = subprocess.run(
             [sys.executable, str(start), "--detach"],
             env=env,

@@ -122,40 +122,12 @@ def _start_env(tmp_path, **extra):
     env["GANTRY_RUNNER_TOKEN"] = "r" * 32
     env["GANTRY_APPLY_TOKEN"] = "a" * 32
     env.pop("GANTRY_INTERNAL_TOKEN", None)
+    env.pop("GANTRY_SKIP_ISOLATION_GATE", None)
     env.pop("GANTRY_SKIP_FW_GATE", None)
+    from backend.tests.gantry_start_fake_docker import FAKE_DOCKER
+
     fake_docker = tmp_path / "docker"
-    fake_docker.write_text(
-        "#!/bin/sh\n"
-        "if [ \"$1\" = volume ]; then\n"
-        "  mkdir -p \"$GANTRY_FAKE_VOLUME_MOUNT\"\n"
-        "  if [ \"$2\" = inspect ]; then echo \"$GANTRY_FAKE_VOLUME_MOUNT\"; fi\n"
-        "  exit 0\n"
-        "fi\n"
-        "if [ \"$1\" = run ]; then\n"
-        "  if [ \"${GANTRY_FAKE_VOLUME_FAIL:-}\" = 1 ]; then echo volume missing >&2; exit 1; fi\n"
-        "  mkdir -p \"$GANTRY_FAKE_VOLUME_MOUNT\"\n"
-        "  shift\n"
-        "  while [ \"$#\" -gt 0 ]; do\n"
-        "    case \"$1\" in\n"
-        "      --rm) shift ;;\n"
-        "      --network|--pull|--user|-u|-v|--volume|-e|--env|-w|--workdir) shift; shift ;;\n"
-        "      -*) shift ;;\n"
-        "      *) break ;;\n"
-        "    esac\n"
-        "  done\n"
-        "  if [ \"$#\" -gt 0 ]; then shift; fi\n"
-        "  for arg in \"$@\"; do\n"
-        "    case \"$arg\" in\n"
-        "      /app/data/*) arg=\"$GANTRY_FAKE_VOLUME_MOUNT/${arg#/app/data/}\" ;;\n"
-        "      /data/*) arg=\"$GANTRY_FAKE_VOLUME_MOUNT/${arg#/data/}\" ;;\n"
-        "    esac\n"
-        "    set -- \"$@\" \"$arg\"\n"
-        "    shift\n"
-        "  done\n"
-        "  exec \"$@\"\n"
-        "fi\n"
-        "exit 0\n"
-    )
+    fake_docker.write_text(FAKE_DOCKER)
     fake_docker.chmod(0o755)
     volume = tmp_path / "gantry-data-volume"
     volume.mkdir(exist_ok=True)
@@ -319,13 +291,12 @@ class TestApproveLockCleanupR66:
         assert result.get("code") == 200
 
 
-class TestFirewallSkipAndTimeoutPlumbR62:
+class TestIsolationSkipAndFailClosedPlumbR62:
     def test_skip_true_does_not_bypass(self, tmp_path):
-        missing = tmp_path / "no-such-gate.py"
         env = _start_env(
             tmp_path,
-            GANTRY_FW_GATE_PATH=str(missing),
-            GANTRY_SKIP_FW_GATE="true",
+            GANTRY_SKIP_ISOLATION_GATE="true",
+            GANTRY_FAKE_NETWORK_INTERNAL="false",
         )
         proc = subprocess.run(
             [sys.executable, str(REPO_ROOT / "scripts" / "gantry_start.py"), "--detach"],
@@ -335,14 +306,13 @@ class TestFirewallSkipAndTimeoutPlumbR62:
             text=True,
         )
         assert proc.returncode != 0
-        assert "not found" in proc.stderr.lower()
+        assert "fail closed" in proc.stderr.lower() or "internal" in proc.stderr.lower()
 
     def test_skip_yes_does_not_bypass(self, tmp_path):
-        missing = tmp_path / "no-such-gate.py"
         env = _start_env(
             tmp_path,
-            GANTRY_FW_GATE_PATH=str(missing),
-            GANTRY_SKIP_FW_GATE="yes",
+            GANTRY_SKIP_ISOLATION_GATE="yes",
+            GANTRY_FAKE_NETWORK_INTERNAL="false",
         )
         proc = subprocess.run(
             [sys.executable, str(REPO_ROOT / "scripts" / "gantry_start.py"), "--detach"],
@@ -354,7 +324,7 @@ class TestFirewallSkipAndTimeoutPlumbR62:
         assert proc.returncode != 0
 
     def test_skip_exact_1_warns_and_writes_audit(self, tmp_path):
-        env = _start_env(tmp_path, GANTRY_SKIP_FW_GATE="1")
+        env = _start_env(tmp_path, GANTRY_SKIP_ISOLATION_GATE="1")
         volume = Path(env["GANTRY_FAKE_VOLUME_MOUNT"])
         proc = subprocess.run(
             [sys.executable, str(REPO_ROOT / "scripts" / "gantry_start.py"), "--detach"],
@@ -366,7 +336,7 @@ class TestFirewallSkipAndTimeoutPlumbR62:
         assert proc.returncode == 0, proc.stdout + proc.stderr
         combined = proc.stdout + proc.stderr
         assert "WARNING" in combined
-        assert "GANTRY_SKIP_FW_GATE" in combined
+        assert "GANTRY_SKIP_ISOLATION_GATE" in combined
         engine = create_engine(f"sqlite:///{volume / 'gantry.db'}")
         with engine.connect() as conn:
             rows = conn.exec_driver_sql(
@@ -374,16 +344,10 @@ class TestFirewallSkipAndTimeoutPlumbR62:
             ).fetchall()
         engine.dispose()
         assert rows, "skip must write an audit row"
-        assert any("fw_gate" in (action or "") or "skip" in (action or "") for action, _ in rows)
+        assert any("skip" in (action or "") for action, _ in rows)
 
-    def test_gate_timeout_fails_closed(self, tmp_path):
-        gate = tmp_path / "slow_gate.py"
-        gate.write_text("import time\ntime.sleep(30)\n")
-        env = _start_env(
-            tmp_path,
-            GANTRY_FW_GATE_PATH=str(gate),
-            GANTRY_FW_GATE_TIMEOUT_SECONDS="1",
-        )
+    def test_isolation_internal_false_fails_closed(self, tmp_path):
+        env = _start_env(tmp_path, GANTRY_FAKE_NETWORK_INTERNAL="false")
         proc = subprocess.run(
             [sys.executable, str(REPO_ROOT / "scripts" / "gantry_start.py"), "--detach"],
             env=env,
@@ -393,16 +357,13 @@ class TestFirewallSkipAndTimeoutPlumbR62:
             timeout=15,
         )
         assert proc.returncode != 0
-        assert "timeout" in (proc.stderr + proc.stdout).lower() or "fail closed" in proc.stderr.lower()
+        assert "fail closed" in proc.stderr.lower() or "internal" in proc.stderr.lower()
 
 
 class TestGantryStartPythonPathPlumbR63:
     def test_gantry_start_without_pythonpath(self, tmp_path):
         env = _start_env(tmp_path)
         env.pop("PYTHONPATH", None)
-        gate = tmp_path / "gate.py"
-        gate.write_text("raise SystemExit(0)\n")
-        env["GANTRY_FW_GATE_PATH"] = str(gate)
         proc = subprocess.run(
             [str(REPO_ROOT / "scripts" / "gantry-start"), "--detach"],
             env=env,
