@@ -31,6 +31,18 @@ COLIMA_HOST_NAME = "host.lima.internal"
 COLIMA_HOST_IP = "192.168.5.2"
 PROBE_IMAGE = "nebulus-gantry-backend:local"
 PROBE_HOST_PORTS = (7474, 7687, 8000, 8002, 8003, 3001, 4000)
+GATEWAY_EXTRA_PORTS = (22, 2375, 2376)
+LTM_IP_PORTS = {
+    "shared-neo4j": (7474, 7687),
+    "shared-rag": (8002,),
+}
+LTM_NETWORK_CONTAINERS = {
+    "neo4j-shared_default": "shared-neo4j",
+    "shared-rag_default": "shared-rag",
+}
+PROBE_STATUSES = frozenset(
+    {"open", "refused", "unreachable", "timeout", "nxdomain", "dns_error", "error"}
+)
 DOCKER_TIMEOUT_SECONDS = 30
 COMPOSE_TIMEOUT_SECONDS = 300
 SOCK_PARENTS = frozenset({"/var/run", "/run"})
@@ -39,42 +51,46 @@ PROBE_PY = r"""
 import errno, socket, sys
 
 TIMEOUT = 2
-ISOLATED = {
+UNREACHABLE = {
     errno.EHOSTUNREACH,
     errno.ENETUNREACH,
-    errno.ETIMEDOUT,
     errno.EADDRNOTAVAIL,
 }
 
-def reachable(host, port):
+
+def outcome(host, port):
     sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     sock.settimeout(TIMEOUT)
     try:
         sock.connect((host, int(port)))
-        return True
+        return "open"
     except socket.timeout:
-        return False
-    except socket.gaierror:
-        return True
+        return "timeout"
+    except socket.gaierror as exc:
+        # Only NXDOMAIN (EAI_NONAME) is isolated, and only for that name.
+        if exc.errno == socket.EAI_NONAME:
+            return "nxdomain"
+        return "dns_error"
     except ConnectionRefusedError:
-        return True
+        return "refused"
     except OSError as exc:
-        if exc.errno in ISOLATED:
-            return False
+        if exc.errno == errno.ETIMEDOUT:
+            return "timeout"
+        if exc.errno in UNREACHABLE:
+            return "unreachable"
         if exc.errno == errno.ECONNREFUSED:
-            return True
-        return True
+            return "refused"
+        return "error"
     finally:
         sock.close()
 
-failed = []
+
+# One RESULT line per target. Exit 0 whenever the probe ran; a nonzero exit
+# means the probe crashed and the gate fails closed.
 for item in sys.argv[1:]:
     host, port = item.rsplit(":", 1)
-    if reachable(host, port):
-        failed.append(item)
-if failed:
-    sys.stderr.write("reachable " + " ".join(failed) + "\n")
-    sys.exit(1)
+    sys.stdout.write("RESULT %s %s\n" % (item, outcome(host, port)))
+sys.stdout.flush()
 """
 
 
@@ -422,27 +438,90 @@ def gateway_ip_from_network(network: dict | None) -> str | None:
     return None
 
 
-def probe_targets(gateway_ip: str) -> list[tuple[str, int]]:
+def probe_targets(
+    gateway_ip: str, ltm_ips: dict[str, list[str]] | None = None
+) -> list[tuple[str, int]]:
     targets: list[tuple[str, int]] = [
         ("shared-neo4j", 7687),
         ("shared-neo4j", 7474),
         ("shared-rag", 8002),
         PUBLIC_PROBE,
     ]
-    for host in (gateway_ip, COLIMA_HOST_NAME, COLIMA_HOST_IP):
+    for port in PROBE_HOST_PORTS + GATEWAY_EXTRA_PORTS:
+        targets.append((gateway_ip, port))
+    for host in (COLIMA_HOST_NAME, COLIMA_HOST_IP):
         for port in PROBE_HOST_PORTS:
             targets.append((host, port))
+    for role, ips in sorted((ltm_ips or {}).items()):
+        for ip in ips:
+            for port in LTM_IP_PORTS.get(role, (8002,)):
+                targets.append((ip, port))
     return targets
 
 
-def evaluate_probe_results(results: list[dict]) -> list[str]:
+def parse_probe_output(
+    output: str, targets: list[tuple[str, int]]
+) -> tuple[list[dict], list[str]]:
+    """Parse one RESULT line per target. Missing or bad lines fail closed."""
+    seen: dict[str, str] = {}
+    failures: list[str] = []
+    for line in output.splitlines():
+        parts = line.split()
+        if len(parts) != 3 or parts[0] != "RESULT":
+            continue
+        token, status = parts[1], parts[2]
+        if token in seen:
+            failures.append(f"check6: duplicate probe result for {token}")
+        if status not in PROBE_STATUSES:
+            failures.append(f"check6: unknown probe status {status!r} for {token}")
+        seen[token] = status
+    results: list[dict] = []
+    for host, port in targets:
+        token = f"{host}:{port}"
+        if token not in seen:
+            failures.append(f"check6: probe reported no result for {token}")
+            continue
+        results.append({"host": host, "port": port, "status": seen[token]})
+    return results, failures
+
+
+def evaluate_probe_results(
+    results: list[dict],
+    *,
+    gateway_ip: str | None = None,
+    ltm_ips: set[str] | None = None,
+) -> list[str]:
+    """Score each target on its own result.
+
+    open: fail. unreachable / timeout: isolated. refused: fail (gateway and
+    LTM container IPs included). nxdomain: isolated for that name only.
+    dns_error or anything else: fail closed.
+    """
+    ltm_ips = ltm_ips or set()
     failures: list[str] = []
     for item in results:
-        if item.get("reachable"):
-            failures.append(
-                f"check6: probe connected to {item.get('host')}:"
-                f"{item.get('port')}"
-            )
+        host = str(item.get("host"))
+        port = item.get("port")
+        if "status" in item:
+            status = item.get("status")
+        else:
+            # Legacy stub shape used by unit-test fakes.
+            status = "open" if item.get("reachable") else "unreachable"
+        where = f"{host}:{port}"
+        if host == gateway_ip:
+            where += " (gateway)"
+        elif host in ltm_ips:
+            where += " (LTM container IP)"
+        if status in {"unreachable", "timeout", "nxdomain"}:
+            continue
+        if status == "open":
+            failures.append(f"check6: probe connected to {where}")
+        elif status == "refused":
+            failures.append(f"check6: connection refused from {where}")
+        elif status == "dns_error":
+            failures.append(f"check6: DNS error other than NXDOMAIN for {where}")
+        else:
+            failures.append(f"check6: probe result {status!r} for {where}")
     return failures
 
 
@@ -483,18 +562,53 @@ def _inspect_ltm(docker: DockerView) -> tuple[dict, list[str]]:
     return ltm, failures
 
 
-def _run_probe_check(docker: DockerView, network: dict | None) -> list[str]:
+def ltm_ips_from_networks(
+    docker: DockerView,
+) -> tuple[dict[str, list[str]], list[str]]:
+    """LTM container IPs from network inspect (Containers[].IPv4Address only)."""
+    found: dict[str, list[str]] = {}
+    failures: list[str] = []
+    for net_name, role in LTM_NETWORK_CONTAINERS.items():
+        try:
+            net = docker.inspect_network(net_name)
+        except Exception as exc:
+            failures.append(f"check6: inspect {net_name} failed: {exc}")
+            continue
+        ips: list[str] = []
+        for item in ((net or {}).get("Containers") or {}).values():
+            if not isinstance(item, dict):
+                continue
+            addr = str(item.get("IPv4Address") or "").split("/")[0].strip()
+            if addr:
+                ips.append(addr)
+        if not ips:
+            failures.append(
+                f"check6: no container IP found on LTM network {net_name}"
+            )
+        found[role] = sorted(set(ips))
+    return found, failures
+
+
+def _run_probe_check(
+    docker: DockerView,
+    network: dict | None,
+    ltm: dict | None = None,
+) -> list[str]:
     if not network or network.get("Internal") is not True:
         return []
     gateway = gateway_ip_from_network(network)
     if not gateway:
         return ["check6: docker network gateway IP is missing"]
-    targets = probe_targets(gateway)
+    ltm_ips, ip_failures = ltm_ips_from_networks(docker)
+    targets = probe_targets(gateway, ltm_ips)
     try:
         results = docker.probe(WORK_NETWORK, targets)
     except Exception as exc:
-        return [f"check6: probe failed: {exc}"]
-    return evaluate_probe_results(results)
+        return ip_failures + [f"check6: probe failed: {exc}"]
+    flat = {ip for ips in ltm_ips.values() for ip in ips}
+    return ip_failures + evaluate_probe_results(
+        results, gateway_ip=gateway, ltm_ips=flat
+    )
 
 
 def run_isolation_checks(
@@ -676,21 +790,16 @@ class DockerCLI:
         ]
         args.extend(f"{host}:{port}" for host, port in targets)
         proc = self._run(args, timeout=COMPOSE_TIMEOUT_SECONDS)
-        if proc.returncode == 0:
-            return [
-                {"host": host, "port": port, "reachable": False}
-                for host, port in targets
-            ]
-        output = (proc.stderr or "") + (proc.stdout or "")
-        results = []
-        for host, port in targets:
-            token = f"{host}:{port}"
-            reachable = token in output or proc.returncode != 0
-            if proc.returncode != 0 and "reachable " not in output:
-                reachable = True
-            results.append(
-                {"host": host, "port": port, "reachable": reachable}
+        if proc.returncode != 0:
+            # The probe exits 0 whenever it ran; nonzero means it crashed.
+            err = (proc.stderr or proc.stdout or "").strip().splitlines()
+            detail = err[-1] if err else "no output"
+            raise IsolationGateError(
+                f"probe crashed (exit {proc.returncode}): {detail}"
             )
-        if proc.returncode != 0 and not any(r["reachable"] for r in results):
-            results.append({"host": "probe", "port": 0, "reachable": True})
+        results, failures = parse_probe_output(proc.stdout or "", targets)
+        for failure in failures:
+            results.append(
+                {"host": failure, "port": 0, "status": "probe_output_invalid"}
+            )
         return results

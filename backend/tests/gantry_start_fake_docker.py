@@ -137,6 +137,19 @@ def main() -> int:
         return 0
     if cmd == "network":
         if rest and rest[0] == "inspect":
+            ltm_nets = {
+                "neo4j-shared_default": ("shared-neo4j", "172.23.0.2/16"),
+                "shared-rag_default": ("shared-rag-api", "172.20.0.3/16"),
+            }
+            target = rest[-1]
+            if target in ltm_nets and os.environ.get("GANTRY_FAKE_LTM_NO_IPS") != "1":
+                cname, addr = ltm_nets[target]
+                print(json.dumps([{
+                    "Name": target,
+                    "Internal": False,
+                    "Containers": {"ltm": {"Name": cname, "IPv4Address": addr}},
+                }]))
+                return 0
             internal = os.environ.get("GANTRY_FAKE_NETWORK_INTERNAL", "true") != "false"
             gateway = os.environ.get("GANTRY_FAKE_GATEWAY", "172.31.0.1")
             ipam = {"Config": [{"Subnet": "172.31.0.0/24"}]}
@@ -250,11 +263,23 @@ def main() -> int:
             count += 1
             p.write_text(str(count))
         after_up = os.environ.get("GANTRY_FAKE_PROBE_REACHABLE_AFTER_UP") == "1"
-        if os.environ.get("GANTRY_FAKE_PROBE_REACHABLE") == "1" or (
+        reachable = os.environ.get("GANTRY_FAKE_PROBE_REACHABLE") == "1" or (
             after_up and count >= 2
-        ):
-            print("reachable shared-neo4j:7687", file=sys.stderr)
+        )
+        if os.environ.get("GANTRY_FAKE_PROBE_CRASH") == "1":
+            print("probe crashed", file=sys.stderr)
             return 1
+        targets = rest[rest.index("-c") + 2:] if "-c" in rest else []
+        forced = os.environ.get("GANTRY_FAKE_PROBE_STATUS", "")
+        for tok in targets:
+            status = "unreachable"
+            if reachable and tok == "shared-neo4j:7687":
+                status = "open"
+            if forced and "=" in forced:
+                want, value = forced.split("=", 1)
+                if tok == want or tok.startswith(want + ":"):
+                    status = value
+            print(f"RESULT {tok} {status}")
         return 0
     return 0
 
