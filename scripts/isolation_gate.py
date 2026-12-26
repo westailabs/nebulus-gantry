@@ -1,0 +1,696 @@
+#!/usr/bin/env python3
+"""Fail-closed network isolation gate for Gantry work containers.
+
+Work containers must sit only on ``gantry-internal`` (``internal: true``).
+``gantry-web`` is the control proxy and may also join ``gantry-edge``.
+Compose is read with ``docker compose config --format json`` (stdlib only).
+Live checks use docker inspect JSON. The live probe is injected in tests.
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+import subprocess
+from pathlib import Path
+from typing import Any, Protocol
+
+WORK_NETWORK = "gantry-internal"
+CONTROL_SERVICE = "gantry-web"
+CONTROL_IMAGE = "nebulus-gantry-web:local"
+LTM_CONTAINERS = ("shared-neo4j", "shared-rag")
+LTM_NETWORKS = ("neo4j-shared_default", "shared-rag_default")
+FORBIDDEN_HOST_MARKERS = (
+    "host.docker.internal",
+    "host-gateway",
+    "host.lima.internal",
+)
+FORBIDDEN_CAPS = frozenset({"NET_ADMIN", "NET_RAW", "ALL"})
+PUBLIC_PROBE = ("1.1.1.1", 443)
+COLIMA_HOST_NAME = "host.lima.internal"
+COLIMA_HOST_IP = "192.168.5.2"
+PROBE_IMAGE = "nebulus-gantry-backend:local"
+PROBE_HOST_PORTS = (7474, 7687, 8000, 8002, 8003, 3001, 4000)
+DOCKER_TIMEOUT_SECONDS = 30
+COMPOSE_TIMEOUT_SECONDS = 300
+SOCK_PARENTS = frozenset({"/var/run", "/run"})
+
+PROBE_PY = r"""
+import errno, socket, sys
+
+TIMEOUT = 2
+ISOLATED = {
+    errno.EHOSTUNREACH,
+    errno.ENETUNREACH,
+    errno.ETIMEDOUT,
+    errno.EADDRNOTAVAIL,
+}
+
+def reachable(host, port):
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.settimeout(TIMEOUT)
+    try:
+        sock.connect((host, int(port)))
+        return True
+    except socket.timeout:
+        return False
+    except socket.gaierror:
+        return True
+    except ConnectionRefusedError:
+        return True
+    except OSError as exc:
+        if exc.errno in ISOLATED:
+            return False
+        if exc.errno == errno.ECONNREFUSED:
+            return True
+        return True
+    finally:
+        sock.close()
+
+failed = []
+for item in sys.argv[1:]:
+    host, port = item.rsplit(":", 1)
+    if reachable(host, port):
+        failed.append(item)
+if failed:
+    sys.stderr.write("reachable " + " ".join(failed) + "\n")
+    sys.exit(1)
+"""
+
+
+class IsolationGateError(RuntimeError):
+    """Docker or compose inspection failed closed."""
+
+
+class DockerView(Protocol):
+    def inspect_network(self, name: str) -> dict | None:
+        raise NotImplementedError
+
+    def list_internal_containers(self) -> list[dict]:
+        raise NotImplementedError
+
+    def inspect_container(self, name: str) -> dict | None:
+        raise NotImplementedError
+
+    def probe(
+        self, network: str, targets: list[tuple[str, int]]
+    ) -> list[dict]:
+        raise NotImplementedError
+
+
+def _as_list(value: Any) -> list:
+    if value is None:
+        return []
+    if isinstance(value, list):
+        return value
+    return [value]
+
+
+def _service_networks(spec: dict) -> list[str]:
+    nets = spec.get("networks")
+    if nets is None:
+        return []
+    if isinstance(nets, dict):
+        return list(nets.keys())
+    if isinstance(nets, list):
+        names = []
+        for item in nets:
+            if isinstance(item, str):
+                names.append(item)
+            elif isinstance(item, dict):
+                names.extend(item.keys())
+        return names
+    return []
+
+
+def _is_work_service(name: str) -> bool:
+    return name != CONTROL_SERVICE
+
+
+def _norm_path(path: str) -> str:
+    text = (path or "").strip()
+    if not text:
+        return ""
+    return os.path.normpath(text)
+
+
+def mount_exposes_docker_sock(source: str, dest: str = "") -> bool:
+    for raw in (source, dest):
+        normalized = _norm_path(str(raw or ""))
+        if not normalized:
+            continue
+        if os.path.basename(normalized) == "docker.sock":
+            return True
+        if normalized in SOCK_PARENTS:
+            return True
+    return False
+
+
+def _volume_mentions_sock(volumes: Any) -> bool:
+    for item in _as_list(volumes):
+        if isinstance(item, str):
+            parts = item.split(":")
+            source = parts[0] if parts else ""
+            dest = parts[1] if len(parts) > 1 else ""
+            if mount_exposes_docker_sock(source, dest):
+                return True
+            continue
+        if isinstance(item, dict):
+            source = str(item.get("source") or item.get("Source") or "")
+            dest = str(item.get("target") or item.get("Destination") or "")
+            if mount_exposes_docker_sock(source, dest):
+                return True
+    return False
+
+
+def _extra_hosts_text(value: Any) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, dict):
+        return " ".join(f"{k}:{v}" for k, v in value.items())
+    return " ".join(str(item) for item in _as_list(value))
+
+
+def _check_compose_hardening(name: str, spec: dict) -> list[str]:
+    failures: list[str] = []
+    extra = _extra_hosts_text(spec.get("extra_hosts"))
+    extra_l = extra.lower()
+    if extra:
+        failures.append(f"check4: {name} has extra_hosts entries")
+    for marker in FORBIDDEN_HOST_MARKERS:
+        if marker in extra_l:
+            failures.append(f"check4: {name} extra_hosts includes {marker}")
+    if spec.get("privileged") is True:
+        failures.append(f"check5: {name} is privileged")
+    for cap in _as_list(spec.get("cap_add")):
+        cap_name = str(cap).upper().replace("CAP_", "")
+        if cap_name in FORBIDDEN_CAPS:
+            failures.append(f"check5: {name} adds {cap_name}")
+    if _volume_mentions_sock(spec.get("volumes")):
+        failures.append(f"check5: {name} mounts docker.sock")
+    return failures
+
+
+def _check_compose_networks(name: str, spec: dict) -> list[str]:
+    failures: list[str] = []
+    mode = str(spec.get("network_mode") or "").strip()
+    attached = _service_networks(spec)
+    if _is_work_service(name):
+        if mode:
+            failures.append(
+                f"check2: work container {name} uses network_mode {mode}"
+            )
+        if WORK_NETWORK not in attached:
+            failures.append(
+                f"check2: work container {name} has no {WORK_NETWORK} attachment"
+            )
+        elif attached != [WORK_NETWORK]:
+            failures.append(
+                f"check2: work container {name} must attach only to "
+                f"{WORK_NETWORK} (got {attached})"
+            )
+    for net in attached:
+        if net in LTM_NETWORKS:
+            failures.append(f"check3: {name} is attached to LTM network {net}")
+    return failures
+
+
+def check_compose_static(compose: dict) -> list[str]:
+    failures: list[str] = []
+    networks = compose.get("networks") or {}
+    internal = networks.get(WORK_NETWORK) or {}
+    if internal.get("internal") is not True:
+        failures.append(
+            f"check1: compose network {WORK_NETWORK} must set internal: true"
+        )
+    services = compose.get("services") or {}
+    for name, spec in services.items():
+        spec = spec or {}
+        failures.extend(_check_compose_hardening(name, spec))
+        failures.extend(_check_compose_networks(name, spec))
+    return failures
+
+
+def check_network_internal(network: dict | None) -> list[str]:
+    if not network:
+        return [f"check1: docker network inspect {WORK_NETWORK} failed"]
+    if network.get("Internal") is not True:
+        return [
+            f"check1: docker network inspect {WORK_NETWORK} shows Internal="
+            f"{network.get('Internal')!r}, expected true"
+        ]
+    return []
+
+
+def _container_labels(inspect: dict) -> dict:
+    return (inspect.get("Config") or {}).get("Labels") or {}
+
+
+def _container_image(inspect: dict) -> str:
+    return str((inspect.get("Config") or {}).get("Image") or "")
+
+
+def _container_name(inspect: dict) -> str:
+    return (inspect.get("Name") or "").lstrip("/")
+
+
+def is_control_container(inspect: dict) -> bool:
+    labels = _container_labels(inspect)
+    if labels.get("com.docker.compose.service") != CONTROL_SERVICE:
+        return False
+    image = _container_image(inspect)
+    if image != CONTROL_IMAGE and not image.endswith("/" + CONTROL_IMAGE):
+        return False
+    name = _container_name(inspect)
+    return bool(
+        re.search(rf"(^|[-_]){re.escape(CONTROL_SERVICE)}([-_]|$)", name)
+    )
+
+
+def _container_service(inspect: dict) -> str:
+    labels = _container_labels(inspect)
+    service = str(labels.get("com.docker.compose.service") or "")
+    if service:
+        return service
+    return _container_name(inspect)
+
+
+def _container_networks(inspect: dict) -> list[str]:
+    nets = ((inspect.get("NetworkSettings") or {}).get("Networks") or {})
+    return list(nets.keys())
+
+
+def check_work_attachments(containers: list[dict]) -> list[str]:
+    failures: list[str] = []
+    for inspect in containers:
+        service = _container_service(inspect)
+        host = inspect.get("HostConfig") or {}
+        mode = str(host.get("NetworkMode") or "")
+        attached = _container_networks(inspect)
+        if is_control_container(inspect):
+            if WORK_NETWORK not in attached:
+                failures.append(
+                    f"check2: control container {service} is not on {WORK_NETWORK}"
+                )
+            continue
+        if mode in {"host", "bridge", "default"} or mode.startswith(
+            ("container:", "service:")
+        ):
+            failures.append(
+                f"check2: work container {service} uses network_mode {mode}"
+            )
+        if attached != [WORK_NETWORK]:
+            failures.append(
+                f"check2: work container {service} must attach only to "
+                f"{WORK_NETWORK} (got {attached})"
+            )
+        labels = _container_labels(inspect)
+        if labels.get("com.docker.compose.service") == CONTROL_SERVICE:
+            failures.append(
+                "check2: container claims gantry-web without the pinned "
+                "name and image"
+            )
+    return failures
+
+
+def check_ltm_separation(
+    network: dict | None,
+    gantry_containers: list[dict],
+    ltm_containers: dict[str, dict | None],
+) -> list[str]:
+    failures: list[str] = []
+    attached = (network or {}).get("Containers") or {}
+    names = []
+    for item in attached.values():
+        if isinstance(item, dict):
+            names.append(str(item.get("Name") or ""))
+        else:
+            names.append(str(item))
+    for ltm_name in LTM_CONTAINERS:
+        if any(ltm_name == n or n.endswith(ltm_name) for n in names):
+            failures.append(
+                f"check3: {ltm_name} is attached to {WORK_NETWORK}"
+            )
+        inspect = ltm_containers.get(ltm_name)
+        if inspect:
+            nets = _container_networks(inspect)
+            if WORK_NETWORK in nets:
+                failures.append(
+                    f"check3: {ltm_name} is attached to {WORK_NETWORK}"
+                )
+
+    for inspect in gantry_containers:
+        service = _container_service(inspect)
+        nets = _container_networks(inspect)
+        for ltm_net in LTM_NETWORKS:
+            if ltm_net in nets:
+                failures.append(
+                    f"check3: Gantry container {service} is attached to "
+                    f"LTM network {ltm_net}"
+                )
+        if not is_control_container(inspect) and len(nets) > 1:
+            failures.append(
+                f"check3: work container {service} bridges networks {nets}; "
+                "only the control proxy may join a second network"
+            )
+    return failures
+
+
+def check_extra_hosts(containers: list[dict]) -> list[str]:
+    failures: list[str] = []
+    for inspect in containers:
+        service = _container_service(inspect)
+        extra = (inspect.get("HostConfig") or {}).get("ExtraHosts") or []
+        text = _extra_hosts_text(extra).lower()
+        if extra:
+            failures.append(f"check4: {service} has extra_hosts entries")
+        for marker in FORBIDDEN_HOST_MARKERS:
+            if marker in text:
+                failures.append(f"check4: {service} extra_hosts includes {marker}")
+    return failures
+
+
+def _mount_pairs(inspect: dict) -> list[tuple[str, str]]:
+    pairs: list[tuple[str, str]] = []
+    host = inspect.get("HostConfig") or {}
+    for bind in _as_list(host.get("Binds")):
+        text = str(bind)
+        parts = text.split(":")
+        source = parts[0] if parts else ""
+        dest = parts[1] if len(parts) > 1 else ""
+        pairs.append((source, dest))
+    for mount in _as_list(inspect.get("Mounts")):
+        if isinstance(mount, dict):
+            if str(mount.get("Type") or "").lower() == "tmpfs":
+                continue
+            pairs.append(
+                (
+                    str(mount.get("Source") or ""),
+                    str(mount.get("Destination") or ""),
+                )
+            )
+        else:
+            pairs.append((str(mount), ""))
+    return pairs
+
+
+def check_privileges(containers: list[dict]) -> list[str]:
+    failures: list[str] = []
+    for inspect in containers:
+        service = _container_service(inspect)
+        host = inspect.get("HostConfig") or {}
+        if host.get("Privileged") is True:
+            failures.append(f"check5: container {service} is privileged")
+        for cap in _as_list(host.get("CapAdd")):
+            cap_name = str(cap).upper().replace("CAP_", "")
+            if cap_name in FORBIDDEN_CAPS:
+                failures.append(f"check5: container {service} has {cap_name}")
+        if any(
+            mount_exposes_docker_sock(source, dest)
+            for source, dest in _mount_pairs(inspect)
+        ):
+            failures.append(f"check5: container {service} mounts docker.sock")
+    return failures
+
+
+def gateway_ip_from_network(network: dict | None) -> str | None:
+    configs = ((network or {}).get("IPAM") or {}).get("Config") or []
+    for item in configs:
+        gateway = (item or {}).get("Gateway")
+        if gateway:
+            return str(gateway)
+    return None
+
+
+def probe_targets(gateway_ip: str) -> list[tuple[str, int]]:
+    targets: list[tuple[str, int]] = [
+        ("shared-neo4j", 7687),
+        ("shared-neo4j", 7474),
+        ("shared-rag", 8002),
+        PUBLIC_PROBE,
+    ]
+    for host in (gateway_ip, COLIMA_HOST_NAME, COLIMA_HOST_IP):
+        for port in PROBE_HOST_PORTS:
+            targets.append((host, port))
+    return targets
+
+
+def evaluate_probe_results(results: list[dict]) -> list[str]:
+    failures: list[str] = []
+    for item in results:
+        if item.get("reachable"):
+            failures.append(
+                f"check6: probe connected to {item.get('host')}:"
+                f"{item.get('port')}"
+            )
+    return failures
+
+
+def _unique(failures: list[str]) -> list[str]:
+    seen: set[str] = set()
+    unique: list[str] = []
+    for item in failures:
+        if item not in seen:
+            seen.add(item)
+            unique.append(item)
+    return unique
+
+
+def _list_containers_or_fail(
+    docker: DockerView, require_containers: bool
+) -> tuple[list[dict], list[str]]:
+    failures: list[str] = []
+    try:
+        containers = docker.list_internal_containers()
+    except Exception as exc:
+        return [], [f"check2: listing containers failed: {exc}"]
+    if require_containers and not containers:
+        failures.append(
+            "check2: no containers attached to gantry-internal after create"
+        )
+    return containers, failures
+
+
+def _inspect_ltm(docker: DockerView) -> tuple[dict, list[str]]:
+    ltm: dict = {}
+    failures: list[str] = []
+    for name in LTM_CONTAINERS:
+        try:
+            ltm[name] = docker.inspect_container(name)
+        except Exception as exc:
+            failures.append(f"check3: inspect {name} failed: {exc}")
+            ltm[name] = None
+    return ltm, failures
+
+
+def _run_probe_check(docker: DockerView, network: dict | None) -> list[str]:
+    if not network or network.get("Internal") is not True:
+        return []
+    gateway = gateway_ip_from_network(network)
+    if not gateway:
+        return ["check6: docker network gateway IP is missing"]
+    targets = probe_targets(gateway)
+    try:
+        results = docker.probe(WORK_NETWORK, targets)
+    except Exception as exc:
+        return [f"check6: probe failed: {exc}"]
+    return evaluate_probe_results(results)
+
+
+def run_isolation_checks(
+    *,
+    compose: dict,
+    docker: DockerView,
+    require_containers: bool = True,
+) -> list[str]:
+    failures = check_compose_static(compose)
+    try:
+        network = docker.inspect_network(WORK_NETWORK)
+    except Exception as exc:
+        return _unique(failures + [f"check1: network inspect failed: {exc}"])
+    failures.extend(check_network_internal(network))
+    containers, list_failures = _list_containers_or_fail(
+        docker, require_containers
+    )
+    failures.extend(list_failures)
+    ltm, ltm_failures = _inspect_ltm(docker)
+    failures.extend(ltm_failures)
+    if containers:
+        failures.extend(check_work_attachments(containers))
+        failures.extend(check_extra_hosts(containers))
+        failures.extend(check_privileges(containers))
+    failures.extend(
+        check_ltm_separation(
+            network,
+            gantry_containers=containers,
+            ltm_containers=ltm,
+        )
+    )
+    failures.extend(_run_probe_check(docker, network))
+    return _unique(failures)
+
+
+def compose_project_name(compose: dict) -> str:
+    name = str(compose.get("name") or "").strip()
+    if not name:
+        raise IsolationGateError("compose config is missing project name")
+    return name
+
+
+def load_compose_config(
+    compose_files: list[Path],
+    profiles: list[str],
+    repo_root: Path,
+    extra_args: list[str] | None = None,
+) -> dict:
+    cmd = ["docker", "compose"]
+    if extra_args:
+        cmd.extend(extra_args)
+    for path in compose_files:
+        cmd.extend(["-f", str(path)])
+    for profile in profiles:
+        cmd.extend(["--profile", profile])
+    cmd.extend(["config", "--format", "json"])
+    try:
+        proc = subprocess.run(
+            cmd,
+            cwd=str(repo_root),
+            capture_output=True,
+            text=True,
+            timeout=DOCKER_TIMEOUT_SECONDS,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise IsolationGateError("docker compose config timed out") from exc
+    except OSError as exc:
+        raise IsolationGateError(f"docker compose config failed: {exc}") from exc
+    if proc.returncode != 0:
+        err = (proc.stderr or proc.stdout or "compose config failed").strip()
+        raise IsolationGateError(err)
+    try:
+        data = json.loads(proc.stdout or "")
+    except json.JSONDecodeError as exc:
+        raise IsolationGateError("docker compose config returned invalid JSON") from exc
+    if not isinstance(data, dict):
+        raise IsolationGateError("docker compose config JSON must be an object")
+    return data
+
+
+class DockerCLI:
+    """Live docker CLI adapter used at start time."""
+
+    def __init__(self, repo_root: Path, project_name: str):
+        self.repo_root = repo_root
+        self.project_name = project_name
+
+    def _run(
+        self, args: list[str], timeout: int = DOCKER_TIMEOUT_SECONDS
+    ) -> subprocess.CompletedProcess[str]:
+        try:
+            return subprocess.run(
+                args,
+                cwd=str(self.repo_root),
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise IsolationGateError(f"{' '.join(args)} timed out") from exc
+        except OSError as exc:
+            raise IsolationGateError(f"{' '.join(args)} failed: {exc}") from exc
+
+    def inspect_network(self, name: str) -> dict | None:
+        proc = self._run(["docker", "network", "inspect", name])
+        if proc.returncode != 0:
+            return None
+        try:
+            data = json.loads(proc.stdout or "[]")
+        except json.JSONDecodeError:
+            return None
+        if isinstance(data, list):
+            return data[0] if data else None
+        if isinstance(data, dict):
+            return data
+        return None
+
+    def inspect_container(self, name: str) -> dict | None:
+        proc = self._run(["docker", "inspect", name])
+        if proc.returncode != 0:
+            return None
+        try:
+            data = json.loads(proc.stdout or "[]")
+        except json.JSONDecodeError:
+            return None
+        if isinstance(data, list):
+            return data[0] if data else None
+        if isinstance(data, dict):
+            return data
+        return None
+
+    def list_internal_containers(self) -> list[dict]:
+        proc = self._run(
+            [
+                "docker",
+                "ps",
+                "-a",
+                "--filter",
+                f"network={WORK_NETWORK}",
+                "--format",
+                "{{.Names}}",
+            ]
+        )
+        if proc.returncode != 0:
+            err = (proc.stderr or proc.stdout or "docker ps failed").strip()
+            raise IsolationGateError(err)
+        names = [line.strip() for line in (proc.stdout or "").splitlines() if line.strip()]
+        network = self.inspect_network(WORK_NETWORK) or {}
+        for item in (network.get("Containers") or {}).values():
+            if isinstance(item, dict):
+                cname = str(item.get("Name") or "").strip()
+                if cname and cname not in names:
+                    names.append(cname)
+        containers: list[dict] = []
+        for name in names:
+            inspect = self.inspect_container(name)
+            if not inspect:
+                raise IsolationGateError(f"docker inspect {name} failed")
+            containers.append(inspect)
+        return containers
+
+    def probe(
+        self, network: str, targets: list[tuple[str, int]]
+    ) -> list[dict]:
+        args = [
+            "docker",
+            "run",
+            "--rm",
+            "--network",
+            network,
+            "--pull",
+            "never",
+            "--cap-drop",
+            "ALL",
+            PROBE_IMAGE,
+            "python3",
+            "-c",
+            PROBE_PY,
+        ]
+        args.extend(f"{host}:{port}" for host, port in targets)
+        proc = self._run(args, timeout=COMPOSE_TIMEOUT_SECONDS)
+        if proc.returncode == 0:
+            return [
+                {"host": host, "port": port, "reachable": False}
+                for host, port in targets
+            ]
+        output = (proc.stderr or "") + (proc.stdout or "")
+        results = []
+        for host, port in targets:
+            token = f"{host}:{port}"
+            reachable = token in output or proc.returncode != 0
+            if proc.returncode != 0 and "reachable " not in output:
+                reachable = True
+            results.append(
+                {"host": host, "port": port, "reachable": reachable}
+            )
+        if proc.returncode != 0 and not any(r["reachable"] for r in results):
+            results.append({"host": "probe", "port": 0, "reachable": True})
+        return results

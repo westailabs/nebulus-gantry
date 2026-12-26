@@ -7,12 +7,18 @@
 # Only gantry-web is published (loopback by default). gantry-edge is NOT internal:
 # it carries gantry-web only (published UI). gantry-api / runner / apply / ollama
 # live on gantry-internal (internal: true, no host egress). gantry-web also joins
-# gantry-internal so nginx can proxy to the API. Host LLM / host.docker.internal
-# requires the opt-in override: docker-compose.egress.yml (off by default).
-# Outbound from api/runner should go through an allowlisting egress proxy (not
-# shipped here); do not assume 127.0.0.1 host binds protect Colima/lima LTM.
+# gantry-internal so nginx can proxy to the API. The start gate
+# (scripts/isolation_gate.py) refuses extra_hosts and a second network on
+# work containers. Do not assume 127.0.0.1 host binds protect Colima/lima LTM.
 #
 # Legacy host-network stack: deploy/legacy/docker-compose.host.yml (reference only).
+# Plain `docker compose up|start|restart` fails closed unless the isolation
+# gate has set GANTRY_GATE_OK.
+
+name: nebulus-gantry
+
+x-gate-ok: &gate-ok
+  GANTRY_GATE_OK: ${GANTRY_GATE_OK:?use bin/gantry start}
 
 x-backend-image: &backend-image
   image: nebulus-gantry-backend:local
@@ -43,6 +49,8 @@ services:
         condition: service_started
     ports:
       - "${GANTRY_HOST_BIND:-127.0.0.1}:${GANTRY_HOST_PORT:-3002}:8080"
+    environment:
+      <<: *gate-ok
     user: "101:101"
     read_only: true
     cap_drop:
@@ -65,6 +73,7 @@ services:
   gantry-api:
     <<: [*backend-image, *hardened]
     environment:
+      <<: *gate-ok
       DATABASE_URL: sqlite:///./data/gantry.db
       SECRET_KEY: ${SECRET_KEY:-}
       SESSION_EXPIRE_HOURS: ${SESSION_EXPIRE_HOURS:-24}
@@ -75,7 +84,7 @@ services:
       HTTPS_ENABLED: ${HTTPS_ENABLED:-false}
       CORS_ORIGINS: ${CORS_ORIGINS:-http://127.0.0.1:${GANTRY_HOST_PORT:-3002},http://localhost:${GANTRY_HOST_PORT:-3002}}
       # Default is empty (chat degrades until set). With --profile ollama use http://ollama:11434
-      # after seeding models (see docs/local-testing.md). Host LLM needs docker-compose.egress.yml.
+      # after seeding models (see docs/local-testing.md). Host LLM via the egress overlay is refused by the isolation gate.
       NEBULUS_LLM_URL: ${NEBULUS_LLM_URL:-}
       NEBULUS_LLM_API_KEY: ${NEBULUS_LLM_API_KEY:-}
       NEBULUS_DEFAULT_MODEL: ${NEBULUS_DEFAULT_MODEL:-}
@@ -124,6 +133,7 @@ services:
   gantry-runner:
     <<: [*backend-image, *hardened]
     environment:
+      <<: *gate-ok
       BIND_HOST: 0.0.0.0
       GANTRY_APP_PORT: "8001"
       GANTRY_DATA_DIR: /tmp/gantry-data
@@ -159,6 +169,7 @@ services:
   gantry-apply:
     <<: [*backend-image, *hardened]
     environment:
+      <<: *gate-ok
       BIND_HOST: 0.0.0.0
       GANTRY_APP_PORT: "8002"
       # Own secret only — never GANTRY_RUNNER_TOKEN (R3-1).
@@ -193,6 +204,8 @@ services:
     image: busybox:1.36.1
     user: "0:0"
     restart: "no"
+    environment:
+      <<: *gate-ok
     read_only: true
     cap_drop:
       - ALL
@@ -228,6 +241,7 @@ services:
       - no-new-privileges:true
     pids_limit: 256
     environment:
+      <<: *gate-ok
       HOME: /var/lib/ollama
       OLLAMA_MODELS: /var/lib/ollama/models
     tmpfs:
@@ -251,9 +265,9 @@ networks:
       config:
         - subnet: 172.31.0.0/24
   gantry-edge:
-    # NOT internal: published web UI only. On Colima/lima, containers on this
-    # bridge can reach Mac loopback via host.docker.internal — bind host LTM
-    # ports to 127.0.0.1 does NOT isolate them; use a VM packet filter (IaC).
+    # NOT internal: published web UI only (gantry-web). Work containers stay
+    # on gantry-internal. On Colima/lima, host.docker.internal reaches Mac
+    # loopback — bind host LTM ports to 127.0.0.1 does NOT isolate them.
     driver: bridge
     name: gantry-edge
     driver_opts:

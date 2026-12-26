@@ -88,7 +88,7 @@ Set `NEBULUS_LLM_URL` for your model server (see `.env.example`). Never commit `
 ### 2. Run with Docker
 
 ```bash
-bin/gantry start                # runs scripts/gantry_start.py (firewall gate, then compose)
+bin/gantry start                # runs scripts/gantry_start.py (isolation gate, then compose)
 bin/gantry start --ollama       # also start the bundled Ollama (profile "ollama")
 # detached: ./scripts/gantry-start --detach
 ```
@@ -98,9 +98,10 @@ bin/gantry start --ollama       # also start the bundled Ollama (profile "ollama
 - 🌐 **Web UI**: <http://127.0.0.1:3002> (the only published port; change with `GANTRY_HOST_PORT`, bind with `GANTRY_HOST_BIND`)
 - 🔧 The API, runner and apply services run on an internal Docker network and are not published. The API is reachable through the web proxy under `/api/`.
 
-The stack uses no host networking and no Docker socket. To use an Ollama already running on the host, set
-`NEBULUS_LLM_URL=http://host.docker.internal:11434` and start with
-`./scripts/gantry-start --detach -f docker-compose.yml -f docker-compose.egress.yml` (egress is off by default). Do not run the egress overlay next to the LTM without the VM packet filter.
+The stack uses no host networking and no Docker socket. Work containers stay on
+`gantry-internal` (`internal: true`). The start gate refuses extra_hosts and a
+second network on those containers, so `docker-compose.egress.yml` does not
+start. Use in-compose Ollama (`--profile ollama`) after seeding models.
 The previous host-network stack is kept for reference in `deploy/legacy/docker-compose.host.yml`.
 
 ### 3. Create Admin User

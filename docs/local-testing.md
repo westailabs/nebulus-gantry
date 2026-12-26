@@ -30,8 +30,8 @@ The only published port is **gantry-web** (default `127.0.0.1:3002`).
 
 1. Install Docker Desktop (or Colima / OrbStack) with Compose v2.
 2. Clone the repo; images are multi-arch (`linux/arm64`).
-3. Same port notes as WSL2. Host Ollama / `host.docker.internal` is **opt-in**
-   via `docker-compose.egress.yml` (off by default; see below).
+3. Same port notes as WSL2. Host Ollama via `host.docker.internal` is blocked
+   by the isolation gate; use the in-compose `ollama` profile instead.
 
 ## Start the stack
 
@@ -48,18 +48,28 @@ cp .env.example .env
 ./scripts/gantry-start --dry-run
 # or: make dry-run
 
-# Start (detached). Runs the Colima VM firewall gate first (fail closed).
-# Default gate: ~/.nebulus/bin/colima_vm_firewall_gate.py
-# Override path: GANTRY_FW_GATE_PATH=...
-# Non-Nebulus hosts only: GANTRY_SKIP_FW_GATE=1 (exact value; WARNING + audit row)
-# Skip audit is written with a short-lived `docker run --network none` of the
-# local nebulus-gantry-backend:local image (no pull, API user 10001:10001)
-# mounting gantry-data at /app/data.
+# Start (detached). Runs the network isolation gate first (fail closed).
+# Checks: gantry-internal is Internal=true; work containers attach only to
+# that network; LTM containers/networks stay separate; no extra_hosts /
+# host-gateway / host.docker.internal; work containers and gantry-web are
+# unprivileged with no NET_ADMIN, NET_RAW, or docker.sock. Check 6 is
+# supporting evidence: a throwaway probe on gantry-internal (cap_drop ALL)
+# must fail to reach shared-neo4j, shared-rag, the Docker gateway,
+# host.lima.internal, 192.168.5.2 (ports 7474, 7687, 8000, 8002, 8003,
+# 3001, 4000), and a public IP. DNS failure fails closed; a connect
+# timeout on the internal network still counts as isolated.
+# Plain `docker compose up|start|restart` is refused unless the gate set
+# GANTRY_GATE_OK. Use bin/gantry start or ./scripts/gantry-compose.
+# Non-Nebulus hosts only: GANTRY_SKIP_ISOLATION_GATE=1 (exact value;
+# WARNING + audit row). Skip audit is written with a short-lived
+# `docker run --network none` of the local nebulus-gantry-backend:local
+# image (no pull, API user 10001:10001) mounting gantry-data at /app/data.
 # Host volume paths are not visible on Colima. Unverified on real Colima.
-# Gate timeout: GANTRY_FW_GATE_TIMEOUT_SECONDS (default 30; fail closed)
 ./scripts/gantry-start --detach
 # or: make start
 # or: bin/gantry start
+# docker compose wrappers: ./scripts/gantry-compose up --detach
+# stop: bin/gantry stop   # or: make stop
 ```
 
 Open `http://127.0.0.1:3002/` (or your `GANTRY_HOST_PORT`).
@@ -107,22 +117,22 @@ internal** — it carries **only `gantry-web`** (published UI on
 `127.0.0.1:${GANTRY_HOST_PORT:-3002}`). `gantry-api` / runner / apply / ollama
 are internal-only; web also joins internal so nginx can proxy to the API.
 
-To reach a host Ollama or give the Grok adapter outbound access:
+The isolation gate refuses `docker-compose.egress.yml`: that overlay adds
+`extra_hosts` (`host.docker.internal:host-gateway`) and attaches api/runner
+to `gantry-edge`. Work containers must stay on `gantry-internal` only.
+`gantry-web` is the control proxy and may join both `gantry-edge` and
+`gantry-internal`.
 
-```bash
-./scripts/gantry-start --detach -f docker-compose.yml -f docker-compose.egress.yml
-```
-
-That overlay attaches api/runner to `gantry-edge` for host/outbound access.
-Prefer an **allowlisting egress proxy** in front of those services for anything
-beyond local laptop use (not shipped in this repo).
-
-**Colima / lima + LTM:** On Colima/lima, `host.docker.internal` reaches **Mac
-loopback**. Binding host ports (e.g. Neo4j `7475`/`7688`, shared-rag `8002`) to
-`127.0.0.1` does **not** protect them from containers on `gantry-edge`. Before
-running Gantry next to the LTM, apply an in-VM packet filter (e.g. `DOCKER-USER`
-+ `INPUT` drop on `br-gantry-edge`, IaC-managed). Do not implement that firewall
-in this repo.
+**Colima / lima + LTM:** On Colima/lima, `host.docker.internal` and
+`host.lima.internal` reach **Mac loopback**. Binding LTM ports on the Mac
+to `127.0.0.1` does **not** isolate containers that can still reach the
+host gateway. Isolation comes from the Docker network: work containers run
+on `gantry-internal` (`internal: true`). The start gate inspects that
+network and probes from a throwaway container; any successful connection
+to shared-neo4j (`7687`/`7474`), shared-rag (`8002`), the Docker gateway,
+Colima's host address (`host.lima.internal` / `192.168.5.2`), or a public
+IP refuses start. The in-VM Colima firewall approach was abandoned on
+2026-12-25 because it hung Colima boot.
 
 Workspaces use the named volume `gantry-workspaces` (avoids `compose up`
 failing when `./workspaces` is missing).
@@ -199,7 +209,8 @@ deletes task worktrees and SQLite data.
 |---------|-----|
 | Port 3002 in use | `GANTRY_HOST_PORT=3010` (and matching `CORS_ORIGINS`) |
 | Cannot reach API from browser | Use the **web** URL only; api/runner/apply are internal |
-| Want host Ollama | Use `docker-compose.egress.yml` + `NEBULUS_LLM_URL=http://host.docker.internal:11434` |
+| Isolation gate refuses start | Work containers must stay on `gantry-internal`; do not attach LTM or add extra_hosts |
+| Want host Ollama | Isolation gate refuses the egress overlay (extra_hosts + second network) |
 | compose up fails on tokens | Set distinct 32+ char `GANTRY_RUNNER_TOKEN` / `GANTRY_APPLY_TOKEN`; remove `GANTRY_INTERNAL_TOKEN` |
 | MOCK_ADAPTER_ACTIVE | Expected when `GANTRY_ENV=dev` + adapter=mock; set `GANTRY_RUNNER_ADAPTER=grok` otherwise |
 | Want in-compose Ollama | Seed models (egress once), then `--profile ollama` + `NEBULUS_LLM_URL=http://ollama:11434` |

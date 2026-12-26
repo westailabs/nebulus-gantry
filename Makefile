@@ -12,7 +12,7 @@ dry-run:
 	python3 scripts/gantry_start.py --dry-run
 
 stop:
-	docker compose down
+	GANTRY_GATE_OK=1 docker compose down
 
 smoke:
 	GANTRY_BASE_URL=http://$(GANTRY_HOST_BIND):$(GANTRY_HOST_PORT) \

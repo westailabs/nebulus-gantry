@@ -5,17 +5,16 @@
 #
 # Default stack: gantry-edge is NOT internal but only carries gantry-web.
 # gantry-api / runner / apply stay on gantry-internal (internal:true). This
-# overlay attaches api/runner to gantry-edge for outbound/host access. Prefer an
-# allowlisting egress proxy in front of those services for production (not
-# shipped in this repo). Binding host LTM ports to 127.0.0.1 does NOT isolate
-# them from Colima/lima containers that can reach Mac loopback via
-# host.docker.internal — use a VM packet filter (IaC) before co-locating LTM.
+# overlay attaches api/runner to gantry-edge and adds host.docker.internal.
+# The isolation start gate refuses this overlay: work containers must attach
+# only to gantry-internal, with no extra_hosts / host-gateway.
 
 services:
   gantry-api:
     extra_hosts:
       - "host.docker.internal:host-gateway"
     environment:
+      GANTRY_GATE_OK: ${GANTRY_GATE_OK:?use bin/gantry start}
       # Example: host Ollama on loopback. Override in .env as needed.
       NEBULUS_LLM_URL: ${NEBULUS_LLM_URL:-http://host.docker.internal:11434}
     # Opt-in: leave internal-only posture unless this file is composed in.

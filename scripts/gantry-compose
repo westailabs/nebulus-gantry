@@ -1,0 +1,70 @@
+#!/usr/bin/env bash
+# docker compose wrapper: up/start/restart always run the isolation start gate.
+# `run` is refused (one-off containers would skip the gate). Other commands
+# (down, ps, logs) set GANTRY_GATE_OK so compose interpolation succeeds.
+set -euo pipefail
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+
+gated=""
+detach=0
+start_args=()
+compose_args=()
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    up|start|restart)
+      gated="$1"
+      shift
+      ;;
+    run)
+      echo "error: docker compose run bypasses the isolation gate; use bin/gantry start" >&2
+      exit 2
+      ;;
+    -d|--detach)
+      detach=1
+      compose_args+=("$1")
+      shift
+      ;;
+    -f|--file|--compose-file)
+      compose_args+=("$1" "$2")
+      start_args+=("-f" "$2")
+      shift 2
+      ;;
+    --profile)
+      compose_args+=("$1" "$2")
+      start_args+=("--profile" "$2")
+      shift 2
+      ;;
+    -p|--project-name)
+      compose_args+=("$1" "$2")
+      start_args+=("-p" "$2")
+      shift 2
+      ;;
+    --env-file)
+      compose_args+=("$1" "$2")
+      start_args+=("--env-file" "$2")
+      shift 2
+      ;;
+    --env-file=*)
+      compose_args+=("$1")
+      start_args+=("--env-file" "${1#--env-file=}")
+      shift
+      ;;
+    *)
+      compose_args+=("$1")
+      shift
+      ;;
+  esac
+done
+
+if [ -n "$gated" ]; then
+  if [ "$gated" = "restart" ]; then
+    start_args+=("--restart")
+  fi
+  if [ "$detach" -eq 1 ]; then
+    start_args+=("--detach")
+  fi
+  exec python3 "$ROOT/scripts/gantry_start.py" "${start_args[@]}"
+fi
+
+export GANTRY_GATE_OK=1
+exec docker compose "${compose_args[@]}"

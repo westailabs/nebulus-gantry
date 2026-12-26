@@ -24,54 +24,9 @@ from backend.services.audit_service import (  # noqa: E402
 from backend.services.runner.apply_service import _tree_hash  # noqa: E402
 from backend.services.runner.diffs import make_file_diff  # noqa: E402
 from backend.services.runner.worktree import get_or_create_worktree  # noqa: E402
+from backend.tests.gantry_start_fake_docker import FAKE_DOCKER  # noqa: E402
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-
-
-FAKE_DOCKER = r'''#!/bin/sh
-cmd="$1"
-shift
-if [ "$cmd" = "volume" ]; then
-  mkdir -p "$GANTRY_FAKE_VOLUME_MOUNT"
-  exit 0
-fi
-if [ "$cmd" = "run" ]; then
-  if [ "${GANTRY_FAKE_VOLUME_FAIL:-}" = "1" ]; then
-    echo "volume missing" >&2
-    exit 1
-  fi
-  mkdir -p "$GANTRY_FAKE_VOLUME_MOUNT"
-  while [ "$#" -gt 0 ]; do
-    case "$1" in
-      --rm|--network|--pull|--user|-u|-v|--volume|-e|--env|-w|--workdir)
-        if [ "$1" = "--rm" ]; then shift; continue; fi
-        shift
-        shift
-        ;;
-      --network=*|--pull=*|--user=*|--volume=*|-v=*|-e=*|-w=*)
-        shift
-        ;;
-      -*)
-        shift
-        ;;
-      *)
-        break
-        ;;
-    esac
-  done
-  if [ "$#" -gt 0 ]; then shift; fi
-  for arg in "$@"; do
-    case "$arg" in
-      /app/data/*) arg="$GANTRY_FAKE_VOLUME_MOUNT/${arg#/app/data/}" ;;
-      /data/*) arg="$GANTRY_FAKE_VOLUME_MOUNT/${arg#/data/}" ;;
-    esac
-    set -- "$@" "$arg"
-    shift
-  done
-  exec "$@"
-fi
-exit 0
-'''
 
 
 def _start_env(tmp_path, **extra):
@@ -80,6 +35,7 @@ def _start_env(tmp_path, **extra):
     env["GANTRY_RUNNER_TOKEN"] = "r" * 32
     env["GANTRY_APPLY_TOKEN"] = "a" * 32
     env.pop("GANTRY_INTERNAL_TOKEN", None)
+    env.pop("GANTRY_SKIP_ISOLATION_GATE", None)
     env.pop("GANTRY_SKIP_FW_GATE", None)
     env.pop("GANTRY_SKIP_AUDIT_IMAGE", None)
     fake_docker = tmp_path / "docker"
@@ -231,7 +187,7 @@ class TestSkipAuditImageR96:
     def test_skip_audit_still_fail_closed(self, tmp_path):
         env, _ = _start_env(
             tmp_path,
-            GANTRY_SKIP_FW_GATE="1",
+            GANTRY_SKIP_ISOLATION_GATE="1",
             GANTRY_FAKE_VOLUME_FAIL="1",
         )
         proc = subprocess.run(
@@ -249,7 +205,7 @@ class TestVolumeAndImageNames:
     def test_volume_name_rejects_slash_and_paths(self, tmp_path):
         env, _ = _start_env(
             tmp_path,
-            GANTRY_SKIP_FW_GATE="1",
+            GANTRY_SKIP_ISOLATION_GATE="1",
             GANTRY_DATA_VOLUME="../escape/gantry-data",
         )
         proc = subprocess.run(

@@ -23,61 +23,9 @@ from backend.services.audit_service import (  # noqa: E402
     ensure_pending_apply_result,
 )
 from backend.services.runner.worktree import get_or_create_worktree  # noqa: E402
+from backend.tests.gantry_start_fake_docker import FAKE_DOCKER  # noqa: E402
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-
-
-FAKE_DOCKER = r'''#!/bin/sh
-# Minimal docker stub for gantry-start tests.
-cmd="$1"
-shift
-if [ "$cmd" = "volume" ]; then
-  sub="$1"
-  shift
-  if [ "$sub" = "create" ]; then
-    mkdir -p "$GANTRY_FAKE_VOLUME_MOUNT"
-    echo "$GANTRY_DATA_VOLUME"
-    exit 0
-  fi
-  if [ "$sub" = "inspect" ]; then
-    if [ "${GANTRY_FAKE_VOLUME_FAIL:-}" = "1" ]; then
-      echo "volume missing" >&2
-      exit 1
-    fi
-    mkdir -p "$GANTRY_FAKE_VOLUME_MOUNT"
-    echo "$GANTRY_FAKE_VOLUME_MOUNT"
-    exit 0
-  fi
-fi
-if [ "$cmd" = "run" ]; then
-  if [ "${GANTRY_FAKE_VOLUME_FAIL:-}" = "1" ]; then
-    echo "volume missing" >&2
-    exit 1
-  fi
-  mkdir -p "$GANTRY_FAKE_VOLUME_MOUNT"
-  while [ "$#" -gt 0 ]; do
-    case "$1" in
-      --rm) shift ;;
-      --network|--pull|--user|-u|-v|--volume|-e|--env|-w|--workdir) shift; shift ;;
-      --network=*|--pull=*|--user=*|--volume=*|-v=*|-e=*|-w=*) shift ;;
-      -*) shift ;;
-      *) break ;;
-    esac
-  done
-  if [ "$#" -gt 0 ]; then shift; fi
-  rewritten=""
-  for arg in "$@"; do
-    case "$arg" in
-      /app/data/*) arg="$GANTRY_FAKE_VOLUME_MOUNT/${arg#/app/data/}" ;;
-      /data/*) arg="$GANTRY_FAKE_VOLUME_MOUNT/${arg#/data/}" ;;
-    esac
-    set -- "$@" "$arg"
-    shift
-  done
-  exec "$@"
-fi
-exit 0
-'''
 
 
 def _start_env(tmp_path, **extra):
@@ -86,6 +34,7 @@ def _start_env(tmp_path, **extra):
     env["GANTRY_RUNNER_TOKEN"] = "r" * 32
     env["GANTRY_APPLY_TOKEN"] = "a" * 32
     env.pop("GANTRY_INTERNAL_TOKEN", None)
+    env.pop("GANTRY_SKIP_ISOLATION_GATE", None)
     env.pop("GANTRY_SKIP_FW_GATE", None)
     fake_docker = tmp_path / "docker"
     fake_docker.write_text(FAKE_DOCKER)
@@ -127,7 +76,7 @@ def _details(db):
 
 class TestSkipAuditVolumeR71:
     def test_skip_writes_start_log_and_volume_audit_not_host_db(self, tmp_path):
-        env, volume, log_path = _start_env(tmp_path, GANTRY_SKIP_FW_GATE="1")
+        env, volume, log_path = _start_env(tmp_path, GANTRY_SKIP_ISOLATION_GATE="1")
         host_db = REPO_ROOT / "data" / "gantry.db"
         host_before = host_db.read_bytes() if host_db.exists() else None
         proc = subprocess.run(
@@ -139,7 +88,7 @@ class TestSkipAuditVolumeR71:
         )
         assert proc.returncode == 0, proc.stdout + proc.stderr
         log_text = log_path.read_text(encoding="utf-8")
-        assert "GANTRY_SKIP_FW_GATE" in log_text
+        assert "GANTRY_SKIP_ISOLATION_GATE" in log_text
         assert "WARNING" in log_text or "skip" in log_text.lower()
         volume_db = volume / "gantry.db"
         assert volume_db.is_file(), "skip audit must land in the gantry-data volume DB"
@@ -155,7 +104,7 @@ class TestSkipAuditVolumeR71:
     def test_skip_audit_write_failure_refuses_start(self, tmp_path):
         env, _, _ = _start_env(
             tmp_path,
-            GANTRY_SKIP_FW_GATE="1",
+            GANTRY_SKIP_ISOLATION_GATE="1",
             GANTRY_FAKE_VOLUME_FAIL="1",
         )
         proc = subprocess.run(
@@ -298,26 +247,14 @@ class TestComposeOverlayLookoutR71:
         assert "LTM" in local or "LTM" in egress
 
 
-class TestTimeoutCapR73:
-    def test_timeout_above_max_falls_back_or_fails_closed(self, tmp_path):
+class TestIsolationGateReplacesFirewallTimeout:
+    def test_firewall_timeout_helpers_are_gone(self):
         from scripts import gantry_start as gs
 
-        os.environ["GANTRY_FW_GATE_TIMEOUT_SECONDS"] = "9999"
-        try:
-            value = gs._fw_gate_timeout_seconds()
-        finally:
-            os.environ.pop("GANTRY_FW_GATE_TIMEOUT_SECONDS", None)
-        assert value == gs.DEFAULT_FW_GATE_TIMEOUT_SECONDS or value <= 300
-        assert value <= 300
-
-    def test_invalid_timeout_falls_back(self):
-        from scripts import gantry_start as gs
-
-        os.environ["GANTRY_FW_GATE_TIMEOUT_SECONDS"] = "nope"
-        try:
-            assert gs._fw_gate_timeout_seconds() == gs.DEFAULT_FW_GATE_TIMEOUT_SECONDS
-        finally:
-            os.environ.pop("GANTRY_FW_GATE_TIMEOUT_SECONDS", None)
+        assert not hasattr(gs, "_fw_gate_timeout_seconds")
+        source = (REPO_ROOT / "scripts" / "gantry_start.py").read_text()
+        assert "GANTRY_FW_GATE_TIMEOUT_SECONDS" not in source
+        assert "colima_vm_firewall_gate" not in source
 
 
 class TestWikiHistoricalBanner:

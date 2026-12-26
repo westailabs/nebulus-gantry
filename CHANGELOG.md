@@ -18,6 +18,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
+- Replaced the Colima VM firewall start gate with a Docker-network isolation
+  gate (`scripts/isolation_gate.py`). Start refuses unless `gantry-internal` is
+  internal, work containers attach only to that network, LTM containers and
+  networks stay separate, extra_hosts / host-gateway are absent, work
+  containers are unprivileged without docker.sock, and a live probe cannot
+  reach LTM, the host gateway, Colima's host address, or a public IP.
+  `GANTRY_SKIP_ISOLATION_GATE=1` remains an audited opt-out.
+  The gate reads compose with `docker compose config --format json` (no
+  PyYAML), fails closed on `docker ps` errors or an empty container list,
+  re-checks after `compose up`, and requires `GANTRY_GATE_OK` so plain
+  `docker compose up` cannot skip the gate. Check 6 is supporting evidence.
+
+
 - Phase 1A carry-overs: MCP read-path checks decode percent-encoding (nested), normalize backslashes/NFKC and cover more path-like arg names; gated dispatch ignores the client `trust_level` (server-set `standard`); a failed trailing `chat.dispatch` audit now sends an SSE `error` (`audit_failed`) instead of passing silently; frozen dispatch steps are type- and reference-validated (unique ids, existing dependencies, no cycles); previews default to a 900 s TTL (`GANTRY_PREVIEW_TTL_SECONDS`); CLI `--deny-tool`/`--json-schema` allow internal spaces while flag names with surrounding whitespace are rejected; admin log streams gain `GANTRY_DOCKER_LOG_MAX_BYTES`, hard upper bounds and secret redaction. See `docs/phase-0-gates.md`.
 - Admin service restart and log routes (and the services list) are limited to Gantry's own containers: an exact-name allowlist or a Docker Compose project label, deny by default with `403`. `shared-*` containers (the shared LTM) are always denied. See `docs/admin-docker-access.md`.
 - The Docker connection is now explicit (`GANTRY_DOCKER_HOST` only, `unix://` only) and no longer falls back to `DOCKER_HOST` or the Docker CLI context. If it is unset, Docker management is disabled with a clear error; leaving it unset keeps the admin buttons off.

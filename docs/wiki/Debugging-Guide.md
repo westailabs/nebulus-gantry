@@ -1,4 +1,4 @@
-> **Historical.** Start Phase 1A via `./scripts/gantry-start` (firewall gate), not `docker compose up`.
+> **Historical.** Start Phase 1A via `./scripts/gantry-start` (isolation gate), not `docker compose up`.
 
 # Debugging Guide
 

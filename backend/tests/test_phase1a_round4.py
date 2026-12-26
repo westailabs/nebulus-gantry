@@ -96,7 +96,8 @@ class TestNetworkP202:
         local = (REPO_ROOT / "docs" / "local-testing.md").read_text()
         assert "NOT" in local.upper() or "not internal" in local.lower()
         assert "host.docker.internal" in local
-        assert "packet filter" in local.lower() or "DOCKER-USER" in local
+        assert "isolation" in local.lower()
+        assert "gantry-internal" in local
 
 
 class TestPathGuardR32:

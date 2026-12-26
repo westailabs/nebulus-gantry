@@ -12,12 +12,12 @@ case $COMMAND in
     echo "Usage: bin/gantry [command]"
     echo ""
     echo "Available Commands:"
-    echo "  start       Start Gantry via scripts/gantry_start.py (firewall gate); add --ollama for bundled Ollama"
+    echo "  start       Start Gantry via scripts/gantry_start.py (isolation gate); add --ollama for bundled Ollama"
     echo "  stop        Stop Gantry stack (docker compose down)"
     echo "  test        Run backend unit tests (pytest)"
     echo "  test-frontend  Run frontend unit tests (vitest)"
     echo "  rebuild     Rebuild and restart containers (detached)"
-    echo "  restart     Restart containers"
+    echo "  restart     Restart via scripts/gantry_start.py (isolation gate)"
     echo "  logs        View container logs"
     echo "  status      Check container status"
     echo "  validate    Run pre-commit hooks on all files"
@@ -27,7 +27,7 @@ case $COMMAND in
 
   status)
     echo "--- Gantry Container Status ---"
-    docker compose ps
+    GANTRY_GATE_OK=1 docker compose ps
     echo "-----------------------------"
     exit 0
     ;;
@@ -43,7 +43,7 @@ case $COMMAND in
 
   stop)
     echo "Stopping Gantry..."
-    docker compose down
+    GANTRY_GATE_OK=1 docker compose down
     ;;
 
   test)
@@ -71,12 +71,12 @@ case $COMMAND in
     ;;
 
   logs)
-    docker compose logs -f
+    GANTRY_GATE_OK=1 docker compose logs -f
     ;;
 
   restart)
-    echo "Restarting containers..."
-    docker compose restart
+    echo "Restarting containers via scripts/gantry_start.py (isolation gate)..."
+    python3 "$BIN_DIR/../scripts/gantry_start.py" --restart --detach
     ;;
 
   validate)
