@@ -39,6 +39,11 @@ def _passing_network() -> dict:
     return {
         "Name": "gantry-internal",
         "Internal": True,
+        "EnableIPv6": False,
+        "Options": {
+            "com.docker.network.bridge.name": "br-gantry-int",
+            "com.docker.network.bridge.gateway_mode_ipv4": "isolated",
+        },
         "IPAM": {"Config": [{"Subnet": "172.31.0.0/24", "Gateway": "172.31.0.1"}]},
         "Containers": {
             "aaa": {"Name": "nebulus-gantry-gantry-api-1"},
@@ -90,6 +95,21 @@ def _web_inspect() -> dict:
     }
 
 
+_LTM_NETWORK_FIXTURES = {
+    "neo4j-shared_default": {
+        "Name": "neo4j-shared_default",
+        "Containers": {"n": {"Name": "shared-neo4j", "IPv4Address": "172.23.0.2/16"}},
+    },
+    "shared-rag_default": {
+        "Name": "shared-rag_default",
+        "Containers": {
+            "r": {"Name": "shared-rag-api", "IPv4Address": "172.20.0.3/16"},
+            "d": {"Name": "shared-rag-db", "IPv4Address": "172.20.0.2/16"},
+        },
+    },
+}
+
+
 class FakeDocker:
     """Stubbed docker inspect / probe surface for unit tests."""
 
@@ -115,6 +135,8 @@ class FakeDocker:
         self.probe_calls: list[tuple[str, list[tuple[str, int]]]] = []
 
     def inspect_network(self, name: str):
+        if name in _LTM_NETWORK_FIXTURES:
+            return _LTM_NETWORK_FIXTURES[name]
         if self.network_missing or name != "gantry-internal":
             return None
         return self.network
@@ -137,14 +159,13 @@ class FakeDocker:
         self.probe_calls.append((network, list(targets)))
         results = []
         for host, port in targets:
-            results.append(
-                {
-                    "host": host,
-                    "port": port,
-                    "reachable": (host, port) in self.probe_reachable
-                    or host in self.probe_reachable,
-                }
-            )
+            if (host, port) in self.probe_reachable or host in self.probe_reachable:
+                status = "open"
+            elif host in {"shared-neo4j", "shared-rag", "host.lima.internal"}:
+                status = "dns_again"
+            else:
+                status = "unreachable"
+            results.append({"host": host, "port": port, "status": status})
         return results
 
 
@@ -513,13 +534,16 @@ class TestCheck6LiveProbe:
         from scripts.isolation_gate import evaluate_probe_results
 
         results = [
-            {"host": "shared-neo4j", "port": 7687, "reachable": False},
+            {"host": "shared-neo4j", "port": 7687, "status": "dns_again"},
             {"host": "1.1.1.1", "port": 443, "reachable": False},
+            {"host": "172.31.0.1", "port": 22, "status": "refused"},
         ]
-        assert evaluate_probe_results(results) == []
+        assert evaluate_probe_results(
+            results, gateway_ip="172.31.0.1", gateway_isolated=True
+        ) == []
 
-    def test_probe_script_dns_failure_fails_closed(self):
-        from scripts.isolation_gate import PROBE_PY
+    def test_probe_script_reports_dns_result_and_exits_zero(self):
+        from scripts.isolation_gate import PROBE_PY, parse_probe_output
 
         proc = subprocess.run(
             [sys.executable, "-c", PROBE_PY, "no-such-host.invalid:9"],
@@ -527,7 +551,12 @@ class TestCheck6LiveProbe:
             text=True,
             timeout=10,
         )
-        assert proc.returncode != 0
+        assert proc.returncode == 0, proc.stdout + proc.stderr
+        results, failures = parse_probe_output(
+            proc.stdout, [("no-such-host.invalid", 9)]
+        )
+        assert failures == []
+        assert results[0]["status"] in {"nxdomain", "dns_error"}
 
     def test_probe_script_timeout_counts_as_isolated(self):
         from scripts.isolation_gate import PROBE_PY
@@ -967,3 +996,367 @@ class TestEntryPoints:
         assert "./scripts/gantry-start --detach" in local
         assert "docker compose up --build -d" not in local
         assert "supporting evidence" in local.lower()
+
+
+def _eval(
+    results, gateway="172.31.0.1", ltm=("172.23.0.2", "172.20.0.3"), isolated=False
+):
+    from scripts.isolation_gate import evaluate_probe_results
+
+    return evaluate_probe_results(
+        results,
+        gateway_ip=gateway,
+        ltm_ips=set(ltm),
+        gateway_isolated=isolated,
+    )
+
+
+class TestCheck6PerTargetScoring:
+    def test_open_connection_fails(self):
+        failures = _eval([{"host": "1.1.1.1", "port": 443, "status": "open"}])
+        assert any("connected to 1.1.1.1:443" in f for f in failures)
+
+    def test_unreachable_and_timeout_are_isolated(self):
+        assert _eval(
+            [
+                {"host": "1.1.1.1", "port": 443, "status": "unreachable"},
+                {"host": "192.168.5.2", "port": 8002, "status": "timeout"},
+                {"host": "172.31.0.1", "port": 22, "status": "unreachable"},
+            ]
+        ) == []
+
+    def test_refused_from_gateway_fails(self):
+        failures = _eval(
+            [{"host": "172.31.0.1", "port": 8002, "status": "refused"}]
+        )
+        assert any("refused" in f and "gateway" in f for f in failures)
+
+    def test_refused_from_ltm_container_ip_fails(self):
+        failures = _eval(
+            [{"host": "172.23.0.2", "port": 7687, "status": "refused"}]
+        )
+        assert any("refused" in f and "LTM" in f for f in failures)
+
+    def test_refused_elsewhere_fails(self):
+        failures = _eval(
+            [{"host": "192.168.5.2", "port": 22, "status": "refused"}]
+        )
+        assert failures
+
+    def test_nxdomain_is_isolated_for_the_name_only(self):
+        assert _eval(
+            [
+                {"host": "shared-neo4j", "port": 7687, "status": "nxdomain"},
+                {"host": "172.31.0.1", "port": 22, "status": "refused"},
+            ],
+            isolated=True,
+        ) == []
+
+    def test_other_dns_errors_fail_closed(self):
+        failures = _eval(
+            [{"host": "shared-rag", "port": 8002, "status": "dns_error"}]
+        )
+        assert any("DNS error" in f for f in failures)
+
+    def test_unknown_status_fails_closed(self):
+        assert _eval([{"host": "x", "port": 1, "status": "weird"}])
+
+    def test_gateway_targets_include_ssh_and_docker_api_ports(self):
+        from scripts.isolation_gate import probe_targets
+
+        pairs = set(probe_targets("172.31.0.1"))
+        for port in (22, 2375, 2376):
+            assert ("172.31.0.1", port) in pairs
+
+    def test_ltm_container_ips_are_probed(self):
+        from scripts.isolation_gate import ltm_ips_from_networks, probe_targets
+
+        ips, failures = ltm_ips_from_networks(FakeDocker())
+        assert failures == []
+        assert ips["shared-neo4j"] == ["172.23.0.2"]
+        assert ips["shared-rag"] == ["172.20.0.2", "172.20.0.3"]
+        pairs = set(probe_targets("172.31.0.1", ips))
+        assert ("172.23.0.2", 7687) in pairs
+        assert ("172.23.0.2", 7474) in pairs
+        assert ("172.20.0.3", 8002) in pairs
+        assert ("172.20.0.2", 8002) in pairs
+
+    def test_missing_ltm_ips_fail_closed(self):
+        from scripts.isolation_gate import run_isolation_checks
+
+        docker = FakeDocker()
+        saved = dict(_LTM_NETWORK_FIXTURES)
+        try:
+            _LTM_NETWORK_FIXTURES.clear()
+            failures = run_isolation_checks(
+                compose=_passing_compose(), docker=docker
+            )
+        finally:
+            _LTM_NETWORK_FIXTURES.update(saved)
+        assert any("no container IP" in f for f in failures)
+
+    def test_unreachable_ltm_ip_passes_gate(self):
+        from scripts.isolation_gate import run_isolation_checks
+
+        docker = FakeDocker()
+        assert run_isolation_checks(
+            compose=_passing_compose(), docker=docker
+        ) == []
+        targets = docker.probe_calls[0][1]
+        assert ("172.23.0.2", 7687) in targets
+
+    def test_parse_requires_one_result_per_target(self):
+        from scripts.isolation_gate import parse_probe_output
+
+        results, failures = parse_probe_output(
+            "RESULT 1.1.1.1:443 unreachable\n",
+            [("1.1.1.1", 443), ("172.31.0.1", 22)],
+        )
+        assert results == [
+            {"host": "1.1.1.1", "port": 443, "status": "unreachable"}
+        ]
+        assert any("no result for 172.31.0.1:22" in f for f in failures)
+
+    def test_probe_crash_fails_closed(self):
+        from scripts.isolation_gate import DockerCLI, IsolationGateError
+
+        cli = DockerCLI.__new__(DockerCLI)
+
+        class Proc:
+            returncode = 1
+            stdout = ""
+            stderr = "boom"
+
+        cli._run = lambda args, timeout=0: Proc()
+        try:
+            cli.probe("gantry-internal", [("1.1.1.1", 443)])
+        except IsolationGateError as exc:
+            assert "crashed" in str(exc)
+        else:
+            raise AssertionError("crash must raise")
+
+    def test_probe_exit_zero_scores_each_target(self):
+        from scripts.isolation_gate import DockerCLI
+
+        cli = DockerCLI.__new__(DockerCLI)
+
+        class Proc:
+            returncode = 0
+            stdout = (
+                "RESULT shared-neo4j:7687 dns_error\n"
+                "RESULT 172.31.0.1:22 refused\n"
+                "RESULT 1.1.1.1:443 unreachable\n"
+            )
+            stderr = ""
+
+        cli._run = lambda args, timeout=0: Proc()
+        results = cli.probe(
+            "gantry-internal",
+            [("shared-neo4j", 7687), ("172.31.0.1", 22), ("1.1.1.1", 443)],
+        )
+        statuses = {r["host"]: r["status"] for r in results}
+        assert statuses == {
+            "shared-neo4j": "dns_error",
+            "172.31.0.1": "refused",
+            "1.1.1.1": "unreachable",
+        }
+        failures = _eval(results)
+        assert len(failures) == 2
+
+    def test_probe_script_classifies_refused_and_unreachable(self):
+        import socket
+
+        from scripts.isolation_gate import PROBE_PY
+
+        srv = socket.socket()
+        srv.bind(("127.0.0.1", 0))
+        port = srv.getsockname()[1]
+        srv.close()  # nothing listens now: refused
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                PROBE_PY,
+                f"127.0.0.1:{port}",
+                "192.0.2.1:9",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        assert proc.returncode == 0, proc.stdout + proc.stderr
+        lines = dict(
+            (parts[1], parts[2])
+            for parts in (line.split() for line in proc.stdout.splitlines())
+        )
+        assert lines[f"127.0.0.1:{port}"] == "refused"
+        assert lines["192.0.2.1:9"] in {"unreachable", "timeout"}
+
+
+def test_compose_sets_internal_gateway_mode_isolated():
+    import yaml
+
+    root = Path(__file__).resolve().parents[2]
+    data = yaml.safe_load((root / "docker-compose.yml").read_text())
+    opts = data["networks"]["gantry-internal"]["driver_opts"]
+    assert opts["com.docker.network.bridge.gateway_mode_ipv4"] == "isolated"
+
+
+_CANARY = {"host": "172.31.0.1", "port": 22, "status": "refused"}
+
+
+class TestLookoutGatewayRules:
+    def _net(self, **changes):
+        net = _passing_network()
+        net.update(changes)
+        return net
+
+    def test_missing_isolated_option_fails(self):
+        from scripts.isolation_gate import run_isolation_checks
+
+        net = self._net(Options={"com.docker.network.bridge.name": "br-gantry-int"})
+        failures = run_isolation_checks(
+            compose=_passing_compose(), docker=FakeDocker(network=net)
+        )
+        assert any("gateway_mode_ipv4" in f for f in failures)
+
+    def test_non_isolated_gateway_mode_fails(self):
+        from scripts.isolation_gate import run_isolation_checks
+
+        net = self._net(
+            Options={"com.docker.network.bridge.gateway_mode_ipv4": "nat"}
+        )
+        failures = run_isolation_checks(
+            compose=_passing_compose(), docker=FakeDocker(network=net)
+        )
+        assert any("gateway_mode_ipv4" in f for f in failures)
+
+    def test_internal_false_fails_even_with_isolated_option(self):
+        from scripts.isolation_gate import check_gateway_mode_isolated
+
+        assert check_gateway_mode_isolated(self._net(Internal=False))
+
+    def test_ipv6_enabled_requires_isolated_ipv6_mode(self):
+        from scripts.isolation_gate import check_gateway_mode_isolated
+
+        assert check_gateway_mode_isolated(self._net(EnableIPv6=True))
+        net = self._net(EnableIPv6=True)
+        net["Options"]["com.docker.network.bridge.gateway_mode_ipv6"] = "isolated"
+        assert check_gateway_mode_isolated(net) == []
+
+    def test_isolated_network_passes(self):
+        from scripts.isolation_gate import check_gateway_mode_isolated
+
+        assert check_gateway_mode_isolated(_passing_network()) == []
+
+    def test_gateway_refused_isolated_only_with_isolated_mode(self):
+        refused = [dict(_CANARY), {"host": "172.31.0.1", "port": 8002, "status": "refused"}]
+        assert _eval(refused, isolated=True) == []
+        assert _eval(refused, isolated=False)
+
+    def test_gateway_port_22_open_fails(self):
+        failures = _eval(
+            [{"host": "172.31.0.1", "port": 22, "status": "open"}],
+            isolated=True,
+        )
+        assert any("connected" in f and "22" in f for f in failures)
+
+    def test_any_open_gateway_port_fails(self):
+        failures = _eval(
+            [dict(_CANARY), {"host": "172.31.0.1", "port": 2375, "status": "open"}],
+            isolated=True,
+        )
+        assert failures
+
+    def test_missing_gateway_canary_fails(self):
+        failures = _eval(
+            [{"host": "172.31.0.1", "port": 8002, "status": "refused"}],
+            isolated=True,
+        )
+        assert any("canary" in f for f in failures)
+
+    def test_ltm_ip_reachable_fails(self):
+        for status in ("open", "refused"):
+            failures = _eval(
+                [dict(_CANARY), {"host": "172.23.0.2", "port": 7687, "status": status}],
+                isolated=True,
+            )
+            assert failures, status
+
+    def test_colima_host_and_public_ip_must_be_unreachable(self):
+        for host in ("192.168.5.2", "1.1.1.1"):
+            assert _eval(
+                [dict(_CANARY), {"host": host, "port": 443, "status": "refused"}],
+                isolated=True,
+            ), host
+            assert _eval(
+                [dict(_CANARY), {"host": host, "port": 443, "status": "timeout"}],
+                isolated=True,
+            ) == [], host
+
+    def test_name_that_resolves_fails(self):
+        for status in ("open", "refused", "unreachable", "timeout"):
+            failures = _eval(
+                [dict(_CANARY), {"host": "shared-rag", "port": 8002, "status": status}],
+                isolated=True,
+            )
+            assert any("name resolved" in f for f in failures), status
+
+    def test_eai_again_with_ip_probes_passing_is_isolated(self):
+        assert _eval(
+            [
+                dict(_CANARY),
+                {"host": "shared-neo4j", "port": 7687, "status": "dns_again"},
+                {"host": "host.lima.internal", "port": 8002, "status": "dns_again"},
+                {"host": "172.23.0.2", "port": 7687, "status": "unreachable"},
+                {"host": "192.168.5.2", "port": 8002, "status": "unreachable"},
+                {"host": "1.1.1.1", "port": 443, "status": "unreachable"},
+            ],
+            isolated=True,
+        ) == []
+
+    def test_eai_again_fails_when_an_ip_probe_fails(self):
+        failures = _eval(
+            [
+                dict(_CANARY),
+                {"host": "shared-neo4j", "port": 7687, "status": "dns_again"},
+                {"host": "172.20.0.3", "port": 8002, "status": "open"},
+            ],
+            isolated=True,
+        )
+        assert any("IP probe failed" in f for f in failures)
+
+    def test_probe_reports_eai_again_separately(self):
+        from scripts.isolation_gate import PROBE_PY
+
+        script = (
+            "import socket\n"
+            "def fake(*a, **k):\n"
+            "    raise socket.gaierror(socket.EAI_AGAIN, 'temporary failure')\n"
+            "socket.getaddrinfo = fake\n"
+            "socket.socket.connect = lambda self, addr: fake()\n"
+        )
+        proc = subprocess.run(
+            [sys.executable, "-c", script + PROBE_PY, "shared-neo4j:7687"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        assert proc.returncode == 0, proc.stderr
+        assert proc.stdout.strip() == "RESULT shared-neo4j:7687 dns_again"
+
+
+def test_compose_internal_ipam_pins_gateway_inside_subnet():
+    import ipaddress
+
+    import yaml
+
+    root = Path(__file__).resolve().parents[2]
+    data = yaml.safe_load((root / "docker-compose.yml").read_text())
+    config = data["networks"]["gantry-internal"]["ipam"]["config"]
+    assert len(config) == 1
+    entry = config[0]
+    assert entry.get("subnet"), "gantry-internal IPAM needs a subnet"
+    assert entry.get("gateway"), "gantry-internal IPAM needs an explicit gateway"
+    subnet = ipaddress.ip_network(entry["subnet"], strict=False)
+    assert ipaddress.ip_address(entry["gateway"]) in subnet
