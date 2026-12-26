@@ -261,6 +261,9 @@ networks:
     name: gantry-internal
     driver_opts:
       com.docker.network.bridge.name: br-gantry-int
+      # Isolated gateway mode (Docker Engine 28+): the bridge gateway does not
+      # forward to or expose host services to containers on this network.
+      com.docker.network.bridge.gateway_mode_ipv4: isolated
     ipam:
       config:
         - subnet: 172.31.0.0/24
