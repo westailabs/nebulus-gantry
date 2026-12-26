@@ -1344,3 +1344,19 @@ class TestLookoutGatewayRules:
         )
         assert proc.returncode == 0, proc.stderr
         assert proc.stdout.strip() == "RESULT shared-neo4j:7687 dns_again"
+
+
+def test_compose_internal_ipam_pins_gateway_inside_subnet():
+    import ipaddress
+
+    import yaml
+
+    root = Path(__file__).resolve().parents[2]
+    data = yaml.safe_load((root / "docker-compose.yml").read_text())
+    config = data["networks"]["gantry-internal"]["ipam"]["config"]
+    assert len(config) == 1
+    entry = config[0]
+    assert entry.get("subnet"), "gantry-internal IPAM needs a subnet"
+    assert entry.get("gateway"), "gantry-internal IPAM needs an explicit gateway"
+    subnet = ipaddress.ip_network(entry["subnet"], strict=False)
+    assert ipaddress.ip_address(entry["gateway"]) in subnet

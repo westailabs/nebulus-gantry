@@ -267,6 +267,10 @@ networks:
     ipam:
       config:
         - subnet: 172.31.0.0/24
+          # With isolated gateway mode, Docker leaves the gateway out of
+          # `docker network inspect` unless it is set explicitly, and the
+          # isolation gate needs the gateway IP for its check 6 probe.
+          gateway: 172.31.0.1
   gantry-edge:
     # NOT internal: published web UI only (gantry-web). Work containers stay
     # on gantry-internal. On Colima/lima, host.docker.internal reaches Mac
