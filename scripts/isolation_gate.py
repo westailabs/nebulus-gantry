@@ -31,7 +31,11 @@ COLIMA_HOST_NAME = "host.lima.internal"
 COLIMA_HOST_IP = "192.168.5.2"
 PROBE_IMAGE = "nebulus-gantry-backend:local"
 PROBE_HOST_PORTS = (7474, 7687, 8000, 8002, 8003, 3001, 4000)
-GATEWAY_EXTRA_PORTS = (22, 2375, 2376)
+GATEWAY_CANARY_PORT = 22
+GATEWAY_EXTRA_PORTS = (GATEWAY_CANARY_PORT, 2375, 2376)
+GATEWAY_MODE_KEY = "com.docker.network.bridge.gateway_mode_ipv4"
+GATEWAY_MODE_V6_KEY = "com.docker.network.bridge.gateway_mode_ipv6"
+NAME_TARGETS = frozenset({"shared-neo4j", "shared-rag", COLIMA_HOST_NAME})
 LTM_IP_PORTS = {
     "shared-neo4j": (7474, 7687),
     "shared-rag": (8002,),
@@ -41,7 +45,16 @@ LTM_NETWORK_CONTAINERS = {
     "shared-rag_default": "shared-rag",
 }
 PROBE_STATUSES = frozenset(
-    {"open", "refused", "unreachable", "timeout", "nxdomain", "dns_error", "error"}
+    {
+        "open",
+        "refused",
+        "unreachable",
+        "timeout",
+        "nxdomain",
+        "dns_again",
+        "dns_error",
+        "error",
+    }
 )
 DOCKER_TIMEOUT_SECONDS = 30
 COMPOSE_TIMEOUT_SECONDS = 300
@@ -67,9 +80,12 @@ def outcome(host, port):
     except socket.timeout:
         return "timeout"
     except socket.gaierror as exc:
-        # Only NXDOMAIN (EAI_NONAME) is isolated, and only for that name.
+        # NXDOMAIN (EAI_NONAME) and temporary failure (EAI_AGAIN) are
+        # reported separately; the gate decides whether they are isolated.
         if exc.errno == socket.EAI_NONAME:
             return "nxdomain"
+        if exc.errno == getattr(socket, "EAI_AGAIN", -3):
+            return "dns_again"
         return "dns_error"
     except ConnectionRefusedError:
         return "refused"
@@ -245,6 +261,37 @@ def check_compose_static(compose: dict) -> list[str]:
         failures.extend(_check_compose_hardening(name, spec))
         failures.extend(_check_compose_networks(name, spec))
     return failures
+
+
+def check_gateway_mode_isolated(network: dict | None) -> list[str]:
+    """Require live gantry-internal to be internal with isolated gateway mode."""
+    if not network:
+        return [f"check1: docker network inspect {WORK_NETWORK} failed"]
+    failures: list[str] = []
+    if network.get("Internal") is not True:
+        failures.append(
+            f"check1: docker network inspect {WORK_NETWORK} shows Internal="
+            f"{network.get('Internal')!r}, expected true"
+        )
+    options = network.get("Options") or {}
+    mode = options.get(GATEWAY_MODE_KEY)
+    if mode != "isolated":
+        failures.append(
+            f"check1: {WORK_NETWORK} option {GATEWAY_MODE_KEY}="
+            f"{mode!r}, expected 'isolated'"
+        )
+    if network.get("EnableIPv6") is True:
+        mode6 = options.get(GATEWAY_MODE_V6_KEY)
+        if mode6 != "isolated":
+            failures.append(
+                f"check1: {WORK_NETWORK} has IPv6 enabled and "
+                f"{GATEWAY_MODE_V6_KEY}={mode6!r}, expected 'isolated'"
+            )
+    return failures
+
+
+def gateway_mode_is_isolated(network: dict | None) -> bool:
+    return bool(network) and not check_gateway_mode_isolated(network)
 
 
 def check_network_internal(network: dict | None) -> list[str]:
@@ -485,43 +532,107 @@ def parse_probe_output(
     return results, failures
 
 
+def _status_of(item: dict) -> Any:
+    if "status" in item:
+        return item.get("status")
+    # Legacy stub shape used by unit-test fakes.
+    return "open" if item.get("reachable") else "unreachable"
+
+
+def _score_gateway(status: Any, where: str, isolated: bool) -> str | None:
+    if status in {"unreachable", "timeout"}:
+        return None
+    if status == "refused":
+        if isolated:
+            return None
+        return (
+            f"check6: connection refused from {where} without "
+            "isolated gateway mode"
+        )
+    if status == "open":
+        return f"check6: probe connected to {where}"
+    return f"check6: probe result {status!r} for {where}"
+
+
+def _score_strict_ip(status: Any, where: str) -> str | None:
+    """LTM container IPs, the Colima host IP and the public IP."""
+    if status in {"unreachable", "timeout"}:
+        return None
+    if status == "open":
+        return f"check6: probe connected to {where}"
+    if status == "refused":
+        return f"check6: connection refused from {where}"
+    return f"check6: probe result {status!r} for {where}"
+
+
+def _score_name(status: Any, where: str, ip_probes_ok: bool) -> str | None:
+    if status in {"nxdomain", "dns_again"}:
+        if ip_probes_ok:
+            return None
+        return f"check6: {status} for {where} but an IP probe failed"
+    if status in {"open", "refused", "unreachable", "timeout"}:
+        return f"check6: name resolved for {where} ({status})"
+    if status == "dns_error":
+        return f"check6: DNS error other than NXDOMAIN or EAI_AGAIN for {where}"
+    return f"check6: probe result {status!r} for {where}"
+
+
 def evaluate_probe_results(
     results: list[dict],
     *,
     gateway_ip: str | None = None,
     ltm_ips: set[str] | None = None,
+    gateway_isolated: bool = False,
 ) -> list[str]:
     """Score each target on its own result.
 
-    open: fail. unreachable / timeout: isolated. refused: fail (gateway and
-    LTM container IPs included). nxdomain: isolated for that name only.
-    dns_error or anything else: fail closed.
+    Gateway: open fails. unreachable / timeout isolated. refused is isolated
+    only when the live network is internal with gateway mode isolated.
+    Port 22 on the gateway is a required canary and must not be open.
+    LTM container IPs, 192.168.5.2 and 1.1.1.1: must be unreachable or
+    time out. Names (LTM names, host.lima.internal): NXDOMAIN or EAI_AGAIN
+    is isolated only when every IP probe above passed; a name that resolves
+    fails. Anything else fails closed.
     """
     ltm_ips = ltm_ips or set()
+    strict_ips = set(ltm_ips) | {COLIMA_HOST_IP, PUBLIC_PROBE[0]}
     failures: list[str] = []
+    ip_failures: list[str] = []
+    name_results: list[tuple[str, Any]] = []
+    saw_canary = False
+
     for item in results:
         host = str(item.get("host"))
         port = item.get("port")
-        if "status" in item:
-            status = item.get("status")
-        else:
-            # Legacy stub shape used by unit-test fakes.
-            status = "open" if item.get("reachable") else "unreachable"
+        status = _status_of(item)
         where = f"{host}:{port}"
-        if host == gateway_ip:
-            where += " (gateway)"
-        elif host in ltm_ips:
-            where += " (LTM container IP)"
-        if status in {"unreachable", "timeout", "nxdomain"}:
-            continue
-        if status == "open":
-            failures.append(f"check6: probe connected to {where}")
-        elif status == "refused":
-            failures.append(f"check6: connection refused from {where}")
-        elif status == "dns_error":
-            failures.append(f"check6: DNS error other than NXDOMAIN for {where}")
-        else:
+        if host in NAME_TARGETS:
+            name_results.append((where, status))
+        elif host == gateway_ip:
+            saw_canary = saw_canary or port == GATEWAY_CANARY_PORT
+            failure = _score_gateway(
+                status, f"{where} (gateway)", gateway_isolated
+            )
+            if failure:
+                failures.append(failure)
+        elif host in strict_ips:
+            label = " (LTM container IP)" if host in ltm_ips else ""
+            failure = _score_strict_ip(status, where + label)
+            if failure:
+                ip_failures.append(failure)
+        elif status not in {"unreachable", "timeout"}:
             failures.append(f"check6: probe result {status!r} for {where}")
+
+    failures.extend(ip_failures)
+    if gateway_ip and not saw_canary:
+        failures.append(
+            f"check6: gateway canary {gateway_ip}:{GATEWAY_CANARY_PORT} "
+            "was not probed"
+        )
+    for where, status in name_results:
+        failure = _score_name(status, where, not ip_failures)
+        if failure:
+            failures.append(failure)
     return failures
 
 
@@ -607,7 +718,10 @@ def _run_probe_check(
         return ip_failures + [f"check6: probe failed: {exc}"]
     flat = {ip for ips in ltm_ips.values() for ip in ips}
     return ip_failures + evaluate_probe_results(
-        results, gateway_ip=gateway, ltm_ips=flat
+        results,
+        gateway_ip=gateway,
+        ltm_ips=flat,
+        gateway_isolated=gateway_mode_is_isolated(network),
     )
 
 
@@ -623,6 +737,7 @@ def run_isolation_checks(
     except Exception as exc:
         return _unique(failures + [f"check1: network inspect failed: {exc}"])
     failures.extend(check_network_internal(network))
+    failures.extend(check_gateway_mode_isolated(network))
     containers, list_failures = _list_containers_or_fail(
         docker, require_containers
     )

@@ -162,6 +162,15 @@ def main() -> int:
             payload = [{
                 "Name": "gantry-internal",
                 "Internal": internal,
+                "EnableIPv6": False,
+                "Options": (
+                    {}
+                    if os.environ.get("GANTRY_FAKE_GATEWAY_MODE") == "missing"
+                    else {
+                        "com.docker.network.bridge.gateway_mode_ipv4":
+                            os.environ.get("GANTRY_FAKE_GATEWAY_MODE", "isolated")
+                    }
+                ),
                 "IPAM": ipam,
                 "Containers": containers,
             }]
@@ -272,7 +281,13 @@ def main() -> int:
         targets = rest[rest.index("-c") + 2:] if "-c" in rest else []
         forced = os.environ.get("GANTRY_FAKE_PROBE_STATUS", "")
         for tok in targets:
-            status = "unreachable"
+            host = tok.rsplit(":", 1)[0]
+            # Names do not resolve on an isolated network (EAI_AGAIN).
+            status = (
+                "dns_again"
+                if host in {"shared-neo4j", "shared-rag", "host.lima.internal"}
+                else "unreachable"
+            )
             if reachable and tok == "shared-neo4j:7687":
                 status = "open"
             if forced and "=" in forced:
