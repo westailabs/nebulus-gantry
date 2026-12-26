@@ -17,7 +17,7 @@ Prerequisites: Docker and Docker Compose v2 (recommended), or Python 3.12+ and N
 bin/gantry start        # scripts/gantry_start.py (isolation gate, then compose up --build)
 bin/gantry stop         # docker compose down
 bin/gantry rebuild      # scripts/gantry_start.py --detach
-bin/gantry restart      # docker compose restart
+bin/gantry restart      # scripts/gantry_start.py --restart --detach (isolation gate)
 bin/gantry logs         # docker compose logs -f
 bin/gantry status       # docker compose ps
 

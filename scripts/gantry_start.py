@@ -9,7 +9,8 @@ Ensures a local ``workspaces/`` directory exists for operators who switch back
 to a bind mount override; the default compose uses the named volume
 ``gantry-workspaces`` instead (B2).
 
-Before ``compose up``, runs the network isolation gate (fail closed).
+Runs the network isolation gate after ``compose create`` and again after
+``compose up`` (fail closed; failure runs ``compose down``).
 ``GANTRY_SKIP_ISOLATION_GATE=1`` is an audited opt-out only.
 """
 from __future__ import annotations
@@ -45,9 +46,11 @@ from backend.services.token_pair import (  # noqa: E402
     validate_token_pair,
 )
 from scripts.isolation_gate import (  # noqa: E402
+    COMPOSE_TIMEOUT_SECONDS,
     DockerCLI,
     check_compose_static,
-    merge_compose_files,
+    compose_project_name,
+    load_compose_config,
     run_isolation_checks,
 )
 
@@ -207,11 +210,40 @@ def _append_log_line(path: Path, line: str) -> None:
         fh.write(line + "\n")
 
 
-def _compose_cmd(compose_files: list[Path], profiles: list[str]) -> list[str]:
-    cmd = ["docker", "compose", *_compose_file_args(compose_files)]
+GATE_OK_VALUE = "1"
+
+
+def _set_gate_ok() -> None:
+    os.environ["GANTRY_GATE_OK"] = GATE_OK_VALUE
+
+
+def _compose_cmd(
+    compose_files: list[Path],
+    profiles: list[str],
+    extra_args: list[str] | None = None,
+) -> list[str]:
+    cmd = ["docker", "compose"]
+    if extra_args:
+        cmd.extend(extra_args)
+    cmd.extend(_compose_file_args(compose_files))
     for profile in profiles:
         cmd.extend(["--profile", profile])
     return cmd
+
+
+def _compose_down(
+    compose_files: list[Path],
+    profiles: list[str],
+    extra_args: list[str] | None = None,
+) -> None:
+    try:
+        subprocess.call(
+            _compose_cmd(compose_files, profiles, extra_args) + ["down"],
+            cwd=str(REPO_ROOT),
+            timeout=COMPOSE_TIMEOUT_SECONDS,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        pass
 
 
 def _skip_isolation_gate(log_path: Path | None) -> int:
@@ -238,17 +270,42 @@ def _skip_isolation_gate(log_path: Path | None) -> int:
     return 0
 
 
-def _prepare_live_stack(compose_files: list[Path], profiles: list[str]) -> int:
+def _run_compose(
+    compose_files: list[Path],
+    profiles: list[str],
+    suffix: list[str],
+    extra_args: list[str] | None = None,
+) -> int:
+    cmd = _compose_cmd(compose_files, profiles, extra_args) + suffix
+    try:
+        rc = subprocess.call(
+            cmd, cwd=str(REPO_ROOT), timeout=COMPOSE_TIMEOUT_SECONDS
+        )
+    except subprocess.TimeoutExpired:
+        print(
+            f"error: {' '.join(cmd)} timed out; refusing to start (fail closed).",
+            file=sys.stderr,
+        )
+        return 2
+    if rc != 0:
+        print(
+            f"error: {' '.join(cmd)} exited {rc}; "
+            "refusing to start (fail closed).",
+            file=sys.stderr,
+        )
+        return rc if rc != 0 else 2
+    return 0
+
+
+def _prepare_live_stack(
+    compose_files: list[Path],
+    profiles: list[str],
+    extra_args: list[str] | None = None,
+) -> int:
     for suffix in (["build"], ["create"]):
-        cmd = _compose_cmd(compose_files, profiles) + suffix
-        rc = subprocess.call(cmd, cwd=str(REPO_ROOT))
+        rc = _run_compose(compose_files, profiles, suffix, extra_args)
         if rc != 0:
-            print(
-                f"error: {' '.join(cmd)} exited {rc}; "
-                "refusing to start (fail closed).",
-                file=sys.stderr,
-            )
-            return rc if rc != 0 else 2
+            return rc
     return 0
 
 
@@ -268,12 +325,16 @@ def _report_isolation_failures(
         print(f"  {item}", file=sys.stderr)
         if log_path is not None:
             _append_log_line(log_path, item)
-    if live:
-        subprocess.call(
-            _compose_cmd(compose_files, profiles) + ["down"],
-            cwd=str(REPO_ROOT),
-        )
     return 2
+
+
+def _live_failures(compose: dict) -> list[str]:
+    project = compose_project_name(compose)
+    return run_isolation_checks(
+        compose=compose,
+        docker=DockerCLI(REPO_ROOT, project),
+        require_containers=True,
+    )
 
 
 def _run_isolation_gate(
@@ -282,41 +343,60 @@ def _run_isolation_gate(
     log_path: Path | None = None,
     *,
     live: bool = True,
-) -> int:
+    extra_args: list[str] | None = None,
+    after_create: bool = True,
+) -> tuple[int, dict | None]:
     """Verify work containers are isolated from the host and the LTM.
 
     ``GANTRY_SKIP_ISOLATION_GATE=1`` (exact value) is an explicit opt-out.
     ``true`` / ``yes`` do not skip. Skip still writes a WARNING and audit row.
     """
+    _set_gate_ok()
     skip = os.environ.get("GANTRY_SKIP_ISOLATION_GATE") or ""
     if skip == "1":
-        return _skip_isolation_gate(log_path)
+        return _skip_isolation_gate(log_path), None
 
     try:
-        compose = merge_compose_files(compose_files)
+        compose = load_compose_config(
+            compose_files, profiles, REPO_ROOT, extra_args
+        )
     except Exception as exc:
         print(
-            f"error: failed to read compose files for isolation gate: {exc}; "
+            f"error: failed to read compose config for isolation gate: {exc}; "
             "refusing to start (fail closed).",
             file=sys.stderr,
         )
-        return 2
+        return 2, None
 
     if not live:
         failures = check_compose_static(compose)
-    else:
-        prep = _prepare_live_stack(compose_files, profiles)
+        if failures:
+            return (
+                _report_isolation_failures(
+                    failures, compose_files, profiles, log_path, False
+                ),
+                compose,
+            )
+        print("isolation_gate=pass")
+        return 0, compose
+
+    if after_create:
+        prep = _prepare_live_stack(compose_files, profiles, extra_args)
         if prep != 0:
-            return prep
-        failures = run_isolation_checks(
-            compose=compose, docker=DockerCLI(REPO_ROOT)
-        )
+            return prep, compose
+    try:
+        failures = _live_failures(compose)
+    except Exception as exc:
+        failures = [f"isolation gate error: {exc}"]
     if failures:
-        return _report_isolation_failures(
-            failures, compose_files, profiles, log_path, live
+        return (
+            _report_isolation_failures(
+                failures, compose_files, profiles, log_path, True
+            ),
+            compose,
         )
     print("isolation_gate=pass")
-    return 0
+    return 0, compose
 
 
 def _profiles(cli_profiles: list[str]) -> list[str]:
@@ -362,13 +442,25 @@ def _resolve_compose_files(cli_files: list[str]) -> list[Path]:
     return resolved
 
 
-def _inspect_compose(compose_files: list[Path] | None = None) -> dict:
+def _inspect_compose(
+    compose_files: list[Path] | None = None,
+    extra_args: list[str] | None = None,
+) -> dict:
     """Best-effort parse of mounts/ports from `docker compose config`."""
     files = compose_files or [COMPOSE_FILE]
-    cmd = ["docker", "compose", *_compose_file_args(files), "config"]
+    cmd = ["docker", "compose"]
+    if extra_args:
+        cmd.extend(extra_args)
+    cmd.extend(_compose_file_args(files))
+    cmd.append("config")
     try:
-        out = subprocess.check_output(cmd, cwd=str(REPO_ROOT), text=True)
-    except (OSError, subprocess.CalledProcessError) as exc:
+        out = subprocess.check_output(
+            cmd,
+            cwd=str(REPO_ROOT),
+            text=True,
+            timeout=COMPOSE_TIMEOUT_SECONDS,
+        )
+    except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
         return {"error": str(exc), "raw": ""}
     return {"error": None, "raw": out}
 
@@ -431,7 +523,7 @@ def _write_log(path: Path, lines: list[str]) -> None:
             fh.write(line + "\n")
 
 
-def main(argv: list[str] | None = None) -> int:
+def _parse_args(argv: list[str] | None):
     parser = argparse.ArgumentParser(description="Start Gantry Phase 1A stack")
     parser.add_argument(
         "--dry-run",
@@ -462,31 +554,135 @@ def main(argv: list[str] | None = None) -> int:
         default=[],
         help="Compose file to include (repeatable), e.g. docker-compose.egress.yml",
     )
-    args = parser.parse_args(argv)
+    parser.add_argument(
+        "-p",
+        "--project-name",
+        default="",
+        help="Compose project name",
+    )
+    parser.add_argument(
+        "--env-file",
+        action="append",
+        default=[],
+        help="Compose env file (repeatable)",
+    )
+    parser.add_argument(
+        "--restart",
+        action="store_true",
+        help="Re-check isolation, restart the stack, then re-check",
+    )
+    return parser.parse_args(argv)
 
-    compose_files = _resolve_compose_files(list(args.compose_file))
-    profiles = _profiles(list(args.profile))
+
+def _extra_compose_args(args) -> list[str]:
+    extra_args: list[str] = []
+    if args.project_name:
+        extra_args.extend(["-p", args.project_name])
+        os.environ["COMPOSE_PROJECT_NAME"] = args.project_name
+    for env_file in args.env_file:
+        extra_args.extend(["--env-file", env_file])
+    return extra_args
+
+
+def _print_start_summary(
+    args,
+    compose_files: list[Path],
+    profiles: list[str],
+    extra_args: list[str],
+) -> Path:
     workspace_lines = _ensure_workspaces(dry_run=args.dry_run)
-    inspected = _inspect_compose(compose_files)
+    inspected = _inspect_compose(compose_files, extra_args)
     lines = workspace_lines + _summarize(inspected.get("raw") or "", profiles)
     lines.append(
         "compose_files=" + ",".join(str(path) for path in compose_files)
     )
     if inspected.get("error"):
         lines.append(f"compose_config_warning={inspected['error']}")
-
     log_path = Path(args.log)
     _write_log(log_path, lines)
-
     print("Gantry Phase 1A start summary")
     print("=============================")
     for line in lines:
         print(line)
     print(f"log={log_path}")
+    return log_path
+
+
+def _up_suffix(args) -> list[str]:
+    if args.restart:
+        return ["restart"]
+    suffix = ["up", "--build"]
+    if args.detach:
+        suffix.append("-d")
+    return suffix
+
+
+def _run_live_start(
+    args,
+    compose_files: list[Path],
+    profiles: list[str],
+    extra_args: list[str],
+    log_path: Path,
+) -> int:
+    succeeded = False
+    try:
+        gate_rc, compose = _run_isolation_gate(
+            compose_files,
+            profiles,
+            log_path,
+            live=True,
+            extra_args=extra_args,
+            after_create=not args.restart,
+        )
+        if gate_rc != 0:
+            return gate_rc
+        cmd = _compose_cmd(compose_files, profiles, extra_args) + _up_suffix(args)
+        print("exec:", " ".join(cmd))
+        up_rc = subprocess.call(
+            cmd, cwd=str(REPO_ROOT), timeout=COMPOSE_TIMEOUT_SECONDS
+        )
+        if up_rc != 0:
+            return up_rc
+        if compose is None:
+            succeeded = True
+            return 0
+        try:
+            failures = _live_failures(compose)
+        except Exception as exc:
+            failures = [f"isolation gate error: {exc}"]
+        if failures:
+            return _report_isolation_failures(
+                failures, compose_files, profiles, log_path, True
+            )
+        print("isolation_gate=pass")
+        succeeded = True
+        return 0
+    except subprocess.TimeoutExpired:
+        print(
+            "error: docker compose timed out; refusing to start (fail closed).",
+            file=sys.stderr,
+        )
+        return 2
+    finally:
+        if not succeeded:
+            _compose_down(compose_files, profiles, extra_args)
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = _parse_args(argv)
+    _set_gate_ok()
+    compose_files = _resolve_compose_files(list(args.compose_file))
+    profiles = _profiles(list(args.profile))
+    extra_args = _extra_compose_args(args)
+    log_path = _print_start_summary(args, compose_files, profiles, extra_args)
 
     if args.dry_run:
-        gate_rc = _run_isolation_gate(
-            compose_files, profiles, log_path, live=False
+        gate_rc, _compose = _run_isolation_gate(
+            compose_files,
+            profiles,
+            log_path,
+            live=False,
+            extra_args=extra_args,
         )
         if gate_rc != 0:
             return gate_rc
@@ -500,19 +696,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"error: {exc}", file=sys.stderr)
         return 2
 
-    gate_rc = _run_isolation_gate(compose_files, profiles, log_path, live=True)
-    if gate_rc != 0:
-        return gate_rc
-
-    cmd = ["docker", "compose", *_compose_file_args(compose_files)]
-    for p in profiles:
-        cmd.extend(["--profile", p])
-    cmd.append("up")
-    cmd.append("--build")
-    if args.detach:
-        cmd.append("-d")
-    print("exec:", " ".join(cmd))
-    return subprocess.call(cmd, cwd=str(REPO_ROOT))
+    return _run_live_start(args, compose_files, profiles, extra_args, log_path)
 
 
 if __name__ == "__main__":

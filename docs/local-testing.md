@@ -51,10 +51,15 @@ cp .env.example .env
 # Start (detached). Runs the network isolation gate first (fail closed).
 # Checks: gantry-internal is Internal=true; work containers attach only to
 # that network; LTM containers/networks stay separate; no extra_hosts /
-# host-gateway / host.docker.internal; work containers are unprivileged
-# with no NET_ADMIN, NET_RAW, or docker.sock; a throwaway probe on
-# gantry-internal must fail to reach shared-neo4j, shared-rag, the Docker
-# gateway, Colima's host address, and a public IP.
+# host-gateway / host.docker.internal; work containers and gantry-web are
+# unprivileged with no NET_ADMIN, NET_RAW, or docker.sock. Check 6 is
+# supporting evidence: a throwaway probe on gantry-internal (cap_drop ALL)
+# must fail to reach shared-neo4j, shared-rag, the Docker gateway,
+# host.lima.internal, 192.168.5.2 (ports 7474, 7687, 8000, 8002, 8003,
+# 3001, 4000), and a public IP. DNS failure fails closed; a connect
+# timeout on the internal network still counts as isolated.
+# Plain `docker compose up|start|restart` is refused unless the gate set
+# GANTRY_GATE_OK. Use bin/gantry start or ./scripts/gantry-compose.
 # Non-Nebulus hosts only: GANTRY_SKIP_ISOLATION_GATE=1 (exact value;
 # WARNING + audit row). Skip audit is written with a short-lived
 # `docker run --network none` of the local nebulus-gantry-backend:local
@@ -63,7 +68,8 @@ cp .env.example .env
 ./scripts/gantry-start --detach
 # or: make start
 # or: bin/gantry start
-# docker compose up wrappers: ./scripts/gantry-compose up --detach
+# docker compose wrappers: ./scripts/gantry-compose up --detach
+# stop: bin/gantry stop   # or: make stop
 ```
 
 Open `http://127.0.0.1:3002/` (or your `GANTRY_HOST_PORT`).

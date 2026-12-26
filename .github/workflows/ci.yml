@@ -40,6 +40,25 @@ jobs:
           # Fail (do not skip) real-parser tests when atom is missing in CI.
           REQUIRE_NEBULUS_ATOM: "1"
         run: pytest backend/tests -v --tb=short
+      - name: Start gate on interpreter without PyYAML
+        env:
+          PYTHONPATH: .
+        run: |
+          python3 -m venv /tmp/gantry-noyaml
+          if /tmp/gantry-noyaml/bin/python -c "import yaml" 2>/dev/null; then
+            echo "no-yaml interpreter unexpectedly imported PyYAML" >&2
+            exit 1
+          fi
+          tmpdir="$(mktemp -d)"
+          python3 -c "from pathlib import Path; from backend.tests.gantry_start_fake_docker import FAKE_DOCKER; p = Path('$tmpdir') / 'docker'; p.write_text(FAKE_DOCKER); p.chmod(0o755)"
+          export PATH="$tmpdir:$PATH"
+          export GANTRY_RUNNER_TOKEN="$(python3 -c 'print("r"*32)')"
+          export GANTRY_APPLY_TOKEN="$(python3 -c 'print("a"*32)')"
+          export GANTRY_DATA_VOLUME=gantry-data
+          export GANTRY_FAKE_VOLUME_MOUNT="$tmpdir/vol"
+          mkdir -p "$GANTRY_FAKE_VOLUME_MOUNT"
+          /tmp/gantry-noyaml/bin/python scripts/gantry_start.py --dry-run
+          /tmp/gantry-noyaml/bin/python scripts/gantry_start.py --detach
 
   frontend:
     runs-on: ubuntu-latest

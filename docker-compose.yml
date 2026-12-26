@@ -12,6 +12,13 @@
 # work containers. Do not assume 127.0.0.1 host binds protect Colima/lima LTM.
 #
 # Legacy host-network stack: deploy/legacy/docker-compose.host.yml (reference only).
+# Plain `docker compose up|start|restart` fails closed unless the isolation
+# gate has set GANTRY_GATE_OK.
+
+name: nebulus-gantry
+
+x-gate-ok: &gate-ok
+  GANTRY_GATE_OK: ${GANTRY_GATE_OK:?use bin/gantry start}
 
 x-backend-image: &backend-image
   image: nebulus-gantry-backend:local
@@ -42,6 +49,8 @@ services:
         condition: service_started
     ports:
       - "${GANTRY_HOST_BIND:-127.0.0.1}:${GANTRY_HOST_PORT:-3002}:8080"
+    environment:
+      <<: *gate-ok
     user: "101:101"
     read_only: true
     cap_drop:
@@ -64,6 +73,7 @@ services:
   gantry-api:
     <<: [*backend-image, *hardened]
     environment:
+      <<: *gate-ok
       DATABASE_URL: sqlite:///./data/gantry.db
       SECRET_KEY: ${SECRET_KEY:-}
       SESSION_EXPIRE_HOURS: ${SESSION_EXPIRE_HOURS:-24}
@@ -123,6 +133,7 @@ services:
   gantry-runner:
     <<: [*backend-image, *hardened]
     environment:
+      <<: *gate-ok
       BIND_HOST: 0.0.0.0
       GANTRY_APP_PORT: "8001"
       GANTRY_DATA_DIR: /tmp/gantry-data
@@ -158,6 +169,7 @@ services:
   gantry-apply:
     <<: [*backend-image, *hardened]
     environment:
+      <<: *gate-ok
       BIND_HOST: 0.0.0.0
       GANTRY_APP_PORT: "8002"
       # Own secret only — never GANTRY_RUNNER_TOKEN (R3-1).
@@ -192,6 +204,8 @@ services:
     image: busybox:1.36.1
     user: "0:0"
     restart: "no"
+    environment:
+      <<: *gate-ok
     read_only: true
     cap_drop:
       - ALL
@@ -227,6 +241,7 @@ services:
       - no-new-privileges:true
     pids_limit: 256
     environment:
+      <<: *gate-ok
       HOME: /var/lib/ollama
       OLLAMA_MODELS: /var/lib/ollama/models
     tmpfs:
