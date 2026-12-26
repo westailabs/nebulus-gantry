@@ -55,11 +55,12 @@ export function Tasks() {
     }
   };
 
+  // Decidable while the preview is 'created' or 'approved'. The backend preview
+  // states are created, approved, denied and consumed, so the two allowed states
+  // already exclude 'denied' and 'consumed'.
   const canDecide =
     preview &&
-    (preview.state === 'created' || preview.state === 'approved') &&
-    preview.state !== 'denied' &&
-    preview.state !== 'consumed';
+    (preview.state === 'created' || preview.state === 'approved');
 
   return (
     <div className="mx-auto max-w-5xl px-4 py-6 text-gray-100">
