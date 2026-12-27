@@ -1,6 +1,7 @@
 import json
 import os
 import httpx
+from dataclasses import dataclass, field
 from typing import AsyncGenerator
 
 from backend.platform import get_llm_base_url, get_default_model
@@ -32,6 +33,34 @@ def _get_llm_headers() -> dict:
     if api_key:
         return {"Authorization": f"Bearer {api_key}"}
     return {}
+
+
+@dataclass
+class ChatCompletionResult:
+    """Non-streaming completion with reasoning fields removed."""
+
+    content: str = ""
+    tool_calls: list[dict] = field(default_factory=list)
+    finish_reason: str | None = None
+    usage: dict | None = None
+
+
+def drop_reasoning_content(message: dict | None) -> dict:
+    """Return a copy of ``message`` without ``reasoning_content``."""
+    if not isinstance(message, dict):
+        return {}
+    cleaned = dict(message)
+    cleaned.pop("reasoning_content", None)
+    return cleaned
+
+
+def visible_message_content(message: dict | None) -> str:
+    """User-visible content only. Never falls back to reasoning_content."""
+    cleaned = drop_reasoning_content(message)
+    raw = cleaned.get("content")
+    if raw is None:
+        return ""
+    return strip_reasoning(str(raw))
 
 
 class LLMService:
@@ -175,6 +204,83 @@ class LLMService:
                 )
                 response.raise_for_status()
                 data = response.json()
-                return strip_reasoning(data["choices"][0]["message"].get("content") or "")
+                message = drop_reasoning_content(
+                    data["choices"][0].get("message") or {}
+                )
+                return visible_message_content(message)
             except Exception as e:
                 return f"[Error: {str(e)}]"
+
+    async def complete_chat(
+        self,
+        messages: list[dict],
+        model: str | None = None,
+        temperature: float | None = None,
+        tools: list[dict] | None = None,
+    ) -> ChatCompletionResult:
+        """Non-streaming completion used by the chat tool loop.
+
+        ``tools`` is omitted from the request unless a non-empty list is
+        passed. ``reasoning_content`` is dropped and never copied into
+        ``content``. Empty content with tool_calls stays empty.
+        """
+        self.last_usage = None
+        self.last_error = None
+        self.last_finish_reason = None
+        request_body: dict = {
+            "model": model or get_default_model(),
+            "messages": messages,
+            "stream": False,
+        }
+        if temperature is not None:
+            request_body["temperature"] = temperature
+        max_tokens = _get_max_tokens()
+        if max_tokens:
+            request_body["max_tokens"] = max_tokens
+        if tools:
+            request_body["tools"] = tools
+            request_body["tool_choice"] = "auto"
+
+        async with httpx.AsyncClient(timeout=180.0, headers=self.headers) as client:
+            try:
+                response = await client.post(
+                    f"{self.base_url}/v1/chat/completions",
+                    json=request_body,
+                )
+                response.raise_for_status()
+                data = response.json()
+            except httpx.HTTPStatusError as e:
+                self.last_error = f"http_{e.response.status_code}"
+                return ChatCompletionResult(
+                    content=f"[Error: LLM service returned {e.response.status_code}]"
+                )
+            except httpx.ConnectError:
+                self.last_error = "connect_error"
+                return ChatCompletionResult(
+                    content=(
+                        "[Error: Could not connect to LLM service. "
+                        "Is the LLM service running?]"
+                    )
+                )
+            except Exception as e:
+                self.last_error = type(e).__name__
+                return ChatCompletionResult(content="[Error: LLM request failed]")
+
+        if data.get("usage"):
+            self.last_usage = data["usage"]
+        choices = data.get("choices") or [{}]
+        choice = choices[0] if choices else {}
+        self.last_finish_reason = choice.get("finish_reason")
+        message = drop_reasoning_content(choice.get("message") or {})
+        tool_calls = message.get("tool_calls") or []
+        if not isinstance(tool_calls, list):
+            tool_calls = []
+        content = visible_message_content(message)
+        if tool_calls and not content.strip():
+            content = ""
+        return ChatCompletionResult(
+            content=content,
+            tool_calls=tool_calls,
+            finish_reason=self.last_finish_reason,
+            usage=self.last_usage,
+        )

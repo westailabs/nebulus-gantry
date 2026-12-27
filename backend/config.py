@@ -289,6 +289,10 @@ class Settings:
     preview_ttl_seconds: int = field(default_factory=_get_preview_ttl_seconds)
     mcp_read_roots: list[str] = field(default_factory=_get_mcp_read_roots)
     connectors_enabled: bool = field(default_factory=lambda: _get_bool_env("GANTRY_CONNECTORS_ENABLED"))
+    # Seed only. After an admin writes chat_tools_enabled, the app DB wins.
+    chat_tools_enabled: bool = field(
+        default_factory=lambda: _get_bool_env("GANTRY_CHAT_TOOLS_ENABLED")
+    )
     projects_allowed: list[str] = field(default_factory=_get_projects_allowed)
     openrouter_enabled: bool = field(default_factory=lambda: _get_bool_env("GANTRY_OPENROUTER_ENABLED"))
     # Failed-login rate limiting (see backend/utils/rate_limit.py).

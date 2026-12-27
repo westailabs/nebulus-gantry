@@ -28,6 +28,9 @@ from backend.schemas.admin import (
     UnloadModelResponse,
     UserAdminResponse,
     UserListResponse,
+    ChatToolsSettingsResponse,
+    ChatToolsSettingsUpdate,
+    ChatToolsPersonaAllowlistUpdate,
 )
 from backend.services import audit_service
 from backend.services.audit_service import AuditService, client_ip, event_to_dict, events_to_csv
@@ -612,3 +615,74 @@ def _persona_to_response(persona) -> PersonaResponse:
         is_system=persona.user_id is None,
         created_at=persona.created_at,
     )
+
+
+# ── Chat tools ────────────────────────────────────────────────────────────────
+
+
+@router.get("/chat-tools", response_model=ChatToolsSettingsResponse)
+def get_chat_tools_settings(
+    db: DBSession = Depends(get_db),
+    admin=Depends(require_admin),
+):
+    """Return the persisted chat-tools flag and allowlists."""
+    from backend.services.chat_tools.settings_store import ChatToolsSettings
+
+    return ChatToolsSettings(db).snapshot()
+
+
+@router.put("/chat-tools", response_model=ChatToolsSettingsResponse)
+def update_chat_tools_settings(
+    request: ChatToolsSettingsUpdate,
+    http_request: Request,
+    db: DBSession = Depends(get_db),
+    admin=Depends(require_admin),
+):
+    """Persist the chat-tools master switch and instance allowlist."""
+    from backend.services.chat_tools.settings_store import ChatToolsSettings
+
+    store = ChatToolsSettings(db)
+    if request.enabled is not None:
+        store.set_enabled(request.enabled)
+    if request.instance_allowlist is not None:
+        store.set_instance_allowlist(request.instance_allowlist)
+    AuditService(db).record(
+        "chat_tools.update",
+        user=admin,
+        ip_address=client_ip(http_request),
+        detail={
+            "enabled": store.is_enabled(),
+            "instance_allowlist": store.instance_allowlist(),
+        },
+    )
+    return store.snapshot()
+
+
+@router.put(
+    "/chat-tools/personas/{persona_id}",
+    response_model=ChatToolsSettingsResponse,
+)
+def update_persona_chat_tools(
+    persona_id: int,
+    request: ChatToolsPersonaAllowlistUpdate,
+    http_request: Request,
+    db: DBSession = Depends(get_db),
+    admin=Depends(require_admin),
+):
+    """Persist a persona allowlist. An empty list means instance defaults."""
+    from backend.services.chat_tools.settings_store import ChatToolsSettings
+
+    store = ChatToolsSettings(db)
+    try:
+        cleaned = store.set_persona_allowlist(persona_id, request.allowlist)
+    except KeyError:
+        raise HTTPException(status_code=404, detail="Persona not found")
+    AuditService(db).record(
+        "chat_tools.persona_allowlist",
+        user=admin,
+        resource_type="persona",
+        resource_id=persona_id,
+        ip_address=client_ip(http_request),
+        detail={"allowlist": cleaned},
+    )
+    return store.snapshot()

@@ -8,6 +8,7 @@ import type {
   UpdateUserRequest,
   Service,
   Model,
+  ChatToolsSettings,
   SearchResponse,
   Collection,
   Document,
@@ -476,6 +477,20 @@ export const adminApi = {
   deleteSystemPersona: (id: number) =>
     fetchApi<{ message: string }>(`/api/admin/personas/${id}`, {
       method: 'DELETE',
+    }),
+
+  getChatTools: () => fetchApi<ChatToolsSettings>('/api/admin/chat-tools'),
+
+  updateChatTools: (data: { enabled?: boolean; instance_allowlist?: string[] }) =>
+    fetchApi<ChatToolsSettings>('/api/admin/chat-tools', {
+      method: 'PUT',
+      body: JSON.stringify(data),
+    }),
+
+  updatePersonaChatTools: (personaId: number, allowlist: string[]) =>
+    fetchApi<ChatToolsSettings>(`/api/admin/chat-tools/personas/${personaId}`, {
+      method: 'PUT',
+      body: JSON.stringify({ allowlist }),
     }),
 };
 

@@ -30,6 +30,8 @@ from backend.services.document_service import (
     format_sources_context,
     sources_to_citations,
 )
+from backend.services.chat_tools.loop import run_tool_loop
+from backend.services.chat_tools.settings_store import ChatToolsSettings
 from backend.services.llm_service import EMPTY_ANSWER_MESSAGE, LLMService
 from backend.services.model_service import ModelService
 from backend.platform import get_default_model
@@ -638,6 +640,8 @@ async def send_message(  # noqa: C901
     # Stream response from LLM — use requested model or default
     llm = LLMService()
     llm_model = requested_model or get_default_model()
+    chat_tools_on = ChatToolsSettings(db).is_enabled()
+    persona_id = persona.id if persona is not None else None
 
     async def generate():  # noqa: C901
         full_response = ""
@@ -648,11 +652,26 @@ async def send_message(  # noqa: C901
         meta: dict = {}
         shown: list[dict] = []
         try:
-            async for chunk in llm.stream_chat(
-                llm_messages, model=llm_model, temperature=persona_temperature
-            ):
-                full_response += chunk
-                yield f"data: {json.dumps({'content': chunk})}\n\n"
+            if chat_tools_on:
+                # Non-streaming native tool loop. The browser still gets SSE.
+                full_response = await run_tool_loop(
+                    llm=llm,
+                    messages=llm_messages,
+                    db=db,
+                    user=user,
+                    conversation_id=conversation_id,
+                    persona_id=persona_id,
+                    model=llm_model,
+                    temperature=persona_temperature,
+                    ip_address=ip,
+                )
+                yield f"data: {json.dumps({'content': full_response})}\n\n"
+            else:
+                async for chunk in llm.stream_chat(
+                    llm_messages, model=llm_model, temperature=persona_temperature
+                ):
+                    full_response += chunk
+                    yield f"data: {json.dumps({'content': chunk})}\n\n"
 
             cleaned = getattr(llm, "reasoning_leak_cleaned", None)
             if isinstance(cleaned, str):

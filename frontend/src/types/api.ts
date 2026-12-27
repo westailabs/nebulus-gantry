@@ -153,6 +153,22 @@ export interface Model {
   active: boolean;
 }
 
+export interface ChatToolsPersonaAllowlist {
+  persona_id: number;
+  name: string;
+  is_system: boolean;
+  allowlist: string[];
+}
+
+export interface ChatToolsSettings {
+  enabled: boolean;
+  setting_name: string;
+  env_name: string;
+  instance_allowlist: string[];
+  available_tools: string[];
+  personas: ChatToolsPersonaAllowlist[];
+}
+
 // Search types
 export interface SearchResult {
   conversation_id: number;
