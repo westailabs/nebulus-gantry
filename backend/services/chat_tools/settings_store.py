@@ -50,8 +50,9 @@ def _parse_name_list_strict(raw: str | None) -> list[str] | None:
         return None
     names: list[str] = []
     for item in data:
-        if isinstance(item, str) and item.strip():
-            names.append(item.strip())
+        if not isinstance(item, str) or not item.strip():
+            return None
+        names.append(item.strip())
     return names
 
 

@@ -176,7 +176,7 @@ async def _apply_tool_round(
             ip_address=ip_address,
         )
         notice = TOOL_CALLS_DROPPED
-        history.append({"role": "user", "content": notice})
+        history.append({"role": "system", "content": notice})
         total_bytes += len(notice.encode("utf-8"))
     return total_bytes, calls_this_turn
 

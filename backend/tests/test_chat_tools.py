@@ -271,6 +271,36 @@ class TestAllowlist:
             "calculator",
         ]
 
+    @pytest.mark.parametrize(
+        "tool_names",
+        ["[1]", '[""]', '["calculator", 5]', "[null]"],
+    )
+    def test_non_string_persona_allowlist_entries_deny_all(self, db, tool_names):
+        store = _enable_tools(db)
+        persona = Persona(
+            user_id=None,
+            name="BadEntries",
+            system_prompt="hi",
+            temperature=0.7,
+        )
+        db.add(persona)
+        db.commit()
+        db.refresh(persona)
+        db.add(
+            PersonaToolAllowlist(
+                persona_id=persona.id,
+                tool_names=tool_names,
+            )
+        )
+        db.commit()
+        store = ChatToolsSettings(db)
+        assert store.persona_allowlist_corrupt(persona.id) is True
+        assert effective_tool_names(store, persona.id) == []
+        for name in ("calculator", "get_current_time"):
+            allowed, reason = is_call_allowed(store, persona.id, name)
+            assert allowed is False
+            assert reason == "persona_allowlist"
+
     def test_db_off_survives_env_on(self, db, monkeypatch):
         monkeypatch.setenv("GANTRY_CHAT_TOOLS_ENABLED", "true")
         store = ChatToolsSettings(db)
@@ -534,6 +564,37 @@ class TestExecutor:
             assert "jane@example.com" not in audited
             assert len(audited) <= 64
 
+    def test_audit_name_redacts_glued_ssn_and_ein(self):
+        short_ssn = audit_tool_name("lookup_123-45-6789")
+        assert short_ssn == "lookup_[SSN]"
+        short_ein = audit_tool_name("lookup_12-3456789")
+        assert short_ein == "lookup_[EIN]"
+
+        boundary_ssn = audit_tool_name("a" * 60 + "_123-45-6789")
+        assert "123-45-6789" not in boundary_ssn
+        assert "123-" not in boundary_ssn
+        assert "123-45" not in boundary_ssn
+        assert not boundary_ssn.endswith("[SSN")
+        assert not boundary_ssn.endswith("[SS")
+        assert not boundary_ssn.endswith("[S")
+        assert len(boundary_ssn) <= 64
+
+        boundary_ein = audit_tool_name("a" * 60 + "_12-3456789")
+        assert "12-3456789" not in boundary_ein
+        assert "12-" not in boundary_ein
+        assert not boundary_ein.endswith("[EIN")
+        assert not boundary_ein.endswith("[EI")
+        assert not boundary_ein.endswith("[E")
+        assert len(boundary_ein) <= 64
+
+    def test_huge_tool_name_redacts_under_one_second(self):
+        started = time.monotonic()
+        audited = audit_tool_name("n" * 100_000)
+        elapsed = time.monotonic() - started
+        assert elapsed < 1.0
+        assert len(audited) <= 64
+        assert audited == "n" * 64
+
 
 class TestLoop:
     @pytest.mark.asyncio
@@ -726,7 +787,7 @@ class TestLoop:
         tool_msgs = [m for m in second_messages if m.get("role") == "tool"]
         dropped_notes = [
             m for m in second_messages
-            if m.get("role") == "user" and m.get("content") == TOOL_CALLS_DROPPED
+            if m.get("role") == "system" and m.get("content") == TOOL_CALLS_DROPPED
         ]
         assert len(echoed) == MAX_TOOL_CALLS_PER_STEP
         assert len(tool_msgs) == MAX_TOOL_CALLS_PER_STEP
@@ -918,7 +979,7 @@ class TestLoop:
         ]
         assert echoed == []
         assert any(
-            m.get("role") == "user" and m.get("content") == TOOL_CALLS_DROPPED
+            m.get("role") == "system" and m.get("content") == TOOL_CALLS_DROPPED
             for m in second_messages
         )
         assert MAX_TOOL_CALLS_PER_RESPONSE == 32

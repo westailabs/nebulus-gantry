@@ -5,10 +5,11 @@ import asyncio
 import hashlib
 import json
 import logging
+import re
 import time
 from dataclasses import dataclass
 
-from backend.services.audit_service import AuditService, AuditWriteError, redact
+from backend.services.audit_service import AuditService, AuditWriteError
 from backend.services.chat_tools.allowlist import is_call_allowed
 from backend.services.chat_tools.arithmetic import ArithmeticError
 from backend.services.chat_tools.constants import (
@@ -32,6 +33,13 @@ from backend.services.chat_tools.settings_store import ChatToolsSettings
 logger = logging.getLogger(__name__)
 
 UNTRUSTED_PREFIX = "[untrusted tool result]\n"
+TOOL_NAME_REDACT_WINDOW = 384
+_TOOL_NAME_REDACTIONS = (
+    (re.compile(r"(?<!\d)\d{3}-\d{2}-\d{4}(?!\d)"), "[SSN]"),
+    (re.compile(r"(?<!\d)\d{2}-\d{7}(?!\d)"), "[EIN]"),
+    (re.compile(r"[\w.+-]+@[\w-]+\.[\w.-]+"), "[EMAIL]"),
+)
+_REDACTION_MARKERS = ("[SSN]", "[EIN]", "[EMAIL]")
 
 
 @dataclass
@@ -65,9 +73,21 @@ def truncate_output(text: str, cap_bytes: int) -> tuple[str, bool]:
 
 
 def audit_tool_name(name: object) -> str:
-    """Redact a tool name, then cap it, before writing the audit table."""
+    """Redact a bounded tool-name window, then cap it for the audit table."""
     text = name if isinstance(name, str) else ""
-    return redact(text)[:MAX_TOOL_NAME_CHARS]
+    window = text[:TOOL_NAME_REDACT_WINDOW]
+    for pattern, repl in _TOOL_NAME_REDACTIONS:
+        window = pattern.sub(repl, window)
+    return _drop_partial_redaction_marker(window[:MAX_TOOL_NAME_CHARS])
+
+
+def _drop_partial_redaction_marker(text: str) -> str:
+    """Drop a trailing incomplete marker left by the 64-character cut."""
+    for marker in _REDACTION_MARKERS:
+        for size in range(len(marker) - 1, 0, -1):
+            if text.endswith(marker[:size]):
+                return text[:-size]
+    return text
 
 
 def cap_model_text(text: str, total_bytes_used: int = 0) -> tuple[str, bool]:
