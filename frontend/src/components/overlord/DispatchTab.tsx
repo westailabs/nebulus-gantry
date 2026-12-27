@@ -5,6 +5,7 @@ import type {
   OverlordDispatchResult,
   OverlordProposal,
 } from '../../types/api';
+import { formatLocalDateTime } from '../../utils/datetime';
 
 type FrozenPreview = {
   preview_id: string;
@@ -317,7 +318,7 @@ export function DispatchTab() {
                     <span>|</span>
                     <ImpactBadge impact={p.scope_impact} />
                     <span>|</span>
-                    <span>{new Date(p.created_at).toLocaleString()}</span>
+                    <span>{formatLocalDateTime(p.created_at)}</span>
                   </div>
                 </div>
                 <div className="flex items-center gap-2">

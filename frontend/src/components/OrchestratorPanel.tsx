@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import { useOrchestratorStore } from '../stores/orchestratorStore';
 import type { Job, StepResult } from '../api/orchestratorApi';
+import { formatLocalDateTime } from '../utils/datetime';
 
 function StatusBadge({ status }: { status: Job['status'] | StepResult['status'] }) {
   const colors = {
@@ -108,9 +109,9 @@ function JobDetail({ job }: { job: Job }) {
           </div>
           <p className="text-sm text-gray-400 mt-1">{job.inputs.goal}</p>
           <div className="flex items-center gap-4 mt-2 text-xs text-gray-500">
-            <span>Created: {new Date(job.created_at).toLocaleString()}</span>
+            <span>Created: {formatLocalDateTime(job.created_at)}</span>
             {job.completed_at && (
-              <span>Completed: {new Date(job.completed_at).toLocaleString()}</span>
+              <span>Completed: {formatLocalDateTime(job.completed_at)}</span>
             )}
           </div>
         </div>
@@ -262,7 +263,7 @@ export function OrchestratorPanel() {
                   </div>
                   <p className="text-xs text-gray-400 line-clamp-2">{job.inputs.goal}</p>
                   <div className="text-xs text-gray-500 mt-1">
-                    {new Date(job.created_at).toLocaleString()}
+                    {formatLocalDateTime(job.created_at)}
                   </div>
                 </div>
               ))}

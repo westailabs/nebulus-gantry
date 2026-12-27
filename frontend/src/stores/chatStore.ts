@@ -1,6 +1,7 @@
 import { create } from 'zustand';
 import type { Conversation, SearchResult } from '../types/api';
 import { chatApi } from '../services/api';
+import { parseApiDate } from '../utils/datetime';
 
 interface ChatState {
   conversations: Conversation[];
@@ -113,7 +114,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
         // Re-sort: pinned first, then by updated_at desc
         conversations.sort((a, b) => {
           if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
-          return new Date(b.updated_at).getTime() - new Date(a.updated_at).getTime();
+          return parseApiDate(b.updated_at).getTime() - parseApiDate(a.updated_at).getTime();
         });
         return { conversations };
       });

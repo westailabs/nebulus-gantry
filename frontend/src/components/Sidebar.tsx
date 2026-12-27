@@ -5,6 +5,7 @@ import { useSidebarResize } from '../hooks/useSidebarResize';
 import { chatApi } from '../services/api';
 import { KnowledgeVault } from './KnowledgeVault';
 import type { Conversation, SearchResult } from '../types/api';
+import { parseApiDate } from '../utils/datetime';
 
 // Group conversations by date category, with Pinned at top
 function groupConversationsByDate(conversations: Conversation[]) {
@@ -30,7 +31,7 @@ function groupConversationsByDate(conversations: Conversation[]) {
       return;
     }
 
-    const convDate = new Date(conv.updated_at || conv.created_at);
+    const convDate = parseApiDate(conv.updated_at || conv.created_at);
 
     if (convDate >= today) {
       groups['Today'].push(conv);
