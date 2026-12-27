@@ -31,7 +31,6 @@ from backend.services.chat_tools.settings_store import ChatToolsSettings
 logger = logging.getLogger(__name__)
 
 UNTRUSTED_PREFIX = "[untrusted tool result]\n"
-UNKNOWN_TOOL_HASH_CHARS = 12
 
 
 @dataclass
@@ -65,12 +64,11 @@ def truncate_output(text: str, cap_bytes: int) -> tuple[str, bool]:
 
 
 def audit_tool_name(name: object) -> str:
-    """Store a registered tool name, or a hash of any other supplied name."""
+    """Store a registered tool name, or only the length of any other name."""
     text = name if isinstance(name, str) else ""
     if text in REGISTRY:
         return text
-    digest = hashlib.sha256(text.encode("utf-8")).hexdigest()[:UNKNOWN_TOOL_HASH_CHARS]
-    return f"unknown:{digest} len={len(text)}"
+    return f"unknown len={len(text)}"
 
 
 def cap_model_text(text: str, total_bytes_used: int = 0) -> tuple[str, bool]:

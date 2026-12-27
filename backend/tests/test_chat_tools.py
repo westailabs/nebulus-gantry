@@ -1,8 +1,6 @@
 """Chat tool registry, allowlists, executor, and native tool loop."""
-import hashlib
 import json
 import os
-import re
 import time
 from dataclasses import replace
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -538,7 +536,7 @@ class TestExecutor:
         )
         detail = json.loads(_tool_rows(db)[-1].detail)
         assert detail["tool_name"] == audit_tool_name(raw_name)
-        assert detail["tool_name"].startswith("unknown:")
+        assert detail["tool_name"] == f"unknown len={len(raw_name)}"
         assert raw_name not in detail["tool_name"]
         assert "jane" not in detail["tool_name"]
         assert raw_name not in result.content
@@ -548,7 +546,7 @@ class TestExecutor:
         assert audit_tool_name("calculator") == "calculator"
         assert audit_tool_name("get_current_time") == "get_current_time"
 
-    def test_unregistered_audit_names_store_only_a_hash(self):
+    def test_unregistered_audit_names_store_only_length(self):
         names = (
             '"jane doe"@example.com',
             "jane.o'brien@example.com",
@@ -556,15 +554,9 @@ class TestExecutor:
             "lookup_123-45-6789",
             "@",
         )
-        pattern = re.compile(r"^unknown:[0-9a-f]{12} len=\d+$")
         for name in names:
             audited = audit_tool_name(name)
-            assert pattern.fullmatch(audited)
-            assert audited == (
-                "unknown:"
-                + hashlib.sha256(name.encode("utf-8")).hexdigest()[:12]
-                + f" len={len(name)}"
-            )
+            assert audited == f"unknown len={len(name)}"
             assert name not in audited
             assert "@" not in audited
             for fragment in (
@@ -580,21 +572,17 @@ class TestExecutor:
                 if fragment in name:
                     assert fragment not in audited
 
-    def test_unregistered_audit_name_hash_is_deterministic(self):
-        name = "jane.o'brien@example.com"
-        assert audit_tool_name(name) == audit_tool_name(name)
+    def test_bare_ssn_and_empty_audit_names_store_length_only(self):
+        assert audit_tool_name("123-45-6789") == "unknown len=11"
+        assert audit_tool_name("") == "unknown len=0"
 
-    def test_million_char_tool_name_hashes_under_one_second(self):
+    def test_million_char_tool_name_stores_under_one_second(self):
         name = "n" * 1_000_000
         started = time.monotonic()
         audited = audit_tool_name(name)
         elapsed = time.monotonic() - started
         assert elapsed < 1.0
-        assert audited == (
-            "unknown:"
-            + hashlib.sha256(name.encode("utf-8")).hexdigest()[:12]
-            + " len=1000000"
-        )
+        assert audited == "unknown len=1000000"
         assert name not in audited
 
 
