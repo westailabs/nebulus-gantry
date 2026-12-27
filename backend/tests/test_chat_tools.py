@@ -35,6 +35,8 @@ from backend.services.chat_tools.arithmetic import (  # noqa: E402
     evaluate_arithmetic,
 )
 from backend.services.chat_tools.constants import (  # noqa: E402
+    MAX_TOOL_CALLS_PER_STEP,
+    MAX_TOOL_CALLS_PER_TURN,
     MAX_TOOL_STEPS,
     TRUNCATION_MARKER,
 )
@@ -119,13 +121,26 @@ def _enable_tools(db, allowlist=None):
 
 
 def _tool_rows(db):
-    return db.query(AuditEvent).filter(AuditEvent.action == "chat.tool").all()
+    return (
+        db.query(AuditEvent)
+        .filter(AuditEvent.action == "chat.tool")
+        .order_by(AuditEvent.id.asc())
+        .all()
+    )
 
 
 class TestArithmetic:
     def test_basic_ops(self):
         assert evaluate_arithmetic("2 + 3 * 4") == 14
         assert evaluate_arithmetic("(2 + 3) * 4") == 20
+
+    def test_complex_root_is_clean_error(self):
+        with pytest.raises(ArithmeticError) as exc:
+            evaluate_arithmetic("(-8)**0.5")
+        message = str(exc.value)
+        assert "real number" in message
+        assert "complex" not in message.lower()
+        assert "float" not in message.lower()
 
     def test_rejects_eval_payloads(self):
         for expr in (
@@ -227,6 +242,51 @@ class TestAllowlist:
         assert store.is_enabled() is True
         store.set_enabled(False)
         assert ChatToolsSettings(db).is_enabled() is False
+
+    def test_empty_instance_allowlist_stays_empty(self, db):
+        store = _enable_tools(db, allowlist=[])
+        assert store.instance_allowlist() == []
+        assert effective_tool_names(store, None) == []
+        allowed, reason = is_call_allowed(store, None, "calculator")
+        assert allowed is False
+        assert reason == "instance_allowlist"
+
+    def test_missing_instance_settings_fails_closed(self, db, monkeypatch):
+        from sqlalchemy import text
+
+        monkeypatch.setenv("GANTRY_CHAT_TOOLS_ENABLED", "true")
+        db.execute(text("DROP TABLE instance_settings"))
+        db.commit()
+        store = ChatToolsSettings(db)
+        assert store.is_enabled() is False
+        assert store.failed is True
+        assert store.instance_allowlist() == []
+        assert effective_tool_names(store, None) == []
+        allowed, reason = is_call_allowed(store, None, "calculator")
+        assert allowed is False
+        assert reason == "settings_error"
+
+    def test_missing_persona_allowlist_fails_closed(self, db):
+        from sqlalchemy import text
+
+        store = _enable_tools(db)
+        persona = Persona(
+            user_id=None,
+            name="Restricted",
+            system_prompt="hi",
+            temperature=0.7,
+        )
+        db.add(persona)
+        db.commit()
+        db.refresh(persona)
+        store.set_persona_allowlist(persona.id, ["calculator"])
+        db.execute(text("DROP TABLE persona_tool_allowlists"))
+        db.commit()
+        store = ChatToolsSettings(db)
+        assert effective_tool_names(store, persona.id) == []
+        allowed, reason = is_call_allowed(store, persona.id, "calculator")
+        assert allowed is False
+        assert reason == "settings_error"
 
 
 class TestExecutor:
@@ -355,6 +415,77 @@ class TestExecutor:
         assert result.outcome == "error"
         assert "Tool error" in result.content or "division" in result.content
 
+    @pytest.mark.asyncio
+    async def test_complex_calculator_result_is_clean_error(self, db, users):
+        _enable_tools(db)
+        result = await execute_tool_call(
+            db=db,
+            user=users["user"],
+            conversation_id=1,
+            persona_id=None,
+            name="calculator",
+            raw_arguments={"expression": "(-8)**0.5"},
+        )
+        assert result.outcome == "error"
+        assert "real number" in result.content
+        assert "complex" not in result.content.lower()
+        assert "float" not in result.content.lower()
+        assert "Traceback" not in result.content
+
+    @pytest.mark.asyncio
+    async def test_unexpected_handler_error_is_generic(self, db, users, monkeypatch):
+        _enable_tools(db)
+        spec = REGISTRY["calculator"]
+        monkeypatch.setitem(
+            REGISTRY,
+            "calculator",
+            replace(spec, handler=lambda _args: (_ for _ in ()).throw(
+                RuntimeError("secret boom /tmp/passwd")
+            )),
+        )
+        result = await execute_tool_call(
+            db=db,
+            user=users["user"],
+            conversation_id=1,
+            persona_id=None,
+            name="calculator",
+            raw_arguments={"expression": "1+1"},
+        )
+        assert result.outcome == "error"
+        assert "secret boom" not in result.content
+        assert "/tmp/passwd" not in result.content
+        assert "Tool error." in result.content
+
+    @pytest.mark.asyncio
+    async def test_audit_redacts_and_caps_tool_name(self, db, users):
+        _enable_tools(db)
+        ssn_name = "tool-123-45-6789"
+        email_name = "tool-user@example.com"
+        huge = "n" * 100_000
+        results = []
+        for name in (ssn_name, email_name, huge):
+            results.append(
+                await execute_tool_call(
+                    db=db,
+                    user=users["user"],
+                    conversation_id=1,
+                    persona_id=None,
+                    name=name,
+                    raw_arguments={},
+                )
+            )
+        details = [json.loads(row.detail) for row in _tool_rows(db)]
+        names = [item["tool_name"] for item in details]
+        assert "123-45-6789" not in json.dumps(names)
+        assert "user@example.com" not in json.dumps(names)
+        assert "[SSN]" in names[0]
+        assert "[EMAIL]" in names[1]
+        assert len(names[2]) <= 64
+        huge_result_row = details[2]
+        assert huge_result_row["decision"] == "deny"
+        assert huge not in results[2].content
+        assert len(results[2].content) < 256
+
 
 class TestLoop:
     @pytest.mark.asyncio
@@ -432,7 +563,7 @@ class TestLoop:
         second_messages = llm.complete_chat.await_args_list[1].args[0]
         tool_msgs = [m for m in second_messages if m.get("role") == "tool"]
         assert tool_msgs
-        assert "error" in tool_msgs[0]["content"].lower() or "Tool" in tool_msgs[0]["content"]
+        assert "division" in tool_msgs[0]["content"].lower()
 
     @pytest.mark.asyncio
     async def test_injected_shell_chunk_does_not_create_shell_tool(self, db, users):
@@ -488,6 +619,138 @@ class TestLoop:
         detail = json.loads(_tool_rows(db)[-1].detail)
         assert detail["tool_name"] == "shell"
         assert detail["decision"] == "deny"
+
+    @pytest.mark.asyncio
+    async def test_five_hundred_calls_run_only_the_step_cap(self, db, users):
+        _enable_tools(db)
+        calls = [
+            {
+                "id": f"c{i}",
+                "function": {
+                    "name": "get_current_time",
+                    "arguments": "{}",
+                },
+            }
+            for i in range(500)
+        ]
+        llm = MagicMock()
+        llm.last_error = None
+        llm.complete_chat = AsyncMock(
+            side_effect=[
+                ChatCompletionResult(
+                    content="",
+                    tool_calls=calls,
+                    finish_reason="tool_calls",
+                ),
+                ChatCompletionResult(
+                    content="done",
+                    tool_calls=[],
+                    finish_reason="stop",
+                ),
+            ]
+        )
+        answer = await run_tool_loop(
+            llm=llm,
+            messages=[{"role": "user", "content": "time?"}],
+            db=db,
+            user=users["user"],
+            conversation_id=1,
+            persona_id=None,
+            model="test",
+            temperature=None,
+        )
+        assert answer == "done"
+        details = [json.loads(row.detail) for row in _tool_rows(db)]
+        ran = [item for item in details if item["outcome"] in ("ok", "truncated")]
+        capped = [item for item in details if item["outcome"] == "call_cap"]
+        assert len(ran) == MAX_TOOL_CALLS_PER_STEP
+        assert len(capped) == 500 - MAX_TOOL_CALLS_PER_STEP
+        assert all(item["decision"] == "deny" for item in capped)
+
+    @pytest.mark.asyncio
+    async def test_turn_cap_denies_later_calls(self, db, users):
+        _enable_tools(db)
+
+        def _step_calls(step: int) -> list[dict]:
+            return [
+                {
+                    "id": f"s{step}-{i}",
+                    "function": {
+                        "name": "get_current_time",
+                        "arguments": "{}",
+                    },
+                }
+                for i in range(MAX_TOOL_CALLS_PER_STEP)
+            ]
+        llm = MagicMock()
+        llm.last_error = None
+        llm.complete_chat = AsyncMock(
+            side_effect=[
+                ChatCompletionResult(
+                    content="", tool_calls=_step_calls(1), finish_reason="tool_calls"
+                ),
+                ChatCompletionResult(
+                    content="", tool_calls=_step_calls(2), finish_reason="tool_calls"
+                ),
+                ChatCompletionResult(
+                    content="", tool_calls=_step_calls(3), finish_reason="tool_calls"
+                ),
+                ChatCompletionResult(
+                    content="stopped", tool_calls=[], finish_reason="stop"
+                ),
+            ]
+        )
+        answer = await run_tool_loop(
+            llm=llm,
+            messages=[{"role": "user", "content": "time?"}],
+            db=db,
+            user=users["user"],
+            conversation_id=1,
+            persona_id=None,
+            model="test",
+            temperature=None,
+        )
+        assert answer == "stopped"
+        details = [json.loads(row.detail) for row in _tool_rows(db)]
+        ran = [item for item in details if item["outcome"] in ("ok", "truncated")]
+        capped = [item for item in details if item["outcome"] == "call_cap"]
+        assert len(ran) == MAX_TOOL_CALLS_PER_TURN
+        assert len(capped) == MAX_TOOL_CALLS_PER_STEP
+
+    @pytest.mark.asyncio
+    async def test_non_object_tool_call_is_audited_malformed(self, db, users):
+        _enable_tools(db)
+        llm = MagicMock()
+        llm.last_error = None
+        llm.complete_chat = AsyncMock(
+            side_effect=[
+                ChatCompletionResult(
+                    content="",
+                    tool_calls=["not-an-object", 12],
+                    finish_reason="tool_calls",
+                ),
+                ChatCompletionResult(
+                    content="recovered",
+                    tool_calls=[],
+                    finish_reason="stop",
+                ),
+            ]
+        )
+        answer = await run_tool_loop(
+            llm=llm,
+            messages=[{"role": "user", "content": "hi"}],
+            db=db,
+            user=users["user"],
+            conversation_id=1,
+            persona_id=None,
+            model="test",
+            temperature=None,
+        )
+        assert answer == "recovered"
+        details = [json.loads(row.detail) for row in _tool_rows(db)]
+        assert len(details) == 2
+        assert all(item["outcome"] == "malformed" for item in details)
+        assert all(item["decision"] == "deny" for item in details)
 
 
 class TestLLMComplete:

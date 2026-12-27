@@ -8,10 +8,17 @@ import logging
 import time
 from dataclasses import dataclass
 
-from backend.services.audit_service import AuditService, AuditWriteError
+from backend.services.audit_service import AuditService, AuditWriteError, redact
 from backend.services.chat_tools.allowlist import is_call_allowed
+from backend.services.chat_tools.arithmetic import ArithmeticError
 from backend.services.chat_tools.constants import (
+    DEFAULT_OUTPUT_CAP_BYTES,
+    GENERIC_TOOL_ERROR,
+    MAX_TOOL_NAME_CHARS,
     MAX_TOTAL_TOOL_TEXT_BYTES,
+    TOOL_CALL_CAPPED,
+    TOOL_CALL_MALFORMED,
+    TOOL_UNAVAILABLE,
     TRUNCATION_MARKER,
 )
 from backend.services.chat_tools.registry import ToolSpec, get_tool
@@ -57,6 +64,22 @@ def truncate_output(text: str, cap_bytes: int) -> tuple[str, bool]:
     return clipped + TRUNCATION_MARKER, True
 
 
+def audit_tool_name(name: object) -> str:
+    """Cap and redact a tool name before it is written to the audit table."""
+    text = name if isinstance(name, str) else ""
+    return redact(text[:MAX_TOOL_NAME_CHARS])
+
+
+def cap_model_text(text: str, total_bytes_used: int = 0) -> tuple[str, bool]:
+    remaining = MAX_TOTAL_TOOL_TEXT_BYTES - max(0, total_bytes_used)
+    cap = DEFAULT_OUTPUT_CAP_BYTES if remaining <= 0 else min(
+        DEFAULT_OUTPUT_CAP_BYTES, remaining
+    )
+    if remaining <= 0:
+        return TRUNCATION_MARKER.strip(), True
+    return truncate_output(text, cap)
+
+
 async def execute_tool_call(
     *,
     db,
@@ -75,23 +98,17 @@ async def execute_tool_call(
     spec = get_tool(name) if allowed else None
     truncated = False
     outcome = reason
-    content = f"Tool '{name}' is not available."
+    content = TOOL_UNAVAILABLE
     args_hash = hash_arguments(raw_arguments)
 
     if allowed and spec is not None:
         content, outcome, truncated = await _run_allowed(spec, raw_arguments)
-        remaining = MAX_TOTAL_TOOL_TEXT_BYTES - max(0, total_bytes_used)
-        if remaining <= 0:
-            content, truncated = TRUNCATION_MARKER.strip(), True
+
+    content, cut = cap_model_text(content, total_bytes_used)
+    if cut:
+        truncated = True
+        if outcome == "ok":
             outcome = "truncated"
-        else:
-            content, cut = truncate_output(
-                content, min(spec.output_cap_bytes, remaining)
-            )
-            if cut:
-                truncated = True
-                if outcome == "ok":
-                    outcome = "truncated"
 
     latency_ms = int((time.monotonic() - started) * 1000)
     _audit_or_raise(
@@ -107,19 +124,49 @@ async def execute_tool_call(
         outcome=outcome,
         ip_address=ip_address,
     )
-    if not allowed:
-        return ToolCallResult(
-            name=name,
-            content=UNTRUSTED_PREFIX + content,
-            allowed=False,
-            outcome=outcome,
-            truncated=False,
-            latency_ms=latency_ms,
-        )
     return ToolCallResult(
-        name=name,
+        name=audit_tool_name(name),
         content=UNTRUSTED_PREFIX + content,
-        allowed=True,
+        allowed=allowed,
+        outcome=outcome,
+        truncated=truncated,
+        latency_ms=latency_ms,
+    )
+
+
+async def deny_tool_call(
+    *,
+    db,
+    user,
+    conversation_id: int,
+    name: object,
+    raw_arguments,
+    outcome: str,
+    message: str,
+    total_bytes_used: int = 0,
+    ip_address: str | None = None,
+) -> ToolCallResult:
+    """Audit a refused call without running a handler."""
+    started = time.monotonic()
+    content, truncated = cap_model_text(message, total_bytes_used)
+    latency_ms = int((time.monotonic() - started) * 1000)
+    _audit_or_raise(
+        db=db,
+        user=user,
+        conversation_id=conversation_id,
+        name=name,
+        args_hash=hash_arguments(raw_arguments),
+        allowed=False,
+        decision="deny",
+        latency_ms=latency_ms,
+        truncated=truncated,
+        outcome=outcome,
+        ip_address=ip_address,
+    )
+    return ToolCallResult(
+        name=audit_tool_name(name),
+        content=UNTRUSTED_PREFIX + content,
+        allowed=False,
         outcome=outcome,
         truncated=truncated,
         latency_ms=latency_ms,
@@ -139,9 +186,11 @@ async def _run_allowed(spec: ToolSpec, raw_arguments) -> tuple[str, str, bool]:
         )
     except asyncio.TimeoutError:
         return f"Tool '{spec.name}' timed out.", "timeout", False
+    except ArithmeticError as exc:
+        return str(exc) or GENERIC_TOOL_ERROR, "error", False
     except Exception as exc:
         logger.info("chat tool %s failed: %s", spec.name, type(exc).__name__)
-        return f"Tool error: {exc}", "error", False
+        return GENERIC_TOOL_ERROR, "error", False
     text = output if isinstance(output, str) else str(output)
     capped, truncated = truncate_output(text, spec.output_cap_bytes)
     return capped, ("truncated" if truncated else "ok"), truncated
@@ -152,7 +201,7 @@ def _audit_or_raise(
     db,
     user,
     conversation_id: int,
-    name: str,
+    name: object,
     args_hash: str,
     allowed: bool,
     decision: str,
@@ -168,7 +217,7 @@ def _audit_or_raise(
         resource_id=conversation_id,
         ip_address=ip_address,
         detail={
-            "tool_name": name,
+            "tool_name": audit_tool_name(name),
             "args_sha256": args_hash,
             "decision": decision,
             "allowed": allowed,
@@ -182,7 +231,11 @@ def _audit_or_raise(
 # Re-export for callers that need to distinguish audit failure.
 __all__ = [
     "AuditWriteError",
+    "TOOL_CALL_CAPPED",
+    "TOOL_CALL_MALFORMED",
     "ToolCallResult",
+    "audit_tool_name",
+    "deny_tool_call",
     "execute_tool_call",
     "hash_arguments",
     "truncate_output",

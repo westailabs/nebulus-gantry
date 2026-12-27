@@ -15,13 +15,17 @@ def effective_tool_names(
     Empty persona list means instance defaults. Unknown and denied names
     never appear. When the master flag is off, the list is empty.
     """
-    if not store.is_enabled():
+    if not store.is_enabled() or store.failed:
         return []
     instance = [
         name for name in store.instance_allowlist()
         if _is_offerable(name)
     ]
+    if store.failed:
+        return []
     persona = store.persona_allowlist(persona_id)
+    if store.failed:
+        return []
     if persona:
         allowed = set(persona)
         instance = [name for name in instance if name in allowed]
@@ -34,15 +38,23 @@ def is_call_allowed(
     name: str,
 ) -> tuple[bool, str]:
     """Return (allowed, reason) for one attempted tool name."""
-    if not store.is_enabled():
+    enabled = store.is_enabled()
+    if store.failed:
+        return False, "settings_error"
+    if not enabled:
         return False, "instance_off"
     if is_hard_denied(name):
         return False, "deny_list"
     if get_tool(name) is None:
         return False, "unknown"
-    if name not in store.instance_allowlist():
+    instance = store.instance_allowlist()
+    if store.failed:
+        return False, "settings_error"
+    if name not in instance:
         return False, "instance_allowlist"
     persona = store.persona_allowlist(persona_id)
+    if store.failed:
+        return False, "settings_error"
     if persona and name not in persona:
         return False, "persona_allowlist"
     if name not in registered_names():

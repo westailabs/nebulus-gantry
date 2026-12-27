@@ -6,12 +6,16 @@ import logging
 from backend.services.audit_service import AuditWriteError
 from backend.services.chat_tools.allowlist import effective_tool_names
 from backend.services.chat_tools.constants import (
+    MAX_TOOL_CALLS_PER_STEP,
+    MAX_TOOL_CALLS_PER_TURN,
     MAX_TOOL_STEPS,
     SAFE_AUDIT_FAILURE,
     SAFE_MAX_STEPS,
     SAFE_TOOL_FAILURE,
+    TOOL_CALL_CAPPED,
+    TOOL_CALL_MALFORMED,
 )
-from backend.services.chat_tools.executor import execute_tool_call
+from backend.services.chat_tools.executor import deny_tool_call, execute_tool_call
 from backend.services.chat_tools.registry import get_tool, openai_tool_schema
 from backend.services.chat_tools.settings_store import ChatToolsSettings
 from backend.services.llm_service import EMPTY_ANSWER_MESSAGE
@@ -71,6 +75,7 @@ async def run_tool_loop(
         )
     total_bytes = 0
     steps = 0
+    calls_this_turn = 0
 
     while True:
         completion = await llm.complete_chat(
@@ -93,40 +98,104 @@ async def run_tool_loop(
             return SAFE_MAX_STEPS
 
         history.append(_assistant_tool_message(completion.content, tool_calls))
-        for call in tool_calls:
-            name, raw_args, call_id = _normalize_call(call)
+        for index, call in enumerate(tool_calls):
             try:
-                result = await execute_tool_call(
+                result, ran = await _handle_one_call(
+                    call=call,
+                    index=index,
+                    calls_this_turn=calls_this_turn,
                     db=db,
                     user=user,
                     conversation_id=conversation_id,
                     persona_id=persona_id,
-                    name=name,
-                    raw_arguments=raw_args,
-                    total_bytes_used=total_bytes,
+                    total_bytes=total_bytes,
                     ip_address=ip_address,
                 )
             except AuditWriteError:
                 logger.exception("chat tool audit failed closed")
                 return SAFE_AUDIT_FAILURE
+            if ran:
+                calls_this_turn += 1
             total_bytes += len(result.content.encode("utf-8"))
             history.append(
                 {
                     "role": "tool",
-                    "tool_call_id": call_id,
+                    "tool_call_id": _call_id(call),
                     "content": result.content,
                 }
             )
         steps += 1
 
 
-def _assistant_tool_message(content: str | None, tool_calls: list[dict]) -> dict:
+async def _handle_one_call(
+    *,
+    call,
+    index: int,
+    calls_this_turn: int,
+    db,
+    user,
+    conversation_id: int,
+    persona_id: int | None,
+    total_bytes: int,
+    ip_address: str | None,
+):
+    if not isinstance(call, dict):
+        result = await deny_tool_call(
+            db=db,
+            user=user,
+            conversation_id=conversation_id,
+            name="",
+            raw_arguments={},
+            outcome="malformed",
+            message=TOOL_CALL_MALFORMED,
+            total_bytes_used=total_bytes,
+            ip_address=ip_address,
+        )
+        return result, False
+
+    name, raw_args, _call_id_ignored = _normalize_call(call)
+    over_step = index >= MAX_TOOL_CALLS_PER_STEP
+    over_turn = calls_this_turn >= MAX_TOOL_CALLS_PER_TURN
+    if over_step or over_turn:
+        result = await deny_tool_call(
+            db=db,
+            user=user,
+            conversation_id=conversation_id,
+            name=name,
+            raw_arguments=raw_args,
+            outcome="call_cap",
+            message=TOOL_CALL_CAPPED,
+            total_bytes_used=total_bytes,
+            ip_address=ip_address,
+        )
+        return result, False
+
+    result = await execute_tool_call(
+        db=db,
+        user=user,
+        conversation_id=conversation_id,
+        persona_id=persona_id,
+        name=name,
+        raw_arguments=raw_args,
+        total_bytes_used=total_bytes,
+        ip_address=ip_address,
+    )
+    return result, True
+
+
+def _assistant_tool_message(content: str | None, tool_calls: list) -> dict:
     # Empty content on a tool-call turn is normal; never copy reasoning here.
     return {
         "role": "assistant",
         "content": content or "",
         "tool_calls": tool_calls,
     }
+
+
+def _call_id(call) -> str:
+    if isinstance(call, dict) and call.get("id"):
+        return str(call.get("id"))
+    return "call_unknown"
 
 
 def _normalize_call(call: dict) -> tuple[str, object, str]:

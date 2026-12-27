@@ -5,10 +5,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Callable
 
-from backend.services.chat_tools.arithmetic import (
-    ArithmeticError,
-    evaluate_arithmetic,
-)
+from backend.services.chat_tools.arithmetic import evaluate_arithmetic
 from backend.services.chat_tools.constants import (
     DEFAULT_OUTPUT_CAP_BYTES,
     TOOL_CALCULATOR,
@@ -37,10 +34,7 @@ def _handle_current_time(_args: dict) -> str:
 
 def _handle_calculator(args: dict) -> str:
     expression = args.get("expression", "")
-    try:
-        value = evaluate_arithmetic(expression)
-    except ArithmeticError as exc:
-        raise ValueError(str(exc)) from exc
+    value = evaluate_arithmetic(expression)
     if value.is_integer():
         return str(int(value))
     return repr(value)

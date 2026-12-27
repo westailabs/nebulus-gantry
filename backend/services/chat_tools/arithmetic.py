@@ -88,6 +88,11 @@ def _eval_binop(node: ast.BinOp) -> float:
         raise ArithmeticError("division by zero")
     try:
         result = _BIN_OPS[type(node.op)](left, right)
-    except (OverflowError, ZeroDivisionError) as exc:
+    except (OverflowError, ZeroDivisionError, TypeError, ValueError) as exc:
         raise ArithmeticError("arithmetic failed") from exc
-    return float(result)
+    if isinstance(result, complex):
+        raise ArithmeticError("expression did not produce a real number")
+    try:
+        return float(result)
+    except (TypeError, ValueError) as exc:
+        raise ArithmeticError("expression did not produce a real number") from exc

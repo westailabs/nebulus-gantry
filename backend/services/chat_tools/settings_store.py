@@ -5,7 +5,6 @@ import json
 import logging
 import os
 
-from sqlalchemy.exc import OperationalError, ProgrammingError
 from sqlalchemy.orm import Session as DBSession
 
 from backend.models.instance_setting import InstanceSetting
@@ -55,17 +54,23 @@ class ChatToolsSettings:
 
     def __init__(self, db: DBSession):
         self.db = db
+        self.failed = False
 
     def is_enabled(self) -> bool:
         stored = self._get(SETTING_CHAT_TOOLS_ENABLED)
+        if self.failed:
+            return False
         if stored is None:
             return _env_flag_enabled()
         return stored.strip().lower() in ("true", "1", "yes", "on")
 
     def instance_allowlist(self) -> list[str]:
         stored = self._get(SETTING_INSTANCE_ALLOWLIST)
+        if self.failed:
+            return []
         if stored is None:
             return list(TIER1_DEFAULT_TOOLS)
+        # An admin-saved empty list stays empty; it does not reopen defaults.
         return _sanitize_allowlist(_parse_name_list(stored))
 
     def persona_allowlist(self, persona_id: int | None) -> list[str]:
@@ -78,8 +83,8 @@ class ChatToolsSettings:
                 .filter(PersonaToolAllowlist.persona_id == persona_id)
                 .first()
             )
-        except (OperationalError, ProgrammingError):
-            self.db.rollback()
+        except Exception:
+            self._fail_read("persona_tool_allowlists table is unavailable")
             return []
         if row is None:
             return []
@@ -89,8 +94,8 @@ class ChatToolsSettings:
         personas = []
         try:
             rows = self.db.query(Persona).order_by(Persona.id.asc()).all()
-        except (OperationalError, ProgrammingError):
-            self.db.rollback()
+        except Exception:
+            self._fail_read("personas table is unavailable")
             rows = []
         for persona in rows:
             personas.append(
@@ -145,13 +150,20 @@ class ChatToolsSettings:
                 .filter(InstanceSetting.key == key)
                 .first()
             )
-        except (OperationalError, ProgrammingError):
-            logger.warning("instance_settings table is unavailable")
-            self.db.rollback()
+        except Exception:
+            self._fail_read("instance_settings table is unavailable")
             return None
         if row is None:
             return None
         return row.value
+
+    def _fail_read(self, message: str) -> None:
+        self.failed = True
+        logger.warning(message)
+        try:
+            self.db.rollback()
+        except Exception:
+            pass
 
     def _put(self, key: str, value: str) -> None:
         row = (
