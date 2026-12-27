@@ -1,4 +1,5 @@
 """Chat tool registry, allowlists, executor, and native tool loop."""
+import hashlib
 import json
 import os
 import time
@@ -13,6 +14,7 @@ from sqlalchemy import create_engine  # noqa: E402
 from sqlalchemy.orm import sessionmaker  # noqa: E402
 from sqlalchemy.pool import StaticPool  # noqa: E402
 
+from backend.config import settings  # noqa: E402
 from backend.database import Base  # noqa: E402
 from backend.dependencies import get_db  # noqa: E402
 from backend.main import app  # noqa: E402
@@ -46,6 +48,7 @@ from backend.services.chat_tools.deny import is_hard_denied  # noqa: E402
 from backend.services.chat_tools.executor import (  # noqa: E402
     audit_tool_name,
     execute_tool_call,
+    hash_arguments,
 )
 from backend.services.chat_tools.loop import run_tool_loop  # noqa: E402
 from backend.services.chat_tools.registry import REGISTRY, get_tool  # noqa: E402
@@ -575,6 +578,36 @@ class TestExecutor:
     def test_bare_ssn_and_empty_audit_names_store_length_only(self):
         assert audit_tool_name("123-45-6789") == "unknown len=11"
         assert audit_tool_name("") == "unknown len=0"
+
+    @pytest.mark.asyncio
+    async def test_argument_audit_hash_is_keyed_and_canonical(self, db, users, monkeypatch):
+        _enable_tools(db)
+        args = {"expression": "123-45-6789"}
+        await execute_tool_call(
+            db=db,
+            user=users["user"],
+            conversation_id=1,
+            persona_id=None,
+            name="calculator",
+            raw_arguments=args,
+        )
+        stored = json.loads(_tool_rows(db)[-1].detail)["args_sha256"]
+        raw = json.dumps(args)
+        canonical = json.dumps(
+            args, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+        )
+        assert stored != hashlib.sha256(raw.encode("utf-8")).hexdigest()
+        assert stored != hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+        assert stored != hashlib.sha256(b'{"expression":"123-45-6789"}').hexdigest()
+
+        spaced = hash_arguments('{ "expression" : "123-45-6789" }')
+        reordered = hash_arguments('{"expression":"123-45-6789"}')
+        compact = hash_arguments(args)
+        assert spaced == reordered == compact == stored
+
+        original = settings.secret_key
+        monkeypatch.setattr(settings, "secret_key", original + "-rotated")
+        assert hash_arguments(args) != stored
 
     def test_million_char_tool_name_stores_under_one_second(self):
         name = "n" * 1_000_000

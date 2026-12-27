@@ -3,11 +3,13 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import hmac
 import json
 import logging
 import time
 from dataclasses import dataclass
 
+from backend.config import settings
 from backend.services.audit_service import AuditService, AuditWriteError
 from backend.services.chat_tools.allowlist import is_call_allowed
 from backend.services.chat_tools.arithmetic import ArithmeticError
@@ -31,6 +33,7 @@ from backend.services.chat_tools.settings_store import ChatToolsSettings
 logger = logging.getLogger(__name__)
 
 UNTRUSTED_PREFIX = "[untrusted tool result]\n"
+_ARGS_KEY_INFO = b"gantry-chat-tools-args-v1"
 
 
 @dataclass
@@ -46,11 +49,37 @@ class ToolCallResult:
 
 
 def hash_arguments(raw) -> str:
+    """Return a keyed HMAC of the tool arguments for the audit row."""
+    return hmac.new(
+        _args_subkey(),
+        _canonical_args_bytes(raw),
+        hashlib.sha256,
+    ).hexdigest()
+
+
+def _args_subkey() -> bytes:
+    secret = settings.secret_key
+    secret_bytes = secret.encode("utf-8") if isinstance(secret, str) else bytes(secret)
+    return hmac.new(secret_bytes, _ARGS_KEY_INFO, hashlib.sha256).digest()
+
+
+def _canonical_args_bytes(raw) -> bytes:
+    parsed = raw
+    if isinstance(raw, str):
+        try:
+            parsed = json.loads(raw)
+        except (TypeError, ValueError, json.JSONDecodeError):
+            return raw.encode("utf-8")
     try:
-        payload = json.dumps(raw, sort_keys=True, default=str)
-    except TypeError:
-        payload = str(raw)
-    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+        return json.dumps(
+            parsed,
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=False,
+        ).encode("utf-8")
+    except (TypeError, ValueError):
+        text = raw if isinstance(raw, str) else str(raw)
+        return text.encode("utf-8")
 
 
 def truncate_output(text: str, cap_bytes: int) -> tuple[str, bool]:
