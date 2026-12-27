@@ -176,7 +176,7 @@ async def _apply_tool_round(
             ip_address=ip_address,
         )
         notice = TOOL_CALLS_DROPPED
-        history.append({"role": "system", "content": notice})
+        _append_dropped_notice(history, notice)
         total_bytes += len(notice.encode("utf-8"))
     return total_bytes, calls_this_turn
 
@@ -209,6 +209,18 @@ def _append_round_history(
         return
     if dropped or content:
         history.append({"role": "assistant", "content": content or ""})
+
+
+def _append_dropped_notice(history: list[dict], notice: str) -> None:
+    """Put the dropped-calls notice on the last tool result of this round."""
+    for message in reversed(history):
+        if message.get("role") == "tool":
+            content = message.get("content") or ""
+            message["content"] = f"{content}\n{notice}" if content else notice
+            return
+    if history and history[-1].get("role") == "assistant":
+        content = history[-1].get("content") or ""
+        history[-1]["content"] = f"{content}\n{notice}" if content else notice
 
 
 async def _handle_one_call(

@@ -78,7 +78,20 @@ def audit_tool_name(name: object) -> str:
     window = text[:TOOL_NAME_REDACT_WINDOW]
     for pattern, repl in _TOOL_NAME_REDACTIONS:
         window = pattern.sub(repl, window)
-    return _drop_partial_redaction_marker(window[:MAX_TOOL_NAME_CHARS])
+    cut = _drop_partial_redaction_marker(window[:MAX_TOOL_NAME_CHARS])
+    if "@" in cut:
+        cut = _redact_unmatched_email(cut)
+        cut = _drop_partial_redaction_marker(cut[:MAX_TOOL_NAME_CHARS])
+    return cut
+
+
+def _redact_unmatched_email(text: str) -> str:
+    """Replace a leftover @ and its local part through the end of the string."""
+    at = text.find("@")
+    start = at
+    while start > 0 and re.fullmatch(r"[\w.+-]", text[start - 1]):
+        start -= 1
+    return text[:start] + "[EMAIL]"
 
 
 def _drop_partial_redaction_marker(text: str) -> str:

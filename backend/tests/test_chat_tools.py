@@ -595,6 +595,26 @@ class TestExecutor:
         assert len(audited) <= 64
         assert audited == "n" * 64
 
+    def test_audit_name_redacts_email_without_dot_in_window(self):
+        probe = "y" * 55 + "jane@" + "d" * 400 + ".com"
+        dotless = "user@" + "d" * 80
+        late_dot = "ab@" + "x" * 400 + ".example.com"
+        for name in (probe, dotless, late_dot):
+            audited = audit_tool_name(name)
+            assert "@" not in audited
+            assert "jane@" not in audited
+            assert "user@" not in audited
+            assert "ab@" not in audited
+            assert "[EMAIL]" in audited
+            assert not audited.endswith("[EMAIL")
+            assert not audited.endswith("[EMAI")
+            assert not audited.endswith("[EMA")
+            assert not audited.endswith("[EM")
+            assert not audited.endswith("[E")
+            assert len(audited) <= 64
+        assert "[EMAIL]" in audit_tool_name(probe)
+        assert "@" not in audit_tool_name(probe)
+
 
 class TestLoop:
     @pytest.mark.asyncio
@@ -785,13 +805,17 @@ class TestLoop:
             for call in (message.get("tool_calls") or [])
         ]
         tool_msgs = [m for m in second_messages if m.get("role") == "tool"]
-        dropped_notes = [
-            m for m in second_messages
-            if m.get("role") == "system" and m.get("content") == TOOL_CALLS_DROPPED
-        ]
+        assert not any(
+            m.get("role") == "system" and TOOL_CALLS_DROPPED in (m.get("content") or "")
+            for m in second_messages
+        )
         assert len(echoed) == MAX_TOOL_CALLS_PER_STEP
         assert len(tool_msgs) == MAX_TOOL_CALLS_PER_STEP
-        assert len(dropped_notes) == 1
+        assert TOOL_CALLS_DROPPED in (tool_msgs[-1].get("content") or "")
+        assert all(
+            TOOL_CALLS_DROPPED not in (m.get("content") or "")
+            for m in tool_msgs[:-1]
+        )
 
     @pytest.mark.asyncio
     async def test_turn_cap_denies_later_calls(self, db, users):
@@ -978,10 +1002,11 @@ class TestLoop:
             for call in (message.get("tool_calls") or [])
         ]
         assert echoed == []
-        assert any(
-            m.get("role") == "system" and m.get("content") == TOOL_CALLS_DROPPED
+        assert not any(
+            m.get("role") == "system" and TOOL_CALLS_DROPPED in (m.get("content") or "")
             for m in second_messages
         )
+        assert TOOL_CALLS_DROPPED in (second_messages[-1].get("content") or "")
         assert MAX_TOOL_CALLS_PER_RESPONSE == 32
 
 
