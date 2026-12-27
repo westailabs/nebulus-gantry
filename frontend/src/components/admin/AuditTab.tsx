@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from 'react';
 import { adminApi } from '../../services/api';
 import type { AuditEvent } from '../../types/api';
+import { formatLocalDateTime } from '../../utils/datetime';
 
 const ACTIONS = [
   '',
@@ -21,9 +22,7 @@ const PAGE = 100;
 
 function formatTime(ts: string | null) {
   if (!ts) return '';
-  // Stored as UTC; show in the viewer's local time zone.
-  const d = new Date(ts.endsWith('Z') || ts.includes('+') ? ts : `${ts}Z`);
-  return d.toLocaleString();
+  return formatLocalDateTime(ts);
 }
 
 export function AuditTab() {

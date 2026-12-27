@@ -5,7 +5,7 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from backend.config import CORS_ALLOW_CREDENTIALS, log_transport_warnings, settings, validate_cors_config
 from backend.routers import (
-    admin, auth, chat, config, csv, documents, health, mcp, models, orchestrator, overlord, personas, suggestions, tasks,
+    admin, auth, chat, config, csv, documents, health, mcp, models, orchestrator, overlord, personas, preferences, suggestions, tasks,
 )
 from backend.services.chroma_pool import close_chroma_client
 from backend.services.token_pair import (
@@ -67,6 +67,7 @@ app.include_router(models.router)
 app.include_router(orchestrator.router)
 app.include_router(overlord.router)
 app.include_router(personas.router)
+app.include_router(preferences.router)
 app.include_router(suggestions.router)
 app.include_router(tasks.router)
 app.include_router(health.router)

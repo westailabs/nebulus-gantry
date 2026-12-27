@@ -65,8 +65,8 @@ export function Layout({ children }: LayoutProps) {
     <div className="min-h-screen bg-gray-900">
       {/* Header */}
       <header className="bg-gray-800 border-b border-gray-700">
-        <div className="px-4 py-3 flex items-center justify-between">
-          <div className="flex items-center gap-3">
+        <div className="px-3 sm:px-4 py-3 flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2 sm:gap-3 min-w-0">
             {/* Hamburger menu for mobile */}
             <button
               onClick={toggleSidebar}
@@ -105,7 +105,7 @@ export function Layout({ children }: LayoutProps) {
               <svg className="h-4 w-4 opacity-90" viewBox="0 0 128 128" fill="none" stroke="currentColor" strokeWidth={10} strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
                 <path d="M24 72H48L62 36L78 92L90 52H108" />
               </svg>
-              <span className="text-sm tracking-[0.12em] font-semibold">
+              <span className="hidden sm:inline text-sm tracking-[0.12em] font-semibold">
                 NEBULUS <span className="text-n-text-secondary font-medium">GANTRY</span>
               </span>
             </Link>
@@ -116,11 +116,11 @@ export function Layout({ children }: LayoutProps) {
             )}
           </div>
 
-          <div className="flex items-center gap-3">
+          <div className="flex items-center gap-1 sm:gap-3 shrink-0">
             {/* Search button */}
             <button
               onClick={openSearch}
-              className="flex items-center gap-2 px-3 py-1.5 text-sm text-gray-400 bg-gray-700 border border-gray-600 rounded-lg hover:bg-gray-600 hover:text-gray-200 transition-colors duration-200 focus:outline-none focus:ring-2 focus:ring-blue-500/50"
+              className="flex items-center gap-2 px-2 sm:px-3 py-1.5 text-sm text-gray-400 bg-gray-700 border border-gray-600 rounded-lg hover:bg-gray-600 hover:text-gray-200 transition-colors duration-200 focus:outline-none focus:ring-2 focus:ring-blue-500/50"
               title="Search threads (Ctrl+K)"
             >
               <svg
@@ -143,7 +143,7 @@ export function Layout({ children }: LayoutProps) {
             </button>
 
             {user && (
-              <nav aria-label="Main" className="flex items-center gap-1 sm:gap-2">
+              <nav aria-label="Main" className="flex items-center gap-0.5 sm:gap-2">
                 <NavLink to="/" end className={navLinkClass}>
                   Home
                 </NavLink>
@@ -170,6 +170,36 @@ export function Layout({ children }: LayoutProps) {
                   className={({ isActive }) =>
                     `${navLinkClass({ isActive })} flex items-center gap-1.5`
                   }
+                  title="Settings"
+                  aria-label="Settings"
+                >
+                  <svg
+                    className="w-4 h-4"
+                    fill="none"
+                    stroke="currentColor"
+                    viewBox="0 0 24 24"
+                    aria-hidden="true"
+                  >
+                    <path
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                      strokeWidth={1.5}
+                      d="M10.325 4.317c.426-1.756 2.924-1.756 3.35 0a1.724 1.724 0 002.573 1.066c1.543-.94 3.31.826 2.37 2.37a1.724 1.724 0 001.066 2.573c1.756.426 1.756 2.924 0 3.35a1.724 1.724 0 00-1.066 2.573c.94 1.543-.826 3.31-2.37 2.37a1.724 1.724 0 00-2.573 1.066c-.426 1.756-2.924 1.756-3.35 0a1.724 1.724 0 00-2.573-1.066c-1.543.94-3.31-.826-2.37-2.37a1.724 1.724 0 00-1.066-2.573c-.94-1.543.826-3.31 2.37-2.37.996.608 2.296.07 2.572-1.065z"
+                    />
+                    <path
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                      strokeWidth={1.5}
+                      d="M15 12a3 3 0 11-6 0 3 3 0 016 0z"
+                    />
+                  </svg>
+                  <span className="hidden sm:inline">Settings</span>
+                </NavLink>
+                <NavLink
+                  to="/settings"
+                  className={({ isActive }) =>
+                    `${navLinkClass({ isActive })} hidden sm:flex items-center gap-1.5`
+                  }
                   title={user.display_name}
                 >
                   <span className="w-6 h-6 rounded-full bg-blue-600 flex items-center justify-center text-xs font-medium text-white">
@@ -181,7 +211,7 @@ export function Layout({ children }: LayoutProps) {
                 </NavLink>
                 <button
                   onClick={() => logout()}
-                  className="text-sm text-gray-400 hover:text-gray-200 rounded px-2 py-1.5 transition-colors duration-200 focus:outline-none focus:ring-2 focus:ring-blue-500/50"
+                  className="text-sm text-gray-400 hover:text-gray-200 rounded px-1.5 sm:px-2 py-1.5 transition-colors duration-200 focus:outline-none focus:ring-2 focus:ring-blue-500/50"
                 >
                   Logout
                 </button>

@@ -1,6 +1,7 @@
 import { useState, useEffect, useCallback, type FormEvent } from 'react';
 import { overlordApi } from '../../services/api';
 import type { OverlordMemoryEntry } from '../../types/api';
+import { parseApiDate } from '../../utils/datetime';
 
 const CATEGORIES = ['pattern', 'preference', 'relation', 'decision', 'failure', 'release'] as const;
 
@@ -308,7 +309,7 @@ function AddMemoryModal({
 
 function getRelativeTime(timestamp: string): string {
   try {
-    const date = new Date(timestamp);
+    const date = parseApiDate(timestamp);
     const now = new Date();
     const diffMs = now.getTime() - date.getTime();
     const diffMin = Math.floor(diffMs / 60000);

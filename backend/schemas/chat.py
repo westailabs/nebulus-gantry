@@ -1,8 +1,9 @@
-from datetime import datetime
 from enum import Enum
 import json
 
 from pydantic import BaseModel, field_validator
+
+from backend.schemas.utc_datetime import UtcDateTime
 
 
 class ConversationResponse(BaseModel):
@@ -12,8 +13,8 @@ class ConversationResponse(BaseModel):
     persona_id: int | None = None
     persona_name: str | None = None  # For display
     document_scope: str | None = None  # JSON string
-    created_at: datetime
-    updated_at: datetime
+    created_at: UtcDateTime
+    updated_at: UtcDateTime
 
     model_config = {"from_attributes": True}
 
@@ -32,7 +33,7 @@ class MessageResponse(BaseModel):
     conversation_id: int
     role: str
     content: str
-    created_at: datetime
+    created_at: UtcDateTime
     sources: list[CitationResponse] | None = None
 
     model_config = {"from_attributes": True}
@@ -65,7 +66,7 @@ class SearchResult(BaseModel):
     conversation_title: str
     message_snippet: str
     role: str
-    created_at: datetime
+    created_at: UtcDateTime
 
     model_config = {"from_attributes": True}
 
@@ -82,6 +83,6 @@ class ExportFormat(str, Enum):
 class ConversationExport(BaseModel):
     conversation: ConversationResponse
     messages: list[MessageResponse]
-    exported_at: datetime
+    exported_at: UtcDateTime
 
     model_config = {"from_attributes": True}

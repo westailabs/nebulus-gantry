@@ -1,5 +1,6 @@
-from datetime import datetime
 from pydantic import BaseModel
+
+from backend.schemas.utc_datetime import UtcDateTime
 
 
 class CollectionCreate(BaseModel):
@@ -18,7 +19,7 @@ class CollectionResponse(BaseModel):
     description: str | None
     is_default: bool
     document_count: int = 0
-    created_at: datetime
+    created_at: UtcDateTime
 
     model_config = {"from_attributes": True}
 
@@ -32,7 +33,7 @@ class DocumentResponse(BaseModel):
     status: str
     error_message: str | None = None
     collection_id: int | None = None
-    created_at: datetime
+    created_at: UtcDateTime
 
     model_config = {"from_attributes": True}
 

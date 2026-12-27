@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import { chatApi } from '../services/api';
 import type { Citation, MessageAuditEntry } from '../types/api';
+import { formatLocalDateTime } from '../utils/datetime';
 
 interface AuditEntryViewerProps {
   messageId: number;
@@ -13,8 +14,7 @@ interface AuditEntryViewerProps {
 
 function formatTimestamp(ts: string | null): string {
   if (!ts) return 'unknown';
-  const d = new Date(ts);
-  return Number.isNaN(d.getTime()) ? ts : d.toLocaleString();
+  return formatLocalDateTime(ts);
 }
 
 function AuditRows({ entry, docName }: { entry: MessageAuditEntry; docName: (id: number) => string | undefined }) {

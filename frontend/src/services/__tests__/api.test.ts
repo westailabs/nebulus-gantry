@@ -3,7 +3,7 @@ import { describe, it, expect, beforeEach, vi } from 'vitest';
 // Must mock before importing the module that reads import.meta.env at module scope
 vi.stubEnv('VITE_API_URL', 'http://localhost:8000');
 
-import { authApi, chatApi, adminApi } from '../api';
+import { authApi, chatApi, adminApi, preferencesApi } from '../api';
 
 function mockFetch(data: unknown, ok = true, status = 200) {
   return vi.fn().mockResolvedValue({
@@ -151,6 +151,29 @@ describe('API service', () => {
         'http://localhost:8000/api/admin/models/switch',
         expect.objectContaining({
           body: JSON.stringify({ model_id: 'llama-70b' }),
+        }),
+      );
+    });
+  });
+
+  describe('preferencesApi', () => {
+    it('get GETs /api/preferences', async () => {
+      global.fetch = mockFetch({ default_persona_id: null });
+      await preferencesApi.get();
+      expect(global.fetch).toHaveBeenCalledWith(
+        'http://localhost:8000/api/preferences',
+        expect.any(Object),
+      );
+    });
+
+    it('update PATCHes default_persona_id', async () => {
+      global.fetch = mockFetch({ default_persona_id: 2 });
+      await preferencesApi.update({ default_persona_id: 2 });
+      expect(global.fetch).toHaveBeenCalledWith(
+        'http://localhost:8000/api/preferences',
+        expect.objectContaining({
+          method: 'PATCH',
+          body: JSON.stringify({ default_persona_id: 2 }),
         }),
       );
     });
