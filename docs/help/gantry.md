@@ -1,0 +1,137 @@
+# Gantry help
+
+This is the user guide for Nebulus Gantry. It describes what a signed-in person
+sees and does in the app.
+
+<!-- gantry-about:start -->
+About Gantry (version {{version}})
+Gantry is a signed-in chat app for asking questions, working with uploaded documents, and switching how the assistant answers. Use this note when someone asks what Gantry is, where a control lives, or how personas, the vault, Tasks, Settings, or chat tools work.
+
+Home is chat. Start a thread, pin or export it from the thread list, and search threads with Search or Ctrl+K. In a thread, use the persona control and the Docs control in the chat header.
+
+Knowledge Vault sits in the left sidebar. Create collections and upload PDF, TXT, CSV, or DOCX files up to 10 MB. Put one or more collections in scope with Docs before asking about those files. If no collection is in scope, say so and ask the user to choose one.
+
+Personas change the assistant's instructions. Switch persona in the chat header. Choose the persona new chats start with on Settings, opened from the gear icon. Custom personas are created and edited on the Personas page.
+
+Settings (gear icon) holds profile details, default persona, appearance, chat display options, the active model name, and the app version. Ask an administrator to change a display name.
+
+Tasks is in the top bar and lists planned work. Creating a task, running a plan, and approving or denying a preview is limited.
+
+Chat tools can offer a clock and a calculator. They stay off unless this instance turns them on. Users do not enable chat tools from Settings.
+
+If a Gantry detail is not in this note, say you do not know. Do not invent menus or extra screens.
+<!-- gantry-about:end -->
+
+## What Gantry is
+
+Nebulus Gantry is a chat app. You sign in, open a thread, and talk with the
+assistant. Replies stream in as they are generated. Your threads, personas, and
+uploaded documents stay in this app.
+
+The welcome line on a new chat says: "Your data stays on this device. Ask me
+anything."
+
+## Sign in and sign out
+
+Open Gantry and sign in with your email. Use **Logout** in the top bar when you
+are done.
+
+If you cannot sign in, ask an administrator to check your account.
+
+## Chat and threads
+
+**Home** opens chat.
+
+- Start a thread with **New Thread** in the left sidebar, or send a message from
+  the welcome screen.
+- Threads are grouped by date. Pinned threads stay at the top.
+- Hover a thread to pin, unpin, export, or delete it.
+- Search threads from the sidebar box, the **Search** button, or Ctrl+K
+  (Cmd+K on a Mac).
+- In an open thread, **Export** in the chat header can save the thread or a
+  report.
+
+The assistant sees the current thread. It does not browse the rest of your
+computer.
+
+## Knowledge Vault
+
+The **Knowledge Vault** is the document pane in the left sidebar, under the
+thread list.
+
+1. Expand **Knowledge Vault**.
+2. Create a collection with **New Collection**.
+3. Choose a collection, then **Upload** a file.
+
+Supported files: PDF, TXT, CSV, and DOCX. Each file can be up to 10 MB.
+
+Uploading a file does not put it in the current chat by itself. Open the thread,
+click **Docs** in the chat header, and select the collections that should be in
+scope. The Docs button shows how many collections are selected.
+
+When collections are in scope, answers that use those files can include
+citations. If nothing relevant is found, the assistant should say so.
+
+You can delete a document or a collection from the vault pane. Deleting a
+collection also deletes the documents in it.
+
+## Personas
+
+A persona is a named set of instructions that shapes how the assistant answers.
+
+- In a thread, open the persona control in the chat header. Choose **Default**,
+  a shared persona, or one of **My Personas**.
+- On **Settings**, **Default persona** chooses the persona new chats start with.
+  You can still change persona inside a chat.
+- Open the **Personas** page to create, edit, or delete your own personas. Each
+  persona has a name, optional description, instructions, and a temperature
+  (how varied the replies are).
+
+Shared personas appear in the chat header for everyone. You can use them; you
+edit only the personas you created.
+
+## Settings
+
+Open **Settings** from the gear icon in the top bar, or from your name.
+
+On Settings you can:
+
+- Choose the **Default persona** for new chats
+- See your display name, email, and role (display name changes go through an
+  administrator)
+- Update your sign-in credentials
+- Switch **Appearance** between Dark and Light (Light is not available yet;
+  Dark stays on)
+- Turn chat display options on or off: always show timestamps, show usage
+  counts, and show generation speed
+- See the **Active Model** name
+- See the app name and **Version** in **About**
+
+## Tasks
+
+**Tasks** is in the top bar.
+
+The page lists planned work. You can open a task and read its plan. Creating a
+task, running a plan, and approving or denying a preview is limited. If those
+actions are not available to you, ask an administrator.
+
+Approving a preview asks for a separate confirmation after you review the
+planned change.
+
+## Chat tools
+
+Chat tools let the assistant use a clock and a calculator during a reply.
+
+They are **off** unless this Gantry instance turns them on. There is no chat
+tools switch on Settings. When tools are off, chat works as a normal
+conversation: the assistant answers from the thread, any in-scope vault
+documents, and the current persona.
+
+When tools are on, the assistant may look up the current time or evaluate a
+calculation, then answer in the thread.
+
+## What the assistant cannot do
+
+The assistant cannot read files on your computer, run commands, or open other
+apps. If it needs a file, upload that file to the Knowledge Vault and put its
+collection in scope with **Docs**.

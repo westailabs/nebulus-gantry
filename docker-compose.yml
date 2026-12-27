@@ -23,7 +23,8 @@ x-gate-ok: &gate-ok
 x-backend-image: &backend-image
   image: nebulus-gantry-backend:local
   build:
-    context: ./backend
+    context: .
+    dockerfile: backend/Dockerfile
 
 x-hardened: &hardened
   user: "10001:10001"

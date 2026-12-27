@@ -9,6 +9,7 @@ import json
 from pathlib import Path
 
 from backend.config import settings
+from backend.services.gantry_help import about_gantry_block
 
 _CPA_FIXTURE = (
     Path(__file__).resolve().parent.parent / "fixtures" / "personas" / "cpa_assistant.json"
@@ -46,8 +47,11 @@ def chat_system_prompt(persona_prompt: str | None, model_name: str | None = None
     back to a hardcoded identity that disagrees with the fixtures.
     """
     base = persona_prompt or default_system_prompt()
+    about = about_gantry_block()
     if settings.demo_mode:
         base = demo_prompt(base)
+        about = demo_prompt(about)
+    prompt = f"{base}\n\n{about}"
     if model_name and model_name not in ("an AI assistant", "default"):
-        return f"{base}\n\nThe local model for this session is {model_name}."
-    return base
+        return f"{prompt}\n\nThe local model for this session is {model_name}."
+    return prompt

@@ -619,3 +619,11 @@ Not scheduled. Intent-driven task intake, plan decomposition, multi-agent execut
 - **Allowlists**: effective tools are instance allowlist ∩ persona allowlist ∩ registry, minus the hard deny list. An empty persona list means instance defaults.
 - **Loop**: non-streaming `LLMService.complete_chat` only, behind the flag. Flag off still uses `stream_chat` and sends no `tools`. Drop `reasoning_content` on every hop; empty `content` plus `tool_calls` is not the saved answer.
 - **CORS**: new admin writes use PUT because PATCH is not in `allow_methods`.
+
+## 19. Session Notes — Gantry self-help prompt
+
+- **Source of truth**: user help lives in `docs/help/gantry.md`. The chat About block is the marked `gantry-about` section of that file, with `{{version}}` filled from `backend.version.APP_VERSION`. Do not hand-copy the block into Python.
+- **Prompt injection**: `chat_system_prompt()` appends the About block after every persona prompt, including custom user personas. Demo mode rewrites `Knowledge Vault` to `Client Files` in the About block as well as the persona text.
+- **Size**: keep the About block at 400 tokens or fewer (`len // 4`, same estimate as chat usage fallback).
+- **Leak scan**: the help doc and About block must not contain ports, loopback/LAN addresses, home paths, or the words SECRET / password / token. Describe Settings without those labels.
+- **Image**: the backend image builds from the repo root so `docs/help` is copied to `/app/docs/help`.

@@ -35,3 +35,9 @@ node_modules/
 **/node_modules/
 frontend/dist/
 workspaces/
+
+# Backend image also builds from the repo root so docs/help can ship with the API.
+backend/.venv/
+backend/venv/
+**/.pytest_cache/
+**/.mypy_cache/

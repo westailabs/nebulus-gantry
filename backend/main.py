@@ -12,6 +12,7 @@ from backend.services.token_pair import (
     MissingInternalTokenError,
     validate_token_pair,
 )
+from backend.version import APP_VERSION
 
 
 @asynccontextmanager
@@ -42,7 +43,7 @@ async def lifespan(app: FastAPI):
     admin.shutdown_docker_service()
 
 
-app = FastAPI(title="Nebulus Gantry", version="2.3.1", lifespan=lifespan)
+app = FastAPI(title="Nebulus Gantry", version=APP_VERSION, lifespan=lifespan)
 
 # CORS. Fails fast (import time, so uvicorn exits) if '*' is combined with credentials.
 validate_cors_config(settings.cors_origins, CORS_ALLOW_CREDENTIALS, settings.https_enabled)
