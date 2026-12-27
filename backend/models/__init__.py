@@ -6,6 +6,8 @@ from backend.models.collection import Collection
 from backend.models.document import Document
 from backend.models.persona import Persona
 from backend.models.audit_event import AuditEvent
+from backend.models.instance_setting import InstanceSetting
+from backend.models.persona_tool_allowlist import PersonaToolAllowlist
 
 __all__ = [
     "User",
@@ -16,4 +18,6 @@ __all__ = [
     "Document",
     "Persona",
     "AuditEvent",
+    "InstanceSetting",
+    "PersonaToolAllowlist",
 ]

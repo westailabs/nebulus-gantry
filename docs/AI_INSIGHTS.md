@@ -610,3 +610,10 @@ Not scheduled. Intent-driven task intake, plan decomposition, multi-agent execut
 - **MCP**: `GANTRY_MCP_READ_ROOTS` fail-closed; `~` / `..;` / symlink / camelCase path keys blocked.
 - **DX**: `./scripts/gantry-start --dry-run`, `make smoke`, `docs/local-testing.md` (seed + macOS grok caveat + Colima LTM isolation note).
 - **Tests that assert Dockerfile/compose bind text** must follow Phase 1A (web-only publish, `FORWARDED_ALLOW_IPS` env) — see `test_tls_hardening.TestContainerBinds`.
+
+## 18. Session Notes — Chat tools steps 1–2
+
+- **Flag**: `GANTRY_CHAT_TOOLS_ENABLED` seeds the master switch (default off). After an admin writes `chat_tools_enabled` in `instance_settings`, the DB value wins so a restart cannot reopen tools. Do not reuse `GANTRY_CONNECTORS_ENABLED`.
+- **Allowlists**: effective tools are instance allowlist ∩ persona allowlist ∩ registry, minus the hard deny list. An empty persona list means instance defaults.
+- **Loop**: non-streaming `LLMService.complete_chat` only, behind the flag. Flag off still uses `stream_chat` and sends no `tools`. Drop `reasoning_content` on every hop; empty `content` plus `tool_calls` is not the saved answer.
+- **CORS**: new admin writes use PUT because PATCH is not in `allow_methods`.
