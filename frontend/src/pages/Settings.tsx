@@ -1,9 +1,9 @@
 import { useState, useEffect, type FormEvent } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useAuthStore } from '../stores/authStore';
-import { modelsApi, authApi } from '../services/api';
+import { modelsApi, authApi, personaApi, preferencesApi } from '../services/api';
 import { usePreferencesStore } from '../stores/preferencesStore';
-import type { Model } from '../types/api';
+import type { Model, Persona } from '../types/api';
 
 const THEME_KEY = 'nebulus-theme';
 const APP_VERSION = '2.3.1';
@@ -79,6 +79,8 @@ export function Settings() {
 
       {/* Settings sections */}
       <div className="max-w-3xl mx-auto px-4 sm:px-6 py-4 sm:py-6 space-y-4 sm:space-y-6">
+        <DefaultPersonaSection />
+
         {/* Profile Section */}
         <section className="bg-gray-800/50 border border-gray-700 rounded-lg">
           <div className="px-4 sm:px-6 py-4 border-b border-gray-700">
@@ -286,6 +288,116 @@ export function Settings() {
         </section>
       </div>
     </div>
+  );
+}
+
+function DefaultPersonaSection() {
+  const [personas, setPersonas] = useState<Persona[]>([]);
+  const [selectedId, setSelectedId] = useState<string>('');
+  const [loading, setLoading] = useState(true);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    async function load() {
+      try {
+        const [available, prefs] = await Promise.all([
+          personaApi.list(),
+          preferencesApi.get(),
+        ]);
+        if (cancelled) return;
+        setPersonas(available);
+        setSelectedId(
+          prefs.default_persona_id != null ? String(prefs.default_persona_id) : '',
+        );
+      } catch (err) {
+        if (!cancelled) {
+          setError((err as Error).message || 'Could not load personas');
+        }
+      } finally {
+        if (!cancelled) setLoading(false);
+      }
+    }
+    load();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  const handleChange = async (value: string) => {
+    const previous = selectedId;
+    setSelectedId(value);
+    setSaving(true);
+    setError(null);
+    try {
+      const prefs = await preferencesApi.update({
+        default_persona_id: value === '' ? null : Number(value),
+      });
+      setSelectedId(
+        prefs.default_persona_id != null ? String(prefs.default_persona_id) : '',
+      );
+    } catch (err) {
+      setSelectedId(previous);
+      setError((err as Error).message || 'Could not save default persona');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const systemDefault = personas.find((persona) => persona.is_system && persona.is_default);
+
+  return (
+    <section className="bg-gray-800/50 border border-gray-700 rounded-lg">
+      <div className="px-4 sm:px-6 py-4 border-b border-gray-700">
+        <h2 className="text-base font-medium text-gray-100 flex items-center gap-2">
+          <svg className="w-5 h-5 text-gray-400" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+            <path
+              strokeLinecap="round"
+              strokeLinejoin="round"
+              strokeWidth={1.5}
+              d="M16 7a4 4 0 11-8 0 4 4 0 018 0zM12 14a7 7 0 00-7 7h14a7 7 0 00-7-7z"
+            />
+          </svg>
+          Default persona
+        </h2>
+      </div>
+      <div className="px-4 sm:px-6 py-4 space-y-3">
+        <div>
+          <label htmlFor="default-persona" className="block text-sm font-medium text-gray-200">
+            Agent for new chats
+          </label>
+          <p className="text-xs text-gray-500 mt-0.5">
+            New conversations start with this persona. You can still change it inside a chat.
+          </p>
+        </div>
+        {loading ? (
+          <p className="text-sm text-gray-500">Loading...</p>
+        ) : (
+          <select
+            id="default-persona"
+            value={selectedId}
+            disabled={saving}
+            onChange={(event) => handleChange(event.target.value)}
+            className="w-full px-3 py-2 bg-gray-700 border border-gray-600 rounded-lg text-gray-200 text-sm focus:outline-none focus:ring-2 focus:ring-blue-500 focus:border-transparent"
+          >
+            <option value="">
+              {systemDefault
+                ? `System default (${systemDefault.name})`
+                : 'System default'}
+            </option>
+            {personas.map((persona) => (
+              <option key={persona.id} value={String(persona.id)}>
+                {persona.name}
+                {persona.is_system ? '' : ' (yours)'}
+              </option>
+            ))}
+          </select>
+        )}
+        {saving && <p className="text-xs text-gray-500">Saving...</p>}
+        {error && <p className="text-xs text-red-400">{error}</p>}
+      </div>
+    </section>
   );
 }
 

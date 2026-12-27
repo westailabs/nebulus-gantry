@@ -18,6 +18,8 @@ import type {
   Persona,
   CreatePersonaRequest,
   UpdatePersonaRequest,
+  UserPreferences,
+  UserPreferencesUpdate,
   OverlordDashboard,
   OverlordProjectStatus,
   OverlordGraph,
@@ -364,6 +366,18 @@ export const personaApi = {
     fetchApi<Conversation>(`/api/chat/conversations/${conversationId}/persona`, {
       method: 'PATCH',
       body: JSON.stringify({ persona_id: personaId }),
+    }),
+};
+
+// ─── User preferences ────────────────────────────────────────────────────────
+
+export const preferencesApi = {
+  get: () => fetchApi<UserPreferences>('/api/preferences'),
+
+  update: (data: UserPreferencesUpdate) =>
+    fetchApi<UserPreferences>('/api/preferences', {
+      method: 'PATCH',
+      body: JSON.stringify(data),
     }),
 };
 

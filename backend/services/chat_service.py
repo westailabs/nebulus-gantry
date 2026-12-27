@@ -9,9 +9,9 @@ class ChatService:
         self.db = db
 
     def create_conversation(self, user_id: int, title: str = "New Thread") -> Conversation:
-        from backend.services.persona_service import PersonaService
+        from backend.services.preference_service import PreferenceService
 
-        default = PersonaService(self.db).get_default_system_persona()
+        default = PreferenceService(self.db).resolve_starting_persona(user_id)
         conversation = Conversation(
             user_id=user_id,
             title=title,

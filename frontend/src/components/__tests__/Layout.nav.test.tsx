@@ -83,6 +83,13 @@ describe('Layout header nav', () => {
     expect(within(nav()).getByRole('link', { name: 'Home' })).toHaveAttribute('href', '/');
   });
 
+  it('shows a Settings gear link for every signed-in user', () => {
+    useAuthStore.setState({ user: member, isLoading: false, error: null });
+    renderAt('/');
+    const settings = within(nav()).getByRole('link', { name: 'Settings' });
+    expect(settings).toHaveAttribute('href', '/settings');
+  });
+
   it('shows Overlord when available and marks it current', () => {
     useUIStore.setState({ overlordAvailable: true });
     renderAt('/overlord');

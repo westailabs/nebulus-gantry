@@ -61,6 +61,7 @@ This document serves as the **long-term memory** for AI agents working on **Nebu
 - **Temperature Override**: Personas can specify `temperature` (0.0-2.0). `LLMService.stream_chat()` accepts optional `temperature` parameter that overrides the model default.
 - **Access Control Pattern**: `PersonaService` methods check `user_id` ownership for user personas. System personas (user_id=NULL) are read-only except via admin endpoints.
 - **Frontend Flow**: `PersonaSelector.tsx` dropdown in chat header → fetches personas on mount → calls `PATCH /api/chat/conversations/{id}/persona` on change.
+- **Per-user default persona**: System `is_default` is still the factory fallback (seeded Dealership Analyst). Each user can override it in Settings (`GET/PATCH /api/preferences`). Preferences live in `user_preferences.settings` JSON, typed by `UserPreferencesData`. New chats call `PreferenceService.resolve_starting_persona()`: user choice if still visible, otherwise the system default. Changing persona inside a chat is unchanged.
 
 ## 7. Implementation Completeness (v2)
 

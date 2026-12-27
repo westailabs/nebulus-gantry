@@ -229,6 +229,14 @@ export interface UpdatePersonaRequest {
   model_id?: string;
 }
 
+export interface UserPreferences {
+  default_persona_id: number | null;
+}
+
+export interface UserPreferencesUpdate {
+  default_persona_id?: number | null;
+}
+
 export interface CreateCollectionRequest {
   name: string;
   description?: string;
