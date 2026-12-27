@@ -9,6 +9,7 @@ import { SOURCE_HREF, linkCitations } from './citationUtils';
 import { usePreferencesStore } from '../stores/preferencesStore';
 import { ChartBlock } from './ChartBlock';
 import { extractChartsFromText } from './chartUtils';
+import { formatLocalTime } from '../utils/datetime';
 
 interface MessageBubbleProps {
   message: Message;
@@ -27,10 +28,7 @@ export function MessageBubble({ message, isUnsaved = false }: MessageBubbleProps
   const sources = !isUser ? message.sources ?? [] : [];
   const { showTimestamps, showTokenUsage, showGenerationSpeed } = usePreferencesStore();
 
-  const formatTime = (dateStr: string) => {
-    const date = new Date(dateStr);
-    return date.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
-  };
+  const formatTime = (dateStr: string) => formatLocalTime(dateStr);
 
   const meta = message.meta;
   const hasMetaToShow =

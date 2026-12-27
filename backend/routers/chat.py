@@ -222,7 +222,7 @@ def search_conversations(
                 conversation_title=conversation.title,
                 message_snippet=snippet,
                 role=msg.role,
-                created_at=msg.created_at.isoformat(),
+                created_at=msg.created_at,
             )
         )
 
