@@ -8,7 +8,7 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends build-essential \
     && rm -rf /var/lib/apt/lists/*
 RUN python -m venv /opt/venv
-COPY requirements.txt /tmp/requirements.txt
+COPY backend/requirements.txt /tmp/requirements.txt
 RUN /opt/venv/bin/pip install -r /tmp/requirements.txt
 
 
@@ -31,7 +31,8 @@ ENV PATH=/opt/venv/bin:$PATH \
     BIND_HOST=0.0.0.0
 
 WORKDIR /app
-COPY . /app/backend/
+COPY backend /app/backend/
+COPY docs/help /app/docs/help/
 
 # Mount points are created and owned by the runtime user so fresh named volumes inherit the ownership.
 RUN mkdir -p /app/data /var/lib/gantry/worktrees \

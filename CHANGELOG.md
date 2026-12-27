@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- User-facing Gantry help at `docs/help/gantry.md`. Chat loads a short About
+  Gantry block from that doc into every persona system prompt.
+
 - Phase 1A local MVP: self-contained Compose stack (`gantry-web` only published on
   `127.0.0.1:${GANTRY_HOST_PORT:-3002}`, plus internal `gantry-api` / `gantry-runner` /
   `gantry-apply`, optional `ollama` profile). No host networking and no Docker socket.
