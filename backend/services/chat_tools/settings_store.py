@@ -30,14 +30,24 @@ def _env_flag_enabled() -> bool:
 
 
 def _parse_name_list(raw: str | None) -> list[str]:
-    if not raw:
+    parsed = _parse_name_list_strict(raw)
+    return [] if parsed is None else parsed
+
+
+def _parse_name_list_strict(raw: str | None) -> list[str] | None:
+    """Parse a JSON name list. Return None when the value is unparseable."""
+    if raw is None:
+        return []
+    if not isinstance(raw, str):
+        return None
+    if not raw.strip():
         return []
     try:
         data = json.loads(raw)
     except (TypeError, ValueError, json.JSONDecodeError):
-        return []
+        return None
     if not isinstance(data, list):
-        return []
+        return None
     names: list[str] = []
     for item in data:
         if isinstance(item, str) and item.strip():
@@ -88,7 +98,29 @@ class ChatToolsSettings:
             return []
         if row is None:
             return []
-        return _parse_name_list(row.tool_names)
+        parsed = _parse_name_list_strict(row.tool_names)
+        if parsed is None:
+            return []
+        return parsed
+
+    def persona_allowlist_corrupt(self, persona_id: int | None) -> bool:
+        """True when a saved persona allowlist cannot be parsed."""
+        if persona_id is None:
+            return False
+        try:
+            row = (
+                self.db.query(PersonaToolAllowlist)
+                .filter(PersonaToolAllowlist.persona_id == persona_id)
+                .first()
+            )
+        except Exception:
+            self._fail_read("persona_tool_allowlists table is unavailable")
+            return False
+        if row is None or row.tool_names is None:
+            return False
+        if isinstance(row.tool_names, str) and not row.tool_names.strip():
+            return False
+        return _parse_name_list_strict(row.tool_names) is None
 
     def snapshot(self) -> dict:
         personas = []

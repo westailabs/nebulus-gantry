@@ -6,16 +6,21 @@ import logging
 from backend.services.audit_service import AuditWriteError
 from backend.services.chat_tools.allowlist import effective_tool_names
 from backend.services.chat_tools.constants import (
+    MAX_TOOL_CALLS_PER_RESPONSE,
     MAX_TOOL_CALLS_PER_STEP,
     MAX_TOOL_CALLS_PER_TURN,
     MAX_TOOL_STEPS,
     SAFE_AUDIT_FAILURE,
     SAFE_MAX_STEPS,
     SAFE_TOOL_FAILURE,
-    TOOL_CALL_CAPPED,
     TOOL_CALL_MALFORMED,
+    TOOL_CALLS_DROPPED,
 )
-from backend.services.chat_tools.executor import deny_tool_call, execute_tool_call
+from backend.services.chat_tools.executor import (
+    audit_dropped_calls,
+    deny_tool_call,
+    execute_tool_call,
+)
 from backend.services.chat_tools.registry import get_tool, openai_tool_schema
 from backend.services.chat_tools.settings_store import ChatToolsSettings
 from backend.services.llm_service import EMPTY_ANSWER_MESSAGE
@@ -97,41 +102,118 @@ async def run_tool_loop(
         if steps >= MAX_TOOL_STEPS:
             return SAFE_MAX_STEPS
 
-        history.append(_assistant_tool_message(completion.content, tool_calls))
-        for index, call in enumerate(tool_calls):
-            try:
-                result, ran = await _handle_one_call(
-                    call=call,
-                    index=index,
-                    calls_this_turn=calls_this_turn,
-                    db=db,
-                    user=user,
-                    conversation_id=conversation_id,
-                    persona_id=persona_id,
-                    total_bytes=total_bytes,
-                    ip_address=ip_address,
-                )
-            except AuditWriteError:
-                logger.exception("chat tool audit failed closed")
-                return SAFE_AUDIT_FAILURE
-            if ran:
-                calls_this_turn += 1
-            total_bytes += len(result.content.encode("utf-8"))
-            history.append(
+        try:
+            total_bytes, calls_this_turn = await _apply_tool_round(
+                history=history,
+                content=completion.content,
+                tool_calls=tool_calls,
+                calls_this_turn=calls_this_turn,
+                db=db,
+                user=user,
+                conversation_id=conversation_id,
+                persona_id=persona_id,
+                total_bytes=total_bytes,
+                ip_address=ip_address,
+            )
+        except AuditWriteError:
+            logger.exception("chat tool audit failed closed")
+            return SAFE_AUDIT_FAILURE
+        steps += 1
+
+
+async def _apply_tool_round(
+    *,
+    history: list[dict],
+    content: str | None,
+    tool_calls: list,
+    calls_this_turn: int,
+    db,
+    user,
+    conversation_id: int,
+    persona_id: int | None,
+    total_bytes: int,
+    ip_address: str | None,
+) -> tuple[int, int]:
+    """Handle one model tool-call round and append bounded history."""
+    bounded, dropped = _bound_tool_calls(tool_calls)
+    handled_calls: list[dict] = []
+    tool_messages: list[dict] = []
+    processed = 0
+
+    for index, call in enumerate(bounded):
+        if _round_is_capped(processed, calls_this_turn):
+            dropped += len(bounded) - index
+            break
+        result = await _handle_one_call(
+            call=call,
+            db=db,
+            user=user,
+            conversation_id=conversation_id,
+            persona_id=persona_id,
+            total_bytes=total_bytes,
+            ip_address=ip_address,
+        )
+        processed += 1
+        calls_this_turn += 1
+        total_bytes += len(result.content.encode("utf-8"))
+        if isinstance(call, dict):
+            handled_calls.append(call)
+            tool_messages.append(
                 {
                     "role": "tool",
                     "tool_call_id": _call_id(call),
                     "content": result.content,
                 }
             )
-        steps += 1
+
+    _append_round_history(history, content, handled_calls, tool_messages, dropped)
+    if dropped:
+        await audit_dropped_calls(
+            db=db,
+            user=user,
+            conversation_id=conversation_id,
+            dropped_count=dropped,
+            ip_address=ip_address,
+        )
+        notice = TOOL_CALLS_DROPPED
+        history.append({"role": "user", "content": notice})
+        total_bytes += len(notice.encode("utf-8"))
+    return total_bytes, calls_this_turn
+
+
+def _bound_tool_calls(tool_calls: list) -> tuple[list, int]:
+    """Drop an absurd tail before any per-call work."""
+    if len(tool_calls) <= MAX_TOOL_CALLS_PER_RESPONSE:
+        return list(tool_calls), 0
+    overflow = len(tool_calls) - MAX_TOOL_CALLS_PER_RESPONSE
+    return list(tool_calls[:MAX_TOOL_CALLS_PER_RESPONSE]), overflow
+
+
+def _round_is_capped(processed: int, calls_this_turn: int) -> bool:
+    return (
+        processed >= MAX_TOOL_CALLS_PER_STEP
+        or calls_this_turn >= MAX_TOOL_CALLS_PER_TURN
+    )
+
+
+def _append_round_history(
+    history: list[dict],
+    content: str | None,
+    handled_calls: list[dict],
+    tool_messages: list[dict],
+    dropped: int,
+) -> None:
+    if handled_calls:
+        history.append(_assistant_tool_message(content, handled_calls))
+        history.extend(tool_messages)
+        return
+    if dropped or content:
+        history.append({"role": "assistant", "content": content or ""})
 
 
 async def _handle_one_call(
     *,
     call,
-    index: int,
-    calls_this_turn: int,
     db,
     user,
     conversation_id: int,
@@ -140,7 +222,7 @@ async def _handle_one_call(
     ip_address: str | None,
 ):
     if not isinstance(call, dict):
-        result = await deny_tool_call(
+        return await deny_tool_call(
             db=db,
             user=user,
             conversation_id=conversation_id,
@@ -151,26 +233,9 @@ async def _handle_one_call(
             total_bytes_used=total_bytes,
             ip_address=ip_address,
         )
-        return result, False
 
     name, raw_args, _call_id_ignored = _normalize_call(call)
-    over_step = index >= MAX_TOOL_CALLS_PER_STEP
-    over_turn = calls_this_turn >= MAX_TOOL_CALLS_PER_TURN
-    if over_step or over_turn:
-        result = await deny_tool_call(
-            db=db,
-            user=user,
-            conversation_id=conversation_id,
-            name=name,
-            raw_arguments=raw_args,
-            outcome="call_cap",
-            message=TOOL_CALL_CAPPED,
-            total_bytes_used=total_bytes,
-            ip_address=ip_address,
-        )
-        return result, False
-
-    result = await execute_tool_call(
+    return await execute_tool_call(
         db=db,
         user=user,
         conversation_id=conversation_id,
@@ -180,7 +245,6 @@ async def _handle_one_call(
         total_bytes_used=total_bytes,
         ip_address=ip_address,
     )
-    return result, True
 
 
 def _assistant_tool_message(content: str | None, tool_calls: list) -> dict:

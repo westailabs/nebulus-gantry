@@ -23,6 +23,8 @@ def effective_tool_names(
     ]
     if store.failed:
         return []
+    if store.persona_allowlist_corrupt(persona_id):
+        return []
     persona = store.persona_allowlist(persona_id)
     if store.failed:
         return []
@@ -52,6 +54,8 @@ def is_call_allowed(
         return False, "settings_error"
     if name not in instance:
         return False, "instance_allowlist"
+    if store.persona_allowlist_corrupt(persona_id):
+        return False, "persona_allowlist"
     persona = store.persona_allowlist(persona_id)
     if store.failed:
         return False, "settings_error"

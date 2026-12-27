@@ -35,13 +35,18 @@ from backend.services.chat_tools.arithmetic import (  # noqa: E402
     evaluate_arithmetic,
 )
 from backend.services.chat_tools.constants import (  # noqa: E402
+    MAX_TOOL_CALLS_PER_RESPONSE,
     MAX_TOOL_CALLS_PER_STEP,
     MAX_TOOL_CALLS_PER_TURN,
     MAX_TOOL_STEPS,
+    TOOL_CALLS_DROPPED,
     TRUNCATION_MARKER,
 )
 from backend.services.chat_tools.deny import is_hard_denied  # noqa: E402
-from backend.services.chat_tools.executor import execute_tool_call  # noqa: E402
+from backend.services.chat_tools.executor import (  # noqa: E402
+    audit_tool_name,
+    execute_tool_call,
+)
 from backend.services.chat_tools.loop import run_tool_loop  # noqa: E402
 from backend.services.chat_tools.registry import REGISTRY, get_tool  # noqa: E402
 from backend.services.chat_tools.settings_store import ChatToolsSettings  # noqa: E402
@@ -235,6 +240,36 @@ class TestAllowlist:
         allowed, reason = is_call_allowed(store, persona.id, "get_current_time")
         assert allowed is False
         assert reason == "persona_allowlist"
+
+    def test_corrupt_persona_allowlist_denies_all(self, db):
+        store = _enable_tools(db)
+        persona = Persona(
+            user_id=None,
+            name="Corrupt",
+            system_prompt="hi",
+            temperature=0.7,
+        )
+        db.add(persona)
+        db.commit()
+        db.refresh(persona)
+        db.add(
+            PersonaToolAllowlist(
+                persona_id=persona.id,
+                tool_names="{not-json",
+            )
+        )
+        db.commit()
+        store = ChatToolsSettings(db)
+        assert store.persona_allowlist_corrupt(persona.id) is True
+        assert effective_tool_names(store, persona.id) == []
+        allowed, reason = is_call_allowed(store, persona.id, "calculator")
+        assert allowed is False
+        assert reason == "persona_allowlist"
+        other = ChatToolsSettings(db)
+        assert effective_tool_names(other, None) == [
+            "get_current_time",
+            "calculator",
+        ]
 
     def test_db_off_survives_env_on(self, db, monkeypatch):
         monkeypatch.setenv("GANTRY_CHAT_TOOLS_ENABLED", "true")
@@ -486,6 +521,19 @@ class TestExecutor:
         assert huge not in results[2].content
         assert len(results[2].content) < 256
 
+    def test_audit_name_redacts_pii_before_cut(self):
+        cases = (
+            ("a" * 59 + "-123-45-6789", "123-"),
+            ("a" * 57 + "-123-45-6789", "123-45"),
+            ("a" * 54 + "-jane@example.com", "jane@exam"),
+        )
+        for name, fragment in cases:
+            audited = audit_tool_name(name)
+            assert fragment not in audited
+            assert "123-45-6789" not in audited
+            assert "jane@example.com" not in audited
+            assert len(audited) <= 64
+
 
 class TestLoop:
     @pytest.mark.asyncio
@@ -664,8 +712,25 @@ class TestLoop:
         ran = [item for item in details if item["outcome"] in ("ok", "truncated")]
         capped = [item for item in details if item["outcome"] == "call_cap"]
         assert len(ran) == MAX_TOOL_CALLS_PER_STEP
-        assert len(capped) == 500 - MAX_TOOL_CALLS_PER_STEP
-        assert all(item["decision"] == "deny" for item in capped)
+        assert len(capped) == 1
+        assert capped[0]["decision"] == "deny"
+        assert capped[0]["dropped_count"] == 500 - MAX_TOOL_CALLS_PER_STEP
+        assert len(details) == MAX_TOOL_CALLS_PER_STEP + 1
+        second_messages = llm.complete_chat.await_args_list[1].args[0]
+        echoed = [
+            call
+            for message in second_messages
+            if message.get("role") == "assistant"
+            for call in (message.get("tool_calls") or [])
+        ]
+        tool_msgs = [m for m in second_messages if m.get("role") == "tool"]
+        dropped_notes = [
+            m for m in second_messages
+            if m.get("role") == "user" and m.get("content") == TOOL_CALLS_DROPPED
+        ]
+        assert len(echoed) == MAX_TOOL_CALLS_PER_STEP
+        assert len(tool_msgs) == MAX_TOOL_CALLS_PER_STEP
+        assert len(dropped_notes) == 1
 
     @pytest.mark.asyncio
     async def test_turn_cap_denies_later_calls(self, db, users):
@@ -715,7 +780,8 @@ class TestLoop:
         ran = [item for item in details if item["outcome"] in ("ok", "truncated")]
         capped = [item for item in details if item["outcome"] == "call_cap"]
         assert len(ran) == MAX_TOOL_CALLS_PER_TURN
-        assert len(capped) == MAX_TOOL_CALLS_PER_STEP
+        assert len(capped) == 1
+        assert capped[0]["dropped_count"] == MAX_TOOL_CALLS_PER_STEP
 
     @pytest.mark.asyncio
     async def test_non_object_tool_call_is_audited_malformed(self, db, users):
@@ -751,6 +817,111 @@ class TestLoop:
         assert len(details) == 2
         assert all(item["outcome"] == "malformed" for item in details)
         assert all(item["decision"] == "deny" for item in details)
+
+    @pytest.mark.asyncio
+    async def test_audit_rows_per_turn_are_bounded(self, db, users):
+        _enable_tools(db)
+        calls = [
+            {
+                "id": f"c{i}",
+                "function": {
+                    "name": "get_current_time",
+                    "arguments": "{}",
+                },
+            }
+            for i in range(500)
+        ]
+        llm = MagicMock()
+        llm.last_error = None
+        llm.complete_chat = AsyncMock(
+            side_effect=[
+                ChatCompletionResult(
+                    content="", tool_calls=calls, finish_reason="tool_calls"
+                ),
+                ChatCompletionResult(
+                    content="", tool_calls=calls, finish_reason="tool_calls"
+                ),
+                ChatCompletionResult(
+                    content="", tool_calls=calls, finish_reason="tool_calls"
+                ),
+                ChatCompletionResult(
+                    content="", tool_calls=calls, finish_reason="tool_calls"
+                ),
+                ChatCompletionResult(
+                    content="done", tool_calls=[], finish_reason="stop"
+                ),
+            ]
+        )
+        answer = await run_tool_loop(
+            llm=llm,
+            messages=[{"role": "user", "content": "time?"}],
+            db=db,
+            user=users["user"],
+            conversation_id=1,
+            persona_id=None,
+            model="test",
+            temperature=None,
+        )
+        assert answer == "done"
+        details = [json.loads(row.detail) for row in _tool_rows(db)]
+        ran = [item for item in details if item["outcome"] in ("ok", "truncated")]
+        capped = [item for item in details if item["outcome"] == "call_cap"]
+        # 4 rounds * (8 handled + 1 summary) is the hard upper bound here.
+        assert len(ran) == MAX_TOOL_CALLS_PER_TURN
+        assert len(capped) <= MAX_TOOL_STEPS
+        assert len(details) <= MAX_TOOL_CALLS_PER_TURN + MAX_TOOL_STEPS
+        assert all("dropped_count" in item for item in capped)
+
+    @pytest.mark.asyncio
+    async def test_five_hundred_malformed_calls_are_bounded(self, db, users):
+        _enable_tools(db)
+        llm = MagicMock()
+        llm.last_error = None
+        llm.complete_chat = AsyncMock(
+            side_effect=[
+                ChatCompletionResult(
+                    content="",
+                    tool_calls=["bad"] * 500,
+                    finish_reason="tool_calls",
+                ),
+                ChatCompletionResult(
+                    content="recovered",
+                    tool_calls=[],
+                    finish_reason="stop",
+                ),
+            ]
+        )
+        answer = await run_tool_loop(
+            llm=llm,
+            messages=[{"role": "user", "content": "hi"}],
+            db=db,
+            user=users["user"],
+            conversation_id=1,
+            persona_id=None,
+            model="test",
+            temperature=None,
+        )
+        assert answer == "recovered"
+        details = [json.loads(row.detail) for row in _tool_rows(db)]
+        malformed = [item for item in details if item["outcome"] == "malformed"]
+        capped = [item for item in details if item["outcome"] == "call_cap"]
+        assert len(malformed) == MAX_TOOL_CALLS_PER_STEP
+        assert len(capped) == 1
+        assert capped[0]["dropped_count"] == 500 - MAX_TOOL_CALLS_PER_STEP
+        assert len(details) == MAX_TOOL_CALLS_PER_STEP + 1
+        second_messages = llm.complete_chat.await_args_list[1].args[0]
+        echoed = [
+            call
+            for message in second_messages
+            if message.get("role") == "assistant"
+            for call in (message.get("tool_calls") or [])
+        ]
+        assert echoed == []
+        assert any(
+            m.get("role") == "user" and m.get("content") == TOOL_CALLS_DROPPED
+            for m in second_messages
+        )
+        assert MAX_TOOL_CALLS_PER_RESPONSE == 32
 
 
 class TestLLMComplete:

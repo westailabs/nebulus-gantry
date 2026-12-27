@@ -65,9 +65,9 @@ def truncate_output(text: str, cap_bytes: int) -> tuple[str, bool]:
 
 
 def audit_tool_name(name: object) -> str:
-    """Cap and redact a tool name before it is written to the audit table."""
+    """Redact a tool name, then cap it, before writing the audit table."""
     text = name if isinstance(name, str) else ""
-    return redact(text[:MAX_TOOL_NAME_CHARS])
+    return redact(text)[:MAX_TOOL_NAME_CHARS]
 
 
 def cap_model_text(text: str, total_bytes_used: int = 0) -> tuple[str, bool]:
@@ -173,6 +173,34 @@ async def deny_tool_call(
     )
 
 
+async def audit_dropped_calls(
+    *,
+    db,
+    user,
+    conversation_id: int,
+    dropped_count: int,
+    ip_address: str | None = None,
+) -> None:
+    """Write one summary audit row for calls dropped by the round/turn cap."""
+    AuditService(db).record_required(
+        "chat.tool",
+        user=user,
+        resource_type="conversation",
+        resource_id=conversation_id,
+        ip_address=ip_address,
+        detail={
+            "tool_name": "",
+            "args_sha256": hash_arguments({"dropped_count": dropped_count}),
+            "decision": "deny",
+            "allowed": False,
+            "latency_ms": 0,
+            "truncated": False,
+            "outcome": "call_cap",
+            "dropped_count": dropped_count,
+        },
+    )
+
+
 async def _run_allowed(spec: ToolSpec, raw_arguments) -> tuple[str, str, bool]:
     try:
         args = parse_arguments(raw_arguments)
@@ -234,6 +262,7 @@ __all__ = [
     "TOOL_CALL_CAPPED",
     "TOOL_CALL_MALFORMED",
     "ToolCallResult",
+    "audit_dropped_calls",
     "audit_tool_name",
     "deny_tool_call",
     "execute_tool_call",

@@ -9,6 +9,7 @@ ENV_CHAT_TOOLS_ENABLED = "GANTRY_CHAT_TOOLS_ENABLED"
 MAX_TOOL_STEPS = 4
 MAX_TOOL_CALLS_PER_STEP = 8
 MAX_TOOL_CALLS_PER_TURN = 16
+MAX_TOOL_CALLS_PER_RESPONSE = 32
 MAX_TOOL_NAME_CHARS = 64
 MAX_ARGUMENT_BYTES = 4096
 DEFAULT_OUTPUT_CAP_BYTES = 8192
@@ -33,3 +34,6 @@ GENERIC_TOOL_ERROR = "Tool error."
 TOOL_UNAVAILABLE = "Tool is not available."
 TOOL_CALL_CAPPED = "Tool call limit reached for this turn."
 TOOL_CALL_MALFORMED = "Tool call was malformed."
+TOOL_CALLS_DROPPED = (
+    "Some tool calls were dropped because the tool-call limit was reached."
+)
