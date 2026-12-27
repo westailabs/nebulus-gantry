@@ -1,6 +1,8 @@
 """Chat tool registry, allowlists, executor, and native tool loop."""
+import hashlib
 import json
 import os
+import re
 import time
 from dataclasses import replace
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -447,7 +449,8 @@ class TestExecutor:
         details = [json.loads(row.detail) for row in _tool_rows(db)]
         outcomes = {item["tool_name"]: item for item in details}
         assert outcomes["calculator"]["decision"] == "allow"
-        assert outcomes["shell"]["decision"] == "deny"
+        assert outcomes[audit_tool_name("shell")]["decision"] == "deny"
+        assert "shell" not in outcomes
 
     @pytest.mark.asyncio
     async def test_audit_failure_fails_closed(self, db, users):
@@ -522,98 +525,77 @@ class TestExecutor:
         assert "Tool error." in result.content
 
     @pytest.mark.asyncio
-    async def test_audit_redacts_and_caps_tool_name(self, db, users):
+    async def test_audit_hashes_unregistered_tool_name(self, db, users):
         _enable_tools(db)
-        ssn_name = "tool-123-45-6789"
-        email_name = "tool-user@example.com"
-        huge = "n" * 100_000
-        results = []
-        for name in (ssn_name, email_name, huge):
-            results.append(
-                await execute_tool_call(
-                    db=db,
-                    user=users["user"],
-                    conversation_id=1,
-                    persona_id=None,
-                    name=name,
-                    raw_arguments={},
-                )
-            )
-        details = [json.loads(row.detail) for row in _tool_rows(db)]
-        names = [item["tool_name"] for item in details]
-        assert "123-45-6789" not in json.dumps(names)
-        assert "user@example.com" not in json.dumps(names)
-        assert "[SSN]" in names[0]
-        assert "[EMAIL]" in names[1]
-        assert len(names[2]) <= 64
-        huge_result_row = details[2]
-        assert huge_result_row["decision"] == "deny"
-        assert huge not in results[2].content
-        assert len(results[2].content) < 256
-
-    def test_audit_name_redacts_pii_before_cut(self):
-        cases = (
-            ("a" * 59 + "-123-45-6789", "123-"),
-            ("a" * 57 + "-123-45-6789", "123-45"),
-            ("a" * 54 + "-jane@example.com", "jane@exam"),
+        raw_name = '"jane doe"@example.com'
+        result = await execute_tool_call(
+            db=db,
+            user=users["user"],
+            conversation_id=1,
+            persona_id=None,
+            name=raw_name,
+            raw_arguments={},
         )
-        for name, fragment in cases:
+        detail = json.loads(_tool_rows(db)[-1].detail)
+        assert detail["tool_name"] == audit_tool_name(raw_name)
+        assert detail["tool_name"].startswith("unknown:")
+        assert raw_name not in detail["tool_name"]
+        assert "jane" not in detail["tool_name"]
+        assert raw_name not in result.content
+        assert "jane" not in result.content
+
+    def test_registered_audit_name_is_stored_exactly(self):
+        assert audit_tool_name("calculator") == "calculator"
+        assert audit_tool_name("get_current_time") == "get_current_time"
+
+    def test_unregistered_audit_names_store_only_a_hash(self):
+        names = (
+            '"jane doe"@example.com',
+            "jane.o'brien@example.com",
+            "p" * 60 + "ab@nodotdomain",
+            "lookup_123-45-6789",
+            "@",
+        )
+        pattern = re.compile(r"^unknown:[0-9a-f]{12} len=\d+$")
+        for name in names:
             audited = audit_tool_name(name)
-            assert fragment not in audited
-            assert "123-45-6789" not in audited
-            assert "jane@example.com" not in audited
-            assert len(audited) <= 64
+            assert pattern.fullmatch(audited)
+            assert audited == (
+                "unknown:"
+                + hashlib.sha256(name.encode("utf-8")).hexdigest()[:12]
+                + f" len={len(name)}"
+            )
+            assert name not in audited
+            assert "@" not in audited
+            for fragment in (
+                "jane",
+                "doe",
+                "example",
+                "brien",
+                "lookup",
+                "123-45-6789",
+                "ab@nodotdomain",
+                "nodot",
+            ):
+                if fragment in name:
+                    assert fragment not in audited
 
-    def test_audit_name_redacts_glued_ssn_and_ein(self):
-        short_ssn = audit_tool_name("lookup_123-45-6789")
-        assert short_ssn == "lookup_[SSN]"
-        short_ein = audit_tool_name("lookup_12-3456789")
-        assert short_ein == "lookup_[EIN]"
+    def test_unregistered_audit_name_hash_is_deterministic(self):
+        name = "jane.o'brien@example.com"
+        assert audit_tool_name(name) == audit_tool_name(name)
 
-        boundary_ssn = audit_tool_name("a" * 60 + "_123-45-6789")
-        assert "123-45-6789" not in boundary_ssn
-        assert "123-" not in boundary_ssn
-        assert "123-45" not in boundary_ssn
-        assert not boundary_ssn.endswith("[SSN")
-        assert not boundary_ssn.endswith("[SS")
-        assert not boundary_ssn.endswith("[S")
-        assert len(boundary_ssn) <= 64
-
-        boundary_ein = audit_tool_name("a" * 60 + "_12-3456789")
-        assert "12-3456789" not in boundary_ein
-        assert "12-" not in boundary_ein
-        assert not boundary_ein.endswith("[EIN")
-        assert not boundary_ein.endswith("[EI")
-        assert not boundary_ein.endswith("[E")
-        assert len(boundary_ein) <= 64
-
-    def test_huge_tool_name_redacts_under_one_second(self):
+    def test_million_char_tool_name_hashes_under_one_second(self):
+        name = "n" * 1_000_000
         started = time.monotonic()
-        audited = audit_tool_name("n" * 100_000)
+        audited = audit_tool_name(name)
         elapsed = time.monotonic() - started
         assert elapsed < 1.0
-        assert len(audited) <= 64
-        assert audited == "n" * 64
-
-    def test_audit_name_redacts_email_without_dot_in_window(self):
-        probe = "y" * 55 + "jane@" + "d" * 400 + ".com"
-        dotless = "user@" + "d" * 80
-        late_dot = "ab@" + "x" * 400 + ".example.com"
-        for name in (probe, dotless, late_dot):
-            audited = audit_tool_name(name)
-            assert "@" not in audited
-            assert "jane@" not in audited
-            assert "user@" not in audited
-            assert "ab@" not in audited
-            assert "[EMAIL]" in audited
-            assert not audited.endswith("[EMAIL")
-            assert not audited.endswith("[EMAI")
-            assert not audited.endswith("[EMA")
-            assert not audited.endswith("[EM")
-            assert not audited.endswith("[E")
-            assert len(audited) <= 64
-        assert "[EMAIL]" in audit_tool_name(probe)
-        assert "@" not in audit_tool_name(probe)
+        assert audited == (
+            "unknown:"
+            + hashlib.sha256(name.encode("utf-8")).hexdigest()[:12]
+            + " len=1000000"
+        )
+        assert name not in audited
 
 
 class TestLoop:
@@ -746,7 +728,8 @@ class TestLoop:
         assert get_tool("shell") is None
         assert answer == "I cannot run shell commands."
         detail = json.loads(_tool_rows(db)[-1].detail)
-        assert detail["tool_name"] == "shell"
+        assert detail["tool_name"] == audit_tool_name("shell")
+        assert "shell" not in detail["tool_name"]
         assert detail["decision"] == "deny"
 
     @pytest.mark.asyncio

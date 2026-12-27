@@ -5,7 +5,6 @@ import asyncio
 import hashlib
 import json
 import logging
-import re
 import time
 from dataclasses import dataclass
 
@@ -15,14 +14,13 @@ from backend.services.chat_tools.arithmetic import ArithmeticError
 from backend.services.chat_tools.constants import (
     DEFAULT_OUTPUT_CAP_BYTES,
     GENERIC_TOOL_ERROR,
-    MAX_TOOL_NAME_CHARS,
     MAX_TOTAL_TOOL_TEXT_BYTES,
     TOOL_CALL_CAPPED,
     TOOL_CALL_MALFORMED,
     TOOL_UNAVAILABLE,
     TRUNCATION_MARKER,
 )
-from backend.services.chat_tools.registry import ToolSpec, get_tool
+from backend.services.chat_tools.registry import REGISTRY, ToolSpec, get_tool
 from backend.services.chat_tools.schema import (
     SchemaError,
     parse_arguments,
@@ -33,13 +31,7 @@ from backend.services.chat_tools.settings_store import ChatToolsSettings
 logger = logging.getLogger(__name__)
 
 UNTRUSTED_PREFIX = "[untrusted tool result]\n"
-TOOL_NAME_REDACT_WINDOW = 384
-_TOOL_NAME_REDACTIONS = (
-    (re.compile(r"(?<!\d)\d{3}-\d{2}-\d{4}(?!\d)"), "[SSN]"),
-    (re.compile(r"(?<!\d)\d{2}-\d{7}(?!\d)"), "[EIN]"),
-    (re.compile(r"[\w.+-]+@[\w-]+\.[\w.-]+"), "[EMAIL]"),
-)
-_REDACTION_MARKERS = ("[SSN]", "[EIN]", "[EMAIL]")
+UNKNOWN_TOOL_HASH_CHARS = 12
 
 
 @dataclass
@@ -73,34 +65,12 @@ def truncate_output(text: str, cap_bytes: int) -> tuple[str, bool]:
 
 
 def audit_tool_name(name: object) -> str:
-    """Redact a bounded tool-name window, then cap it for the audit table."""
+    """Store a registered tool name, or a hash of any other supplied name."""
     text = name if isinstance(name, str) else ""
-    window = text[:TOOL_NAME_REDACT_WINDOW]
-    for pattern, repl in _TOOL_NAME_REDACTIONS:
-        window = pattern.sub(repl, window)
-    cut = _drop_partial_redaction_marker(window[:MAX_TOOL_NAME_CHARS])
-    if "@" in cut:
-        cut = _redact_unmatched_email(cut)
-        cut = _drop_partial_redaction_marker(cut[:MAX_TOOL_NAME_CHARS])
-    return cut
-
-
-def _redact_unmatched_email(text: str) -> str:
-    """Replace a leftover @ and its local part through the end of the string."""
-    at = text.find("@")
-    start = at
-    while start > 0 and re.fullmatch(r"[\w.+-]", text[start - 1]):
-        start -= 1
-    return text[:start] + "[EMAIL]"
-
-
-def _drop_partial_redaction_marker(text: str) -> str:
-    """Drop a trailing incomplete marker left by the 64-character cut."""
-    for marker in _REDACTION_MARKERS:
-        for size in range(len(marker) - 1, 0, -1):
-            if text.endswith(marker[:size]):
-                return text[:-size]
-    return text
+    if text in REGISTRY:
+        return text
+    digest = hashlib.sha256(text.encode("utf-8")).hexdigest()[:UNKNOWN_TOOL_HASH_CHARS]
+    return f"unknown:{digest} len={len(text)}"
 
 
 def cap_model_text(text: str, total_bytes_used: int = 0) -> tuple[str, bool]:
