@@ -6,10 +6,13 @@ budget.
 """
 from __future__ import annotations
 
+import logging
 from functools import lru_cache
 from pathlib import Path
 
 from backend.version import APP_VERSION
+
+logger = logging.getLogger(__name__)
 
 ABOUT_TOKEN_CAP = 400
 ABOUT_START = "<!-- gantry-about:start -->"
@@ -76,3 +79,27 @@ def clear_help_cache() -> None:
     """Drop cached help text. Used by tests that rewrite the doc."""
     help_doc_text.cache_clear()
     about_gantry_block.cache_clear()
+
+
+_HELP_LOAD_ERRORS = (OSError, ValueError, UnicodeDecodeError)
+
+
+def optional_about_gantry_block() -> str | None:
+    """Return the About block, or None when the help doc cannot be used.
+
+    Chat keeps going with the persona prompt alone. Only expected load
+    failures are swallowed so unexpected bugs still surface.
+    """
+    try:
+        return about_gantry_block()
+    except _HELP_LOAD_ERRORS as exc:
+        logger.warning("Gantry help block unavailable: %s", exc)
+        return None
+
+
+def check_help_doc_at_startup() -> None:
+    """Log a help-doc problem at process start without aborting startup."""
+    try:
+        about_gantry_block()
+    except _HELP_LOAD_ERRORS as exc:
+        logger.warning("Gantry help doc check failed at startup: %s", exc)

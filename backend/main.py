@@ -38,6 +38,9 @@ async def lifespan(app: FastAPI):
             db.close()
     except Exception:  # pragma: no cover - startup best-effort
         pass
+    from backend.services.gantry_help import check_help_doc_at_startup
+
+    check_help_doc_at_startup()
     yield
     close_chroma_client()
     admin.shutdown_docker_service()

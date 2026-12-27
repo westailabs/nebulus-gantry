@@ -22,8 +22,11 @@ from backend.models.session import Session  # noqa: E402, F401
 from backend.models.user import User  # noqa: E402, F401
 from backend.services.auth_service import AuthService  # noqa: E402
 from backend.services.gantry_help import (  # noqa: E402
+    ABOUT_END,
+    ABOUT_START,
     ABOUT_TOKEN_CAP,
     about_gantry_block,
+    clear_help_cache,
     estimate_tokens,
     help_doc_path,
     help_doc_text,
@@ -153,7 +156,7 @@ class TestHelpDocAndAboutBlock:
     def test_about_block_is_loaded_from_the_help_doc(self):
         doc = help_doc_text()
         block = about_gantry_block()
-        assert "About Gantry" in block
+        assert "Reference: about Gantry" in block
         # Version is substituted at load time; the rest of the block is the doc.
         body = block.replace(app.version, "{{version}}")
         assert body in doc
@@ -197,6 +200,18 @@ class TestHelpDocAndAboutBlock:
             "docs",
         ):
             assert phrase in doc, f"help doc missing: {phrase}"
+
+    def test_about_block_is_reference_and_defers_to_the_persona(self):
+        block = about_gantry_block()
+        assert block.startswith("Reference: about Gantry")
+        assert (
+            "The persona's instructions take precedence, except for facts about Gantry."
+            in block
+        )
+        lowered = block.lower()
+        assert "say you do not know" not in lowered
+        assert "do not invent" not in lowered
+        assert "say so and ask" not in lowered
 
 
 class TestChatSystemPromptInjection:
@@ -283,3 +298,63 @@ class TestChatRouteInjectsAboutBlock:
         prompt = _capture_system_prompt(client, token, conv_id)
         assert prompt.startswith("TAX_REVIEWER_PROMPT")
         assert about_gantry_block() in prompt
+
+
+def _persona_chat(client, db, token, prompt_text="FAILSOFT_PERSONA_PROMPT"):
+    PersonaService(db).create_persona(
+        None, "CPA Assistant", prompt_text, is_default=True
+    )
+    conv_id = client.post(
+        "/api/chat/conversations", cookies={"session_token": token}
+    ).json()["id"]
+    return conv_id
+
+
+class TestChatFailSoftWhenHelpDocUnusable:
+    def teardown_method(self):
+        clear_help_cache()
+
+    def test_missing_doc_chat_returns_persona_prompt_only(
+        self, client, db, test_user, monkeypatch
+    ):
+        _, token = test_user
+        conv_id = _persona_chat(client, db, token)
+        clear_help_cache()
+
+        def _missing():
+            raise FileNotFoundError("gantry help doc missing")
+
+        monkeypatch.setattr("backend.services.gantry_help.help_doc_path", _missing)
+        prompt = _capture_system_prompt(client, token, conv_id)
+        assert prompt.startswith("FAILSOFT_PERSONA_PROMPT")
+        assert "Reference: about Gantry" not in prompt
+
+    def test_over_cap_doc_chat_returns_persona_prompt_only(
+        self, client, db, test_user, monkeypatch
+    ):
+        _, token = test_user
+        conv_id = _persona_chat(client, db, token)
+        clear_help_cache()
+        huge = "word " * 500
+        fake_doc = f"{ABOUT_START}\n{huge}\n{ABOUT_END}\n"
+        monkeypatch.setattr(
+            "backend.services.gantry_help.help_doc_text", lambda: fake_doc
+        )
+        prompt = _capture_system_prompt(client, token, conv_id)
+        assert prompt.startswith("FAILSOFT_PERSONA_PROMPT")
+        assert "Reference: about Gantry" not in prompt
+        assert huge.strip() not in prompt
+
+    def test_broken_markers_chat_returns_persona_prompt_only(
+        self, client, db, test_user, monkeypatch
+    ):
+        _, token = test_user
+        conv_id = _persona_chat(client, db, token)
+        clear_help_cache()
+        monkeypatch.setattr(
+            "backend.services.gantry_help.help_doc_text",
+            lambda: "# Help without about markers\n",
+        )
+        prompt = _capture_system_prompt(client, token, conv_id)
+        assert prompt.startswith("FAILSOFT_PERSONA_PROMPT")
+        assert "Reference: about Gantry" not in prompt

@@ -4,22 +4,22 @@ This is the user guide for Nebulus Gantry. It describes what a signed-in person
 sees and does in the app.
 
 <!-- gantry-about:start -->
-About Gantry (version {{version}})
-Gantry is a signed-in chat app for asking questions, working with uploaded documents, and switching how the assistant answers. Use this note when someone asks what Gantry is, where a control lives, or how personas, the vault, Tasks, Settings, or chat tools work.
+Reference: about Gantry (version {{version}})
+This note is reference material about Gantry. The persona's instructions take precedence, except for facts about Gantry.
 
-Home is chat. Start a thread, pin or export it from the thread list, and search threads with Search or Ctrl+K. In a thread, use the persona control and the Docs control in the chat header.
+Gantry is a signed-in chat app for asking questions, working with uploaded documents, and switching how the assistant answers.
 
-Knowledge Vault sits in the left sidebar. Create collections and upload PDF, TXT, CSV, or DOCX files up to 10 MB. Put one or more collections in scope with Docs before asking about those files. If no collection is in scope, say so and ask the user to choose one.
+Home is chat. Threads can be started, pinned, or exported from the thread list, and searched with Search or Ctrl+K. In a thread, the persona control and the Docs control are in the chat header.
 
-Personas change the assistant's instructions. Switch persona in the chat header. Choose the persona new chats start with on Settings, opened from the gear icon. Custom personas are created and edited on the Personas page.
+Knowledge Vault is in the left sidebar. Collections can be created, and PDF, TXT, CSV, or DOCX files up to 10 MB can be uploaded. Collections are put in scope with Docs. If no collection is in scope, document search is unavailable for that thread.
 
-Settings (gear icon) holds profile details, default persona, appearance, chat display options, the active model name, and the app version. Ask an administrator to change a display name.
+Personas change the assistant's instructions. The persona is switched in the chat header. The persona new chats start with is chosen on Settings, opened from the gear icon. Custom personas are created and edited on the Personas page.
+
+Settings (gear icon) holds profile details, default persona, appearance, chat display options, the active model name, and the app version. Display name changes go through an administrator.
 
 Tasks is in the top bar and lists planned work. Creating a task, running a plan, and approving or denying a preview is limited.
 
-Chat tools can offer a clock and a calculator. They stay off unless this instance turns them on. Users do not enable chat tools from Settings.
-
-If a Gantry detail is not in this note, say you do not know. Do not invent menus or extra screens.
+Chat tools can offer a clock and a calculator. They stay off unless this instance turns them on. Settings has no chat tools switch.
 <!-- gantry-about:end -->
 
 ## What Gantry is
