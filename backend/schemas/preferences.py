@@ -5,6 +5,9 @@ Unknown keys in storage are ignored on read and preserved on write.
 """
 from pydantic import BaseModel, Field
 
+# Persona IDs are SQLite INTEGER values (signed 64-bit).
+_MAX_PERSONA_ID = 2**63 - 1
+
 
 class UserPreferencesData(BaseModel):
     """Known preference keys stored in ``user_preferences.settings``."""
@@ -18,4 +21,8 @@ class UserPreferencesData(BaseModel):
 class UserPreferencesUpdate(BaseModel):
     """Partial update. Omitted fields are left unchanged."""
 
-    default_persona_id: int | None = None
+    default_persona_id: int | None = Field(
+        default=None,
+        ge=1,
+        le=_MAX_PERSONA_ID,
+    )

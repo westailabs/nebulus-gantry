@@ -216,6 +216,15 @@ class TestPreferenceRoutes:
         assert created.status_code == 200
         assert created.json()["persona_id"] == persona.id
 
+    def test_patch_rejects_persona_id_above_64_bits(self, client, db):
+        _, token = _make_user(db)
+        response = client.patch(
+            "/api/preferences",
+            json={"default_persona_id": 2**63},
+            cookies={"session_token": token},
+        )
+        assert response.status_code in (400, 422)
+
     def test_patch_rejects_invisible_persona(self, client, db):
         _, token_a = _make_user(db, "a@example.com")
         user_b, token_b = _make_user(db, "b@example.com")
@@ -237,6 +246,42 @@ class TestPreferenceRoutes:
         )
         assert ok.status_code == 200
         assert user_b.id is not None
+
+
+class TestAdminDeleteUserWithPreferences:
+    def test_delete_user_who_has_preferences(self, client, db):
+        _, admin_token = _make_user(db, "admin@example.com", role="admin")
+        user, user_token = _make_user(db, "prefs@example.com")
+        user_id = user.id
+        persona = PersonaService(db).create_persona(
+            None, "General Assistant", "Helpful"
+        )
+        saved = client.patch(
+            "/api/preferences",
+            json={"default_persona_id": persona.id},
+            cookies={"session_token": user_token},
+        )
+        assert saved.status_code == 200
+        assert (
+            db.query(UserPreference)
+            .filter(UserPreference.user_id == user_id)
+            .first()
+            is not None
+        )
+
+        response = client.delete(
+            f"/api/admin/users/{user_id}",
+            cookies={"session_token": admin_token},
+        )
+        assert response.status_code == 200
+        db.expire_all()
+        assert db.query(User).filter(User.id == user_id).first() is None
+        assert (
+            db.query(UserPreference)
+            .filter(UserPreference.user_id == user_id)
+            .first()
+            is None
+        )
 
 
 class TestUserPreferencesMigration:

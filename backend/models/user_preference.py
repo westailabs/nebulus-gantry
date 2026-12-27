@@ -2,7 +2,7 @@
 from datetime import datetime, timezone
 
 from sqlalchemy import Column, DateTime, ForeignKey, Integer, Text
-from sqlalchemy.orm import relationship
+from sqlalchemy.orm import backref, relationship
 
 from backend.database import Base
 
@@ -27,4 +27,11 @@ class UserPreference(Base):
         onupdate=lambda: datetime.now(timezone.utc),
     )
 
-    user = relationship("User", backref="preference_row")
+    user = relationship(
+        "User",
+        backref=backref(
+            "preference_row",
+            cascade="all, delete-orphan",
+            uselist=False,
+        ),
+    )
