@@ -213,6 +213,9 @@ def test_approval_plus_lines_stay_raw_inside_pem():
         "API_KEY=$API_KEY",
         "token = request.headers.get('X')",
         "secret: see docs",
+        "token = a.b",
+        "password = os.environ['X']",
+        "password = os.getenv('X')",
     ],
 )
 def test_comparisons_and_variable_assignments_do_not_warn(line):
@@ -226,6 +229,11 @@ def test_comparisons_and_variable_assignments_do_not_warn(line):
         "password: correcthorsebattery",
         "api_key: changeme",
         "password=lowercaseweak",
+        "password: hunter2secret # comment",
+        "api_key: hunter2secret # comment",
+        "password: correct.horse.battery",
+        "secret: x(y)",
+        "password = environment123",
     ],
 )
 def test_letters_only_unquoted_secrets_warn(line):

@@ -96,10 +96,16 @@ _WEAK_YAML = re.compile(
     r"""\s*:\s*([^\s'"$#][^\s#]*)"""
 )
 _NON_SECRET_LITERALS = frozenset({"none", "null", "nil", "true", "false", "undefined"})
-_DOTTED_REF = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)+$")
+_YAML_COMMENT = re.compile(r"\s+#.*$")
+_CODE_REF = re.compile(
+    r"""^(?:"""
+    r"""\$\{?[A-Za-z_][A-Za-z0-9_]*\}?"""
+    r"""|[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)+(?:\[[^\]]+\]|\([^)]*\))?"""
+    r"""|[A-Za-z_][A-Za-z0-9_]*\([^)]*\)"""
+    r""")$"""
+)
 _WEAK_BEARER = re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=\-]{8,}")
 _WEAK_URL = re.compile(r"(?i)[a-z][a-z0-9+.-]*://[^/\s:@]+:[^/\s@]+@")
-_UNQUOTED_SKIP = re.compile(r"[(\[]|request\.|os\.|getenv|environ")
 
 
 def _high_entropy(token: str) -> bool:
@@ -159,15 +165,16 @@ def high_confidence_secret(text: str) -> bool:
     return any(pattern.search(text) for pattern in _HIGH_CONFIDENCE)
 
 
-def _unquoted_literal(value: str) -> bool:
-    if not value or value.startswith("$") or _UNQUOTED_SKIP.search(value):
+def _plain_literal(value: str) -> bool:
+    if not value:
         return False
-    lowered = value.lower().rstrip(";,")
-    if lowered in _NON_SECRET_LITERALS:
+    return value.lower().rstrip(";,") not in _NON_SECRET_LITERALS
+
+
+def _code_literal(value: str) -> bool:
+    if not _plain_literal(value):
         return False
-    if _DOTTED_REF.match(value.rstrip(";,")):
-        return False
-    return True
+    return _CODE_REF.match(value.rstrip(";,")) is None
 
 
 def weak_secret_warning(text: str) -> bool:
@@ -177,12 +184,13 @@ def weak_secret_warning(text: str) -> bool:
     if _WEAK_ASSIGN.search(text) or _WEAK_JSON.search(text):
         return True
     unquoted = _WEAK_UNQUOTED.search(text)
-    if unquoted and _unquoted_literal(unquoted.group(2)):
+    if unquoted and _code_literal(unquoted.group(2)):
         return True
-    yaml_value = _WEAK_YAML.search(text)
-    if yaml_value and _unquoted_literal(yaml_value.group(2)):
+    yaml_text = _YAML_COMMENT.sub("", text)
+    yaml_value = _WEAK_YAML.search(yaml_text)
+    if yaml_value and _plain_literal(yaml_value.group(2)):
         # Prose such as "secret: see docs" is not a single secret token.
-        if not text[yaml_value.end():].strip():
+        if not yaml_text[yaml_value.end():].strip():
             return True
     if _WEAK_BEARER.search(text) or _WEAK_URL.search(text):
         return True
