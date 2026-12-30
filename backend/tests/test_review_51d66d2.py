@@ -209,12 +209,27 @@ def test_approval_plus_lines_stay_raw_inside_pem():
     [
         "if password == stored:",
         "token = None",
-        "token = stored",
         "password =",
+        "API_KEY=$API_KEY",
+        "token = request.headers.get('X')",
+        "secret: see docs",
     ],
 )
 def test_comparisons_and_variable_assignments_do_not_warn(line):
     assert weak_secret_warning(line) is False
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "password = huntersecret",
+        "password: correcthorsebattery",
+        "api_key: changeme",
+        "password=lowercaseweak",
+    ],
+)
+def test_letters_only_unquoted_secrets_warn(line):
+    assert weak_secret_warning(line) is True
 
 
 def test_unquoted_yaml_password_warns():

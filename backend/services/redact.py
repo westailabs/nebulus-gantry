@@ -96,7 +96,7 @@ _WEAK_YAML = re.compile(
     r"""\s*:\s*([^\s'"$#][^\s#]*)"""
 )
 _NON_SECRET_LITERALS = frozenset({"none", "null", "nil", "true", "false", "undefined"})
-_IDENT_REF = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_DOTTED_REF = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)+$")
 _WEAK_BEARER = re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=\-]{8,}")
 _WEAK_URL = re.compile(r"(?i)[a-z][a-z0-9+.-]*://[^/\s:@]+:[^/\s@]+@")
 _UNQUOTED_SKIP = re.compile(r"[(\[]|request\.|os\.|getenv|environ")
@@ -165,7 +165,7 @@ def _unquoted_literal(value: str) -> bool:
     lowered = value.lower().rstrip(";,")
     if lowered in _NON_SECRET_LITERALS:
         return False
-    if _IDENT_REF.match(value.rstrip(";,")) and not any(ch.isdigit() for ch in value):
+    if _DOTTED_REF.match(value.rstrip(";,")):
         return False
     return True
 
@@ -181,7 +181,9 @@ def weak_secret_warning(text: str) -> bool:
         return True
     yaml_value = _WEAK_YAML.search(text)
     if yaml_value and _unquoted_literal(yaml_value.group(2)):
-        return True
+        # Prose such as "secret: see docs" is not a single secret token.
+        if not text[yaml_value.end():].strip():
+            return True
     if _WEAK_BEARER.search(text) or _WEAK_URL.search(text):
         return True
     for match in _HIGH_ENTROPY.finditer(text):
