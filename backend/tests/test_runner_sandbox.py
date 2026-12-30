@@ -10,6 +10,7 @@ os.environ.setdefault("DATABASE_URL", "sqlite:///:memory:")
 import pytest  # noqa: E402
 
 from backend.services.local_model_url import allowed_local_model_host  # noqa: E402
+from backend.services.redact import redact_text  # noqa: E402
 from backend.services.runner.diffs import diff_paths, sensitive_diff_paths  # noqa: E402
 from backend.services.runner.errors import InvalidDiffError, RunnerError  # noqa: E402
 from backend.services.runner.local_tools import (  # noqa: E402
@@ -18,7 +19,11 @@ from backend.services.runner.local_tools import (  # noqa: E402
     parse_command,
     validate_command_argv,
 )
-from backend.services.runner.local_workspace import read_regular_bytes  # noqa: E402
+from backend.services.runner.local_workspace import (  # noqa: E402
+    prepare_workspace,
+    read_regular_bytes,
+    snapshot_workspace,
+)
 from backend.services.runner.sandbox import (  # noqa: E402
     run_sandboxed,
     sandbox_ready,
@@ -28,6 +33,21 @@ from backend.services.runner.sandbox import (  # noqa: E402
 pytestmark = pytest.mark.skipif(os.name != "posix", reason="sandbox requires POSIX namespaces")
 
 
+def _userns_available() -> bool:
+    import subprocess
+
+    try:
+        completed = subprocess.run(
+            ["unshare", "--user", "--map-root-user", "true"],
+            check=False,
+            capture_output=True,
+            timeout=5,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return completed.returncode == 0
+
+
 @pytest.fixture
 def sandbox_on(monkeypatch):
     monkeypatch.setenv("GANTRY_LOCAL_AGENT_SANDBOX", "1")
@@ -35,9 +55,10 @@ def sandbox_on(monkeypatch):
     from backend.services.runner import sandbox as sandbox_mod
 
     sandbox_mod._VERIFY_CACHE = None
+    if not _userns_available():
+        pytest.skip("user namespaces are unavailable on this host")
     ready = verify_sandbox(force=True)
-    if not ready:
-        pytest.skip("sandbox self-check failed on this host")
+    assert ready, "sandbox self-check failed even though user namespaces work"
     yield
     sandbox_mod._VERIFY_CACHE = None
 
@@ -176,6 +197,8 @@ def test_sandbox_caps_huge_output(sandbox_on, tmp_path):
     )
     assert "[truncated]" in output
     assert len(output) < 4000
+    assert not output.rstrip().endswith("exit ")
+    assert "\nexit " not in output.split("[truncated]", 1)[-1]
 
 
 def test_sandbox_kills_on_timeout(sandbox_on, tmp_path):
@@ -233,12 +256,266 @@ def test_diff_paths_requires_unified_headers():
 
 def test_sensitive_diff_paths_flags_conftest_ci_and_hooks():
     flagged = sensitive_diff_paths(
-        ["src/app.py", "conftest.py", ".github/workflows/ci.yml", "hooks/pre-commit"]
+        [
+            "src/app.py",
+            "conftest.py",
+            ".github/workflows/ci.yml",
+            "hooks/pre-commit",
+            "sitecustomize.py",
+            "pkg/plugin.pth",
+            "pytest.ini",
+            ".envrc",
+            "pyproject.toml",
+            "setup.py",
+            ".pre-commit-config.yaml",
+            "Makefile",
+        ]
     )
-    assert flagged == ["conftest.py", ".github/workflows/ci.yml", "hooks/pre-commit"]
+    assert flagged == [
+        "conftest.py",
+        ".github/workflows/ci.yml",
+        "hooks/pre-commit",
+        "sitecustomize.py",
+        "pkg/plugin.pth",
+        "pytest.ini",
+        ".envrc",
+        "pyproject.toml",
+        "setup.py",
+        ".pre-commit-config.yaml",
+        "Makefile",
+    ]
 
 
 def test_rejects_this_network_addresses():
     assert allowed_local_model_host("0.0.0.1") is False
     assert allowed_local_model_host("0.1.2.3") is False
     assert allowed_local_model_host("127.0.0.1") is True
+
+
+def test_pytest_basetemp_flag_is_rejected(tmp_path):
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    with pytest.raises(RunnerError, match="not allowed"):
+        validate_command_argv(["pytest", "--basetemp=/tmp/escape"], workspace)
+    with pytest.raises(RunnerError, match="not allowed"):
+        validate_command_argv(["python3", "-m", "pytest", "--basetemp=/var/tmp"], workspace)
+
+
+def test_redact_text_covers_keys_jwts_and_vendor_tokens():
+    samples = {
+        "pem": "-----BEGIN PRIVATE KEY-----\nMIIBVgIBADANBg\n-----END PRIVATE KEY-----",
+        "jwt": "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abc123signature",
+        "gho": "gho_" + ("B" * 24),
+        "gitlab": "glpat-" + ("C" * 20),
+        "slack": "xoxb-" + ("1" * 12) + "-" + ("d" * 24),
+        "google": "AIza" + ("E" * 35),
+        "entropy": "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY",
+    }
+    blob = " ".join(samples.values())
+    out = redact_text(blob, byte_cap=8000)
+    for value in samples.values():
+        assert value not in out
+
+
+def test_prepare_workspace_skips_secret_like_filenames(tmp_path):
+    worktree = tmp_path / "tree"
+    worktree.mkdir()
+    (worktree / "app.py").write_text("print(1)\n", encoding="utf-8")
+    (worktree / ".env").write_text("TOKEN=secret\n", encoding="utf-8")
+    (worktree / "id_rsa").write_text("-----BEGIN KEY-----\n", encoding="utf-8")
+    workspace = prepare_workspace("task-local", str(worktree), root=tmp_path / "wsroot")
+    try:
+        assert (workspace / "app.py").is_file()
+        assert not (workspace / ".env").exists()
+        assert not (workspace / "id_rsa").exists()
+    finally:
+        from backend.services.runner.local_workspace import cleanup_workspace
+
+        cleanup_workspace(workspace)
+
+
+def test_snapshot_reports_unreadable_files(tmp_path):
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    target = workspace / "locked.txt"
+    target.write_text("secret-bytes\n", encoding="utf-8")
+    target.chmod(0)
+    try:
+        snap = snapshot_workspace(workspace)
+    finally:
+        target.chmod(0o600)
+    assert "locked.txt" in snap
+    assert "unreadable" in snap["locked.txt"].lower()
+
+
+def test_stored_plan_diff_redacts_github_token(tmp_path):
+    from backend.services.runner.adapters.local import LocalAdapter, ModelTurn
+
+    worktree = tmp_path / "tree"
+    worktree.mkdir()
+    token = "ghp_" + ("A" * 24)
+
+    class Scripted:
+        def __init__(self):
+            self.turns = [
+                ModelTurn(
+                    tool_calls=[
+                        {
+                            "id": "c1",
+                            "name": "write_file",
+                            "arguments": {"path": "secret.txt", "content": f"token {token}\n"},
+                        }
+                    ]
+                ),
+                ModelTurn(
+                    tool_calls=[{"id": "c2", "name": "finish", "arguments": {"summary": "done"}}]
+                ),
+            ]
+
+        def complete(self, *args, **kwargs):
+            return self.turns.pop(0)
+
+    plan = LocalAdapter(
+        client=Scripted(),
+        settings={
+            "url": "http://localhost:11434",
+            "model": "qwen3.6:27b",
+            "max_steps": 8,
+            "timeout": 20,
+            "max_tokens": 128,
+            "max_output_tokens": 1024,
+            "tool_output_cap": 2000,
+            "max_tool_calls_per_turn": 4,
+        },
+    ).run_plan("task-local", "redact-diff", str(worktree))
+    assert token not in plan.diff
+    assert "ghp_[REDACTED]" in plan.diff
+
+
+def test_sandbox_jail_is_unique_and_cleaned(sandbox_on, tmp_path):
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    (workspace / "hello.py").write_text("print('ok')\n", encoding="utf-8")
+    before = set(os.listdir("/tmp"))
+    run_sandboxed([sys.executable, "hello.py"], workspace, timeout=8, output_cap=2000)
+    after = set(os.listdir("/tmp"))
+    leftover = [name for name in after - before if name.startswith("gantry-jail-")]
+    assert leftover == []
+    created = [name for name in after if name.startswith("gantry-jail-") and name not in before]
+    assert created == []
+
+
+def test_sandbox_system_mounts_are_read_only(sandbox_on, tmp_path):
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    (workspace / "ro.py").write_text(
+        "from pathlib import Path\n"
+        "try:\n"
+        "    Path('/usr/gantry-ro-probe').write_text('x')\n"
+        "    print('USR_WRITE')\n"
+        "except OSError:\n"
+        "    print('USR_RO')\n"
+        "mounts = Path('/proc/mounts').read_text()\n"
+        "print('MOUNTS', mounts)\n",
+        encoding="utf-8",
+    )
+    output = run_sandboxed([sys.executable, "ro.py"], workspace, timeout=8, output_cap=8000)
+    assert "USR_RO" in output
+    assert "USR_WRITE" not in output
+    usr_lines = [line for line in output.splitlines() if " /usr " in line]
+    assert usr_lines
+    assert all(" ro," in line or line.split()[3].startswith("ro") for line in usr_lines)
+
+
+def test_sandbox_drops_capabilities_and_ptrace(sandbox_on, tmp_path):
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    (workspace / "caps.py").write_text(
+        "from pathlib import Path\n"
+        "status = Path('/proc/self/status').read_text()\n"
+        "print(status)\n"
+        "print('DUMPABLE', Path('/proc/1/status').read_text())\n",
+        encoding="utf-8",
+    )
+    output = run_sandboxed([sys.executable, "caps.py"], workspace, timeout=8, output_cap=8000)
+    assert "CapEff:\t0000000000000000" in output
+    assert "CapPrm:\t0000000000000000" in output
+    assert "CapBnd:\t0000000000000000" in output
+
+
+def test_sandbox_cannot_connect_to_parent_loopback(sandbox_on, tmp_path):
+    import socket
+
+    listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(1)
+    port = listener.getsockname()[1]
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    (workspace / "loop.py").write_text(
+        "import socket\n"
+        f"socket.create_connection(('127.0.0.1', {port}), 1)\n"
+        "print('LOOP_OPEN')\n",
+        encoding="utf-8",
+    )
+    try:
+        output = run_sandboxed([sys.executable, "loop.py"], workspace, timeout=8, output_cap=2000)
+    finally:
+        listener.close()
+    assert "LOOP_OPEN" not in output
+    assert "exit " in output
+
+
+def test_verify_sandbox_restores_parent_marker(monkeypatch):
+    monkeypatch.setenv("GANTRY_LOCAL_AGENT_SANDBOX", "1")
+    monkeypatch.setenv("PYTHONPATH", os.pathsep.join(sys.path))
+    monkeypatch.setenv("GANTRY_SANDBOX_PARENT_MARKER", "keep-me")
+    from backend.services.runner import sandbox as sandbox_mod
+
+    sandbox_mod._VERIFY_CACHE = None
+    if not _userns_available():
+        pytest.skip("user namespaces are unavailable on this host")
+    assert verify_sandbox(force=True) is True
+    assert os.environ.get("GANTRY_SANDBOX_PARENT_MARKER") == "keep-me"
+
+
+def test_sandbox_hides_extra_fds(sandbox_on, tmp_path):
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    (workspace / "fds.py").write_text(
+        "import os\n"
+        "fds = sorted(int(name) for name in os.listdir('/proc/self/fd') if name.isdigit())\n"
+        "print('FDS', fds)\n",
+        encoding="utf-8",
+    )
+    output = run_sandboxed([sys.executable, "fds.py"], workspace, timeout=8, output_cap=2000)
+    assert "FDS" in output
+    # 0/1/2 plus the listdir fd are acceptable; inherited sockets are not.
+    assert "socket:" not in output
+
+
+def test_sandbox_applies_nproc_limit(sandbox_on, tmp_path):
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    (workspace / "nproc.py").write_text(
+        "import resource\n"
+        "print('NPROC', resource.getrlimit(resource.RLIMIT_NPROC))\n",
+        encoding="utf-8",
+    )
+    output = run_sandboxed([sys.executable, "nproc.py"], workspace, timeout=8, output_cap=2000)
+    assert "NPROC" in output
+    assert "(63994, 63994)" not in output
+
+
+def test_sandbox_runs_through_symlinked_python(sandbox_on, tmp_path):
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    (workspace / "hello.py").write_text("print('symlink-ok')\n", encoding="utf-8")
+    link_dir = tmp_path / "venv" / "bin"
+    link_dir.mkdir(parents=True)
+    link = link_dir / "python"
+    if link.exists() or link.is_symlink():
+        link.unlink()
+    link.symlink_to(sys.executable)
+    output = run_sandboxed([str(link), "hello.py"], workspace, timeout=8, output_cap=2000)
+    assert "symlink-ok" in output

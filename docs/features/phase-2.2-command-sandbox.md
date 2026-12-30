@@ -7,21 +7,37 @@ but only inside a verified sandbox. The sandbox is **off by default**.
 
 Each command runs in a throwaway Linux namespace jail: separate user namespace
 UID, no network, no parent environment, no parent `/proc`, and only that run's
-`0700` workspace mounted read-write. The runner image has no Docker socket, so
-this chunk uses process namespaces rather than a nested container.
+`0700` workspace mounted read-write. The parent creates a unique `0700`
+`mkdtemp` jail per command and deletes it in `finally`. The child `pivot_root`s
+into that jail, mounts a private tmpfs at `/tmp`, remounts system paths
+read-only, and drops every capability set. The runner image has no Docker
+socket, so this chunk uses process namespaces rather than a nested container.
+
+User namespaces inside the Docker `gantry-runner` service (`uid 10001`,
+`cap_drop: ALL`, `no-new-privileges`, read-only root) are **unverified** until
+they are smoke-tested on Nebulus. Do not enable `GANTRY_LOCAL_AGENT_SANDBOX`
+there until that smoke test passes.
 
 ## 2. Requirements
 
 - [x] `GANTRY_LOCAL_AGENT_SANDBOX` off by default
-- [x] Startup self-check: network blocked, parent env hidden, sibling workspace hidden
+- [x] Startup self-check: network blocked, parent loopback unreachable, parent
+      env hidden, sibling workspace hidden, system mounts read-only, no extra
+      fds or sockets, capabilities cleared
 - [x] `run_command` omitted unless the self-check passes
 - [x] Process-group kill on timeout (`start_new_session` + `killpg`)
-- [x] CPU, memory, pids, wall-clock, and output-size caps clamped to the run deadline
-- [x] Allowlist remains Python / pytest / unittest; no shell
+- [x] CPU, memory, pids, nproc, wall-clock, and output-size caps clamped to the
+      run deadline
+- [x] Allowlist remains Python / pytest / unittest; no shell; `--basetemp` and
+      other path-bearing pytest flags are refused
 - [x] Plumb N-A: `O_NOFOLLOW|O_NONBLOCK` opens, then `fstat` regular file with `nlink == 1`
 - [x] Plumb N-B: diffs require `---` / `+++` headers
 - [x] Lookout N6: reject `0.0.0.0/8`
-- [x] Lookout N3: flag `conftest.py`, CI workflows, and git hooks in the approval UI
+- [x] Lookout N3: flag `conftest.py`, CI workflows, git hooks, `sitecustomize.py`,
+      `.pth`, `pytest.ini`, `.envrc`, `pyproject.toml`, `setup.py`,
+      `.pre-commit-config.yaml`, and `Makefile` in the approval UI
+- [x] Stored diffs are scanned and redacted; secret-like filenames are not copied
+      into the workspace
 
 ## 3. Technical Implementation
 
@@ -30,6 +46,7 @@ this chunk uses process namespaces rather than a nested container.
 | Sandbox parent | `backend/services/runner/sandbox.py` |
 | Sandbox child | `backend/services/runner/sandbox_child.py` |
 | Tools | `backend/services/runner/local_tools.py` |
+| Redaction | `backend/services/redact.py` |
 | Approval UI | `frontend/src/pages/Tasks.tsx` |
 | Tests | `backend/tests/test_runner_sandbox.py` |
 
@@ -39,5 +56,5 @@ this chunk uses process namespaces rather than a nested container.
 - `python3 -m pytest backend/tests -v`
 - `flake8 backend`
 - `cd frontend && npx tsc -b && npm test && npm run lint && npm run build`
-- Nested Docker / `no-new-privileges` user-namespace behavior on Nebulus compose
-  is not available in every CI host
+- Live sandbox tests run (they do not skip) on hosts where user namespaces work
+- User namespaces inside Docker `gantry-runner` on Nebulus remain unverified

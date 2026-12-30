@@ -68,6 +68,20 @@ _CI_WORKFLOW_MARKERS = (
     "azure-pipelines.yml",
     "azure-pipelines.yaml",
 )
+_SENSITIVE_NAMES = frozenset({
+    "conftest.py",
+    "sitecustomize.py",
+    "pytest.ini",
+    ".envrc",
+    "pyproject.toml",
+    "setup.py",
+    ".pre-commit-config.yaml",
+    "makefile",
+    "pre-commit",
+    "pre-push",
+    "commit-msg",
+    "prepare-commit-msg",
+})
 
 
 def sensitive_diff_paths(paths: list[str]) -> list[str]:
@@ -76,7 +90,7 @@ def sensitive_diff_paths(paths: list[str]) -> list[str]:
     for path in paths:
         lowered = path.replace("\\", "/").lower()
         name = lowered.rsplit("/", 1)[-1]
-        if name == "conftest.py":
+        if name in _SENSITIVE_NAMES or name.endswith(".pth"):
             flagged.append(path)
             continue
         if any(marker in lowered for marker in _CI_WORKFLOW_MARKERS):
@@ -87,7 +101,6 @@ def sensitive_diff_paths(paths: list[str]) -> list[str]:
             or "/hooks/" in f"/{lowered}"
             or lowered.startswith(".husky/")
             or "/.husky/" in f"/{lowered}"
-            or name in {"pre-commit", "pre-push", "commit-msg", "prepare-commit-msg"}
         ):
             flagged.append(path)
     return flagged

@@ -25,7 +25,7 @@ and network tools. Command execution is phase 2.2 and stays off unless
 - [x] Model URL allowlist shared with vision: loopback, `ollama`, or private
       hosts; unwrap IPv4-mapped IPv6; reject unspecified, link-local, multicast,
       and reserved addresses; `trust_env=False`
-- [x] Tool output and summaries redacted before preview storage
+- [x] Tool output, summaries, and stored diffs redacted before preview storage
 - [x] Tests with a fake model client (no real Ollama in CI)
 - [x] Docs for adapter limits and env vars
 

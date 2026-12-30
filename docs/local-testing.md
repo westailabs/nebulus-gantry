@@ -140,21 +140,28 @@ Limits (override with env vars):
 
 `GANTRY_LOCAL_AGENT_URL` defaults to `http://localhost:11434` in code. The host
 must be loopback, `ollama`, or a private address. Unspecified, link-local,
-multicast, reserved, and IPv4-mapped public addresses are refused. The HTTP
-client that talks to the model sets `trust_env=False`. With the compose
+multicast, reserved, `0.0.0.0/8`, and IPv4-mapped public addresses are refused.
+The HTTP client that talks to the model sets `trust_env=False`. With the compose
 `ollama` profile, set `GANTRY_LOCAL_AGENT_URL=http://ollama:11434` and pull
 `qwen3.6:27b` after seeding. File tools stay inside the per-run directory under
 `GANTRY_LOCAL_AGENT_WORKSPACE_ROOT` (compose default `/tmp/gantry-local-agent`
 on the runner tmpfs). Absolute paths, `..`, `.git`, dead or escaping symlinks,
 hard links, FIFOs, and other non-regular files are refused. File opens use
-`O_NOFOLLOW|O_NONBLOCK` and then `fstat`. The file tools themselves make no
+`O_NOFOLLOW|O_NONBLOCK` and then `fstat`. Secret-like files such as `.env` and
+`id_rsa` are not copied into the workspace. The file tools themselves make no
 network calls. The adapter's model client is the OpenAI-compatible request to
-`GANTRY_LOCAL_AGENT_URL`. Sandboxed commands have no network. Tool output and
-the finish summary are passed through `redact_text` before they are stored in
-the preview or shown in the Tasks UI. The approval UI flags `conftest.py`, CI
-workflow files, and git hooks. This chunk does not add git push or GitHub
-tokens. The runner still has no Docker socket; the command sandbox is a
-namespace jail, not a nested container.
+`GANTRY_LOCAL_AGENT_URL`. Sandboxed commands have no network. Each command gets
+a unique `0700` jail that is deleted afterwards. Tool output, the finish
+summary, and the stored diff are passed through secret redaction before they
+are stored in the preview or shown in the Tasks UI. The approval UI flags
+`conftest.py`, CI workflow files, git hooks, and other files that can change
+test or install behavior (`sitecustomize.py`, `.pth`, `pytest.ini`, `.envrc`,
+`pyproject.toml`, `setup.py`, `.pre-commit-config.yaml`, `Makefile`). This
+chunk does not add git push or GitHub tokens. The runner still has no Docker
+socket; the command sandbox is a namespace jail, not a nested container.
+User namespaces inside the Docker `gantry-runner` container are unverified
+until they are smoke-tested on Nebulus. Keep `GANTRY_LOCAL_AGENT_SANDBOX` off
+there until that smoke test passes.
 
 ### Host LLM / egress (opt-in)
 

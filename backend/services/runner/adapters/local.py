@@ -2,8 +2,8 @@
 
 The adapter never writes the git worktree. It copies the worktree into a
 unique per-run workspace, lets the model call file tools, then returns a
-unified diff plus a step log for the existing preview flow. Command
-execution is not available in this chunk.
+unified diff plus a step log for the existing preview flow. ``run_command``
+is offered only when the verified sandbox self-check passes.
 """
 from __future__ import annotations
 
@@ -17,7 +17,7 @@ from typing import Any, Protocol
 import httpx
 
 from backend.services.local_model_url import LocalModelUrlError, validate_local_model_url
-from backend.services.redact import redact_text
+from backend.services.redact import redact_secrets, redact_text
 from backend.services.runner.adapters.base import PlanResult
 from backend.services.runner.diffs import make_delete_diff, make_file_diff
 from backend.services.runner.errors import RunnerError
@@ -351,7 +351,7 @@ class LocalAdapter:
             )
             steps, summary = self._run_loop(prompt, runtime, config)
             after = snapshot_workspace(workspace)
-            diff = workspace_diff(before, after)
+            diff = redact_secrets(workspace_diff(before, after))
             if not diff.strip():
                 raise LocalAgentError("Local agent produced no file changes")
             return PlanResult(

@@ -860,8 +860,10 @@ The local adapter copies the worktree into a unique per-run scratch workspace,
 runs list/read/write/finish tools, and offers sandboxed `run_command` only when
 `GANTRY_LOCAL_AGENT_SANDBOX` is on and the self-check passes. It then returns
 the diff and step log. Worktrees stay read-only until `gantry-apply` applies an
-approved preview. The approval UI flags `conftest.py`, CI workflows, and git
-hooks.
+approved preview. The approval UI flags `conftest.py`, CI workflows, git hooks,
+and other files that can change test or install behavior. Stored diffs are
+redacted before preview storage. User namespaces inside Docker `gantry-runner`
+are unverified until a Nebulus smoke test.
 See `docs/local-testing.md` for adapter env vars and limits.
 
 ## Future Architecture Considerations

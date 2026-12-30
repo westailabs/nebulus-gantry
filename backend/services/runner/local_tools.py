@@ -158,7 +158,13 @@ def validate_command_argv(argv: list[str], workspace: Path) -> list[str]:
 def _validate_pytest_args(args: list[str], workspace: Path) -> None:
     for arg in args:
         if arg.startswith("-"):
-            if ".." in arg or arg.startswith("/") or "\\" in arg:
+            if (
+                ".." in arg
+                or arg.startswith("/")
+                or "\\" in arg
+                or "/" in arg
+                or arg.split("=", 1)[0] in {"--basetemp", "--rootdir", "--confcutdir"}
+            ):
                 raise RunnerError(f"pytest argument is not allowed: {arg!r}")
             continue
         if arg.startswith("/") or ".." in Path(arg).parts or "\\" in arg:

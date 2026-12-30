@@ -4,9 +4,28 @@ from __future__ import annotations
 import re
 
 _REDACTIONS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (
+        re.compile(
+            r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----",
+            re.DOTALL,
+        ),
+        "[PRIVATE_KEY_REDACTED]",
+    ),
+    (
+        re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b"),
+        "[JWT_REDACTED]",
+    ),
     (re.compile(r"\bsk-[A-Za-z0-9_\-]{8,}"), "sk-[REDACTED]"),
     (re.compile(r"\bghp_[A-Za-z0-9_]{20,}"), "ghp_[REDACTED]"),
+    (re.compile(r"\bgho_[A-Za-z0-9_]{20,}"), "gho_[REDACTED]"),
+    (re.compile(r"\bghu_[A-Za-z0-9_]{20,}"), "ghu_[REDACTED]"),
+    (re.compile(r"\bghs_[A-Za-z0-9_]{20,}"), "ghs_[REDACTED]"),
+    (re.compile(r"\bghr_[A-Za-z0-9_]{20,}"), "ghr_[REDACTED]"),
     (re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}"), "github_pat_[REDACTED]"),
+    (re.compile(r"\bglpat-[A-Za-z0-9_\-]{16,}"), "glpat-[REDACTED]"),
+    (re.compile(r"\bxox[baprs]-[A-Za-z0-9\-]{10,}"), "xox-[REDACTED]"),
+    (re.compile(r"\bAIza[0-9A-Za-z_\-]{20,}"), "AIza[REDACTED]"),
+    (re.compile(r"\bya29\.[0-9A-Za-z_\-]{20,}"), "ya29.[REDACTED]"),
     (re.compile(r"\bxai-[A-Za-z0-9_\-]{20,}"), "xai-[REDACTED]"),
     # AWS access key IDs (AKIA… / ASIA…), case-insensitive (R3-4).
     (
@@ -42,13 +61,37 @@ _REDACTIONS: tuple[tuple[re.Pattern[str], str], ...] = (
 )
 
 DEFAULT_BYTE_CAP = 2000
+_HIGH_ENTROPY = re.compile(r"(?<![A-Za-z0-9+/=_\-])([A-Za-z0-9+/=_\-]{32,})(?![A-Za-z0-9+/=_\-])")
+
+
+def _high_entropy(token: str) -> bool:
+    classes = (
+        any(char.islower() for char in token),
+        any(char.isupper() for char in token),
+        any(char.isdigit() for char in token),
+        any(char in "+/=_-" for char in token),
+    )
+    return sum(classes) >= 3
+
+
+def redact_secrets(text: str) -> str:
+    """Mask secrets without applying the log byte cap."""
+    out = text
+    for pattern, repl in _REDACTIONS:
+        out = pattern.sub(repl, out)
+
+    def _replace(match: re.Match[str]) -> str:
+        token = match.group(1)
+        if _high_entropy(token):
+            return "[HIGH_ENTROPY_REDACTED]"
+        return token
+
+    return _HIGH_ENTROPY.sub(_replace, out)
 
 
 def redact_text(text: str, *, byte_cap: int = DEFAULT_BYTE_CAP) -> str:
     """Mask secrets and truncate to ``byte_cap`` UTF-8 bytes."""
-    out = text
-    for pattern, repl in _REDACTIONS:
-        out = pattern.sub(repl, out)
+    out = redact_secrets(text)
     encoded = out.encode("utf-8")
     if len(encoded) > byte_cap:
         out = encoded[:byte_cap].decode("utf-8", errors="ignore") + "…[truncated]"

@@ -332,7 +332,7 @@ class TestWorkspaceSandbox:
         piped = runtime.execute("read_file", {"path": "pipe"})
         assert piped.startswith("error:")
         snap = snapshot_workspace(workspace)
-        assert "bin.dat" not in snap
+        assert snap.get("bin.dat") == "[unreadable: not utf-8]"
         assert "pipe" not in snap
         assert stat.S_ISFIFO(fifo.stat().st_mode)
 
