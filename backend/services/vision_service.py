@@ -6,8 +6,10 @@ itself stays on the text-only model configured by ``NEBULUS_LLM_URL``.
 from __future__ import annotations
 
 import base64
+import ipaddress
 import logging
 import os
+from urllib.parse import urlparse
 
 import httpx
 
@@ -41,6 +43,31 @@ def _int_env(name: str, default: int, minimum: int = 1) -> int:
     return max(minimum, value)
 
 
+def _allowed_vision_host(hostname: str) -> bool:
+    host = (hostname or "").strip().lower().rstrip(".")
+    if host in {"localhost", "ollama"}:
+        return True
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    return bool(address.is_loopback or address.is_private)
+
+
+def validate_vision_url(url: str) -> str:
+    """Allow only loopback, ollama, or private vision hosts."""
+    parsed = urlparse(url)
+    if parsed.scheme not in {"http", "https"}:
+        raise VisionError("Vision URL must use HTTP on a local or private host.")
+    if parsed.username or parsed.password:
+        raise VisionError("Vision URL must not include credentials.")
+    if not _allowed_vision_host(parsed.hostname or ""):
+        raise VisionError(
+            "Vision URL must point at loopback, ollama, or a private host."
+        )
+    return url
+
+
 def vision_settings() -> dict:
     """Return vision URL, model, timeout seconds, and PDF page cap."""
     url = (os.getenv("NEBULUS_VISION_URL") or DEFAULT_VISION_URL).strip().rstrip("/")
@@ -71,6 +98,7 @@ def describe_image(image_bytes: bytes, mime: str = "image/png") -> str:
     """
     del mime  # The native Ollama payload only needs base64 image bytes.
     settings = vision_settings()
+    validate_vision_url(settings["url"])
     endpoint = f"{settings['url']}/api/generate"
     payload = {
         "model": settings["model"],
@@ -80,7 +108,7 @@ def describe_image(image_bytes: bytes, mime: str = "image/png") -> str:
     }
     timeout = httpx.Timeout(settings["timeout"], connect=10.0)
     try:
-        with httpx.Client(timeout=timeout) as client:
+        with httpx.Client(timeout=timeout, trust_env=False) as client:
             response = client.post(endpoint, json=payload)
     except httpx.TimeoutException as exc:
         raise VisionError(

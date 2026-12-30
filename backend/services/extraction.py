@@ -9,6 +9,8 @@ from __future__ import annotations
 import csv
 import io
 import logging
+import math
+import zipfile
 
 from backend.services.vision_service import VisionError, describe_image, vision_settings
 
@@ -16,6 +18,25 @@ logger = logging.getLogger(__name__)
 
 LOW_TEXT_CHARS = 40
 IMAGE_TYPES = {"png", "jpeg", "jpg", "webp", "gif"}
+OFFICE_TYPES = {"docx", "xlsx", "pptx"}
+
+MAX_ZIP_ENTRIES = 2000
+MAX_ZIP_UNCOMPRESSED = 100 * 1024 * 1024
+MAX_ZIP_RATIO = 200
+MAX_EXTRACTED_CHARS = 1_000_000
+MAX_PDF_PAGES = 200
+MAX_RENDER_PIXELS = 40_000_000
+MAX_PPTX_GROUP_DEPTH = 8
+PDF_RENDER_SCALE = 2
+ZIP_READ_CHUNK = 64 * 1024
+
+_PIL_FORMATS = {
+    "png": "PNG",
+    "jpeg": "JPEG",
+    "jpg": "JPEG",
+    "webp": "WEBP",
+    "gif": "GIF",
+}
 
 
 class ExtractionError(ValueError):
@@ -41,18 +62,57 @@ def extract_document(content: bytes, content_type: str, filename: str = "") -> s
         kind = "jpeg"
     label = filename or kind or "file"
     try:
+        assert_magic_bytes(content, kind)
         text = _extract_by_type(content, kind)
+        text = _cap_extracted_text(text)
     except ExtractionError:
         raise
     except VisionError as exc:
         raise ExtractionError(str(exc)) from exc
     except Exception as exc:
-        logger.error("Failed to extract text from %s: %s", label, exc)
-        raise ExtractionError(f"Failed to extract text from {label}: {exc}") from exc
+        logger.error("Failed to extract text from %s: %s", label, type(exc).__name__)
+        raise ExtractionError(f"Failed to extract text from {label}.") from exc
 
     if not (text or "").strip():
         raise ExtractionError("No text could be extracted from the document")
     return text.strip()
+
+
+def assert_magic_bytes(content: bytes, kind: str) -> None:
+    """Reject uploads whose bytes do not match the declared type."""
+    kind = "jpeg" if kind == "jpg" else kind
+    if kind in OFFICE_TYPES:
+        if not content.startswith(b"PK"):
+            raise ExtractionError("File content does not match the Office document type.")
+        return
+    if kind == "pdf":
+        if not content.lstrip().startswith(b"%PDF"):
+            raise ExtractionError("File content does not match the PDF type.")
+        return
+    if kind in IMAGE_TYPES:
+        if not _image_magic_ok(content, kind):
+            raise ExtractionError("File content does not match the image type.")
+        return
+    if kind in {"txt", "csv"}:
+        if b"\x00" in content[:4096]:
+            raise ExtractionError("Text files cannot contain binary data.")
+        return
+    raise ExtractionError(
+        f"Unsupported file type: {kind or 'unknown'}. "
+        "Allowed: PDF, DOCX, XLSX, PPTX, TXT, CSV, PNG, JPG, WEBP, GIF."
+    )
+
+
+def _image_magic_ok(content: bytes, kind: str) -> bool:
+    if kind == "png":
+        return content.startswith(b"\x89PNG\r\n\x1a\n")
+    if kind == "jpeg":
+        return content.startswith(b"\xff\xd8\xff")
+    if kind == "gif":
+        return content.startswith(b"GIF87a") or content.startswith(b"GIF89a")
+    if kind == "webp":
+        return len(content) >= 12 and content.startswith(b"RIFF") and content[8:12] == b"WEBP"
+    return False
 
 
 def _extract_by_type(content: bytes, kind: str) -> str:
@@ -78,10 +138,7 @@ def _decode_text(content: bytes) -> str:
     try:
         return content.decode("utf-8")
     except UnicodeDecodeError:
-        try:
-            return content.decode("latin-1")
-        except Exception as exc:
-            raise ExtractionError(f"Failed to decode text file: {exc}") from exc
+        return content.decode("latin-1")
 
 
 def _csv_as_text(content: bytes) -> str:
@@ -92,7 +149,59 @@ def _csv_as_text(content: bytes) -> str:
     return "\n".join(",".join(row) for row in rows)
 
 
+def inspect_office_zip(content: bytes) -> None:
+    """Reject Office zips that expand too far or contain too many parts."""
+    if not content.startswith(b"PK"):
+        raise ExtractionError("File content does not match the Office document type.")
+    try:
+        archive = zipfile.ZipFile(io.BytesIO(content))
+    except zipfile.BadZipFile as exc:
+        raise ExtractionError("Office document is not a valid zip archive.") from exc
+    with archive:
+        entries = archive.infolist()
+        if len(entries) > MAX_ZIP_ENTRIES:
+            raise ExtractionError("Office document has too many internal files.")
+        total = 0
+        for info in entries:
+            total += _read_zip_entry(archive, info, total)
+            if total > MAX_ZIP_UNCOMPRESSED:
+                raise ExtractionError(
+                    "Office document expands beyond the 100 MB limit."
+                )
+
+
+def _read_zip_entry(archive: zipfile.ZipFile, info: zipfile.ZipInfo, total: int) -> int:
+    if info.flag_bits & 0x1:
+        raise ExtractionError("Encrypted Office documents are not supported.")
+    read = 0
+    compressed = info.compress_size
+    try:
+        with archive.open(info, "r") as handle:
+            while True:
+                chunk = handle.read(ZIP_READ_CHUNK)
+                if not chunk:
+                    break
+                read += len(chunk)
+                if total + read > MAX_ZIP_UNCOMPRESSED:
+                    raise ExtractionError(
+                        "Office document expands beyond the 100 MB limit."
+                    )
+                if compressed > 0 and (read / compressed) > MAX_ZIP_RATIO:
+                    raise ExtractionError(
+                        "Office document compression ratio is too high."
+                    )
+    except ExtractionError:
+        raise
+    except Exception as exc:
+        logger.error("Failed to inspect Office zip entry: %s", type(exc).__name__)
+        raise ExtractionError("Office document could not be read safely.") from exc
+    if compressed == 0 and read > 0:
+        raise ExtractionError("Office document compression ratio is too high.")
+    return read
+
+
 def _extract_docx(content: bytes) -> str:
+    inspect_office_zip(content)
     from docx import Document as DocxDocument
     from docx.oxml.ns import qn
     from docx.table import Table
@@ -108,6 +217,7 @@ def _extract_docx(content: bytes) -> str:
         elif child.tag == qn("w:tbl"):
             table = Table(child, doc)
             parts.append(_table_as_text(table))
+        _cap_extracted_text("\n\n".join(parts))
     return "\n\n".join(part for part in parts if part.strip())
 
 
@@ -120,30 +230,49 @@ def _table_as_text(table) -> str:
 
 
 def _extract_xlsx(content: bytes) -> str:
+    inspect_office_zip(content)
+    _harden_xlsx_xml()
     from openpyxl import load_workbook
 
     workbook = load_workbook(io.BytesIO(content), data_only=True, read_only=True)
     parts: list[str] = []
+    chars = 0
     try:
         for sheet in workbook.worksheets:
             parts.append(f"Sheet: {sheet.title}")
             for row in sheet.iter_rows(values_only=True):
                 values = ["" if cell is None else str(cell) for cell in row]
                 if any(value.strip() for value in values):
-                    parts.append("\t".join(values))
+                    line = "\t".join(values)
+                    chars += len(line)
+                    if chars > MAX_EXTRACTED_CHARS:
+                        raise ExtractionError(
+                            "Extracted text exceeds the document size limit."
+                        )
+                    parts.append(line)
     finally:
         workbook.close()
     return "\n".join(parts)
 
 
+def _harden_xlsx_xml() -> None:
+    try:
+        import defusedxml
+        from defusedxml.common import DefusedXmlException  # noqa: F401
+    except ImportError as exc:
+        raise ExtractionError("Spreadsheet parsing is not available.") from exc
+    defusedxml.defuse_stdlib()
+
+
 def _extract_pptx(content: bytes) -> str:
+    inspect_office_zip(content)
     from pptx import Presentation
 
     presentation = Presentation(io.BytesIO(content))
     parts: list[str] = []
     for index, slide in enumerate(presentation.slides, start=1):
         parts.append(f"Slide {index}")
-        for shape in slide.shapes:
+        for shape in _walk_shapes(slide.shapes):
             if getattr(shape, "has_text_frame", False):
                 text = shape.text_frame.text.strip()
                 if text:
@@ -155,13 +284,31 @@ def _extract_pptx(content: bytes) -> str:
             notes = notes_slide.notes_text_frame.text.strip()
             if notes:
                 parts.append(f"Notes: {notes}")
+        _cap_extracted_text("\n\n".join(parts))
     return "\n\n".join(parts)
+
+
+def _walk_shapes(shapes, depth: int = 0):
+    from pptx.enum.shapes import MSO_SHAPE_TYPE
+
+    if depth > MAX_PPTX_GROUP_DEPTH:
+        raise ExtractionError("This presentation has groups nested too deeply.")
+    for shape in shapes:
+        if shape.shape_type == MSO_SHAPE_TYPE.GROUP:
+            yield from _walk_shapes(shape.shapes, depth + 1)
+        else:
+            yield shape
 
 
 def _extract_pdf(content: bytes) -> str:
     from pypdf import PdfReader
 
     reader = PdfReader(io.BytesIO(content))
+    if len(reader.pages) > MAX_PDF_PAGES:
+        raise ExtractionError(
+            f"This PDF has {len(reader.pages)} pages, which exceeds the "
+            f"{MAX_PDF_PAGES}-page limit."
+        )
     page_texts: list[str] = []
     vision_pages: list[int] = []
     for index, page in enumerate(reader.pages):
@@ -177,36 +324,71 @@ def _extract_pdf(content: bytes) -> str:
             f"which exceeds the vision page cap of {max_pages}."
         )
 
-    rendered = _render_pdf_pages(content, vision_pages) if vision_pages else {}
     parts: list[str] = []
     for index, text in enumerate(page_texts):
-        if index in rendered:
-            vision_text = _vision_or_raise(rendered[index])
+        if index in vision_pages:
+            png_bytes = _render_pdf_page(content, index, reader.pages[index])
+            vision_text = _vision_or_raise(png_bytes)
             block = f"Page {index + 1} (vision):\n{vision_text}"
             if text:
                 block = f"Page {index + 1}:\n{text}\n\n{block}"
             parts.append(block)
         elif text:
             parts.append(f"Page {index + 1}:\n{text}" if len(page_texts) > 1 else text)
+        _cap_extracted_text("\n\n".join(parts))
     return "\n\n".join(parts)
 
 
-def _render_pdf_pages(content: bytes, page_indexes: list[int]) -> dict[int, bytes]:
+def _pdf_user_unit(page) -> float:
+    raw = page.get("/UserUnit") if hasattr(page, "get") else None
+    try:
+        value = float(raw) if raw is not None else 1.0
+    except (TypeError, ValueError):
+        value = 1.0
+    if not math.isfinite(value) or value <= 0:
+        return 1.0
+    return value
+
+
+def _pdf_page_points(pdfium_page, pypdf_page) -> tuple[float, float]:
+    crop = pdfium_page.get_cropbox()
+    width = abs(float(crop[2]) - float(crop[0]))
+    height = abs(float(crop[3]) - float(crop[1]))
+    size_w, size_h = pdfium_page.get_size()
+    width = max(width, float(size_w))
+    height = max(height, float(size_h))
+    unit = _pdf_user_unit(pypdf_page)
+    return width * unit, height * unit
+
+
+def _render_pixels(width: float, height: float, scale: float) -> int:
+    return max(1, math.ceil(width * scale)) * max(1, math.ceil(height * scale))
+
+
+def _render_pdf_page(content: bytes, index: int, pypdf_page) -> bytes:
     import pypdfium2 as pdfium
 
     document = pdfium.PdfDocument(content)
-    rendered: dict[int, bytes] = {}
     try:
-        for index in page_indexes:
-            page = document[index]
-            bitmap = page.render(scale=2)
-            image = bitmap.to_pil()
-            buf = io.BytesIO()
-            image.save(buf, format="PNG")
-            rendered[index] = buf.getvalue()
+        page = document[index]
+        width, height = _pdf_page_points(page, pypdf_page)
+        scale = float(PDF_RENDER_SCALE)
+        pixels = _render_pixels(width, height, scale)
+        if pixels > MAX_RENDER_PIXELS:
+            raise ExtractionError(
+                "This PDF page is too large to render safely."
+            )
+        bitmap = page.render(scale=scale)
+        image = bitmap.to_pil()
+        if image.size[0] * image.size[1] > MAX_RENDER_PIXELS:
+            raise ExtractionError(
+                "This PDF page is too large to render safely."
+            )
+        buf = io.BytesIO()
+        image.save(buf, format="PNG")
+        return buf.getvalue()
     finally:
         document.close()
-    return rendered
 
 
 def _extract_image(content: bytes, kind: str) -> str:
@@ -215,14 +397,29 @@ def _extract_image(content: bytes, kind: str) -> str:
 
 
 def _image_to_png(content: bytes, kind: str) -> bytes:
-    from PIL import Image
+    from PIL import Image, UnidentifiedImageError
 
-    image = Image.open(io.BytesIO(content))
+    Image.MAX_IMAGE_PIXELS = MAX_RENDER_PIXELS
+    try:
+        image = Image.open(io.BytesIO(content))
+    except Image.DecompressionBombError as exc:
+        raise ExtractionError("This image is too large to read safely.") from exc
+    except UnidentifiedImageError as exc:
+        raise ExtractionError("File content does not match the image type.") from exc
+
+    expected = _PIL_FORMATS.get(kind)
+    if image.format not in {"PNG", "JPEG", "WEBP", "GIF"} or image.format != expected:
+        raise ExtractionError("Only PNG, JPEG, WEBP, and GIF images are supported.")
+    width, height = image.size
+    if width * height > MAX_RENDER_PIXELS:
+        raise ExtractionError("This image is too large to read safely.")
+    try:
+        image.load()
+    except Image.DecompressionBombError as exc:
+        raise ExtractionError("This image is too large to read safely.") from exc
     if kind == "gif":
         image.seek(0)
-    if image.mode not in ("RGB", "L"):
-        image = image.convert("RGB")
-    elif image.mode == "L":
+    if image.mode != "RGB":
         image = image.convert("RGB")
     buf = io.BytesIO()
     image.save(buf, format="PNG")
@@ -237,3 +434,9 @@ def _vision_or_raise(png_bytes: bytes) -> str:
     if not (text or "").strip():
         raise ExtractionError("No text could be extracted from the document")
     return text.strip()
+
+
+def _cap_extracted_text(text: str) -> str:
+    if len(text) > MAX_EXTRACTED_CHARS:
+        raise ExtractionError("Extracted text exceeds the document size limit.")
+    return text

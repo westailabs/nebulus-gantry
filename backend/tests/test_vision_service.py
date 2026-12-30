@@ -48,6 +48,7 @@ def test_describe_image_posts_ollama_generate(monkeypatch):
     assert payload["model"] == "gemma4:26b"
     assert payload["images"]
     assert payload["stream"] is False
+    assert client_cls.call_args.kwargs.get("trust_env") is False
 
 
 def test_describe_image_unreachable_is_explicit(monkeypatch):
@@ -70,3 +71,17 @@ def test_describe_image_timeout_is_explicit(monkeypatch):
         client_cls.return_value = client
         with pytest.raises(VisionError, match="timed out"):
             describe_image(b"png-bytes")
+
+
+def test_vision_url_rejects_public_host(monkeypatch):
+    monkeypatch.setenv("NEBULUS_VISION_URL", "http://example.com:11434")
+    with pytest.raises(VisionError, match="loopback, ollama, or a private host"):
+        describe_image(b"png-bytes")
+
+
+def test_vision_url_allows_ollama_and_private_hosts(monkeypatch):
+    from backend.services.vision_service import validate_vision_url
+
+    assert validate_vision_url("http://ollama:11434") == "http://ollama:11434"
+    assert validate_vision_url("http://192.168.1.20:11434").startswith("http://192.168.")
+    assert validate_vision_url("http://localhost:11434").startswith("http://localhost")

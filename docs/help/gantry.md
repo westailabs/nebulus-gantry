@@ -64,7 +64,17 @@ thread list.
 3. Choose a collection, then **Upload** a file.
 
 Supported files: PDF, DOCX, XLSX, PPTX, TXT, CSV, PNG, JPG, WEBP, and GIF.
-Each file can be up to 25 MB. Scanned PDF pages and images are read locally.
+Each file can be up to 25 MB. Upload one file at a time. Scanned PDF pages
+and images are read locally.
+
+Limits that keep reading safe:
+- Office files may contain at most 2,000 internal parts, expand to at most
+  100 MB, and may not use an extreme compression ratio.
+- A PDF may have at most 200 pages. Only a limited number of scanned pages
+  are sent to the vision model.
+- Images and rendered PDF pages are capped at 40 megapixels.
+- Extracted text is capped so a small file cannot expand into an unbounded
+  document.
 
 You can also attach a file from the chat box, paste an image, or drop a file
 onto the message field. That upload is added to the current thread so the next

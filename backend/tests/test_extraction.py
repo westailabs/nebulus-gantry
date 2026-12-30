@@ -211,3 +211,80 @@ class TestVisionDocuments:
         ):
             with pytest.raises(ExtractionError, match="No text"):
                 extract_document(_image_bytes("PNG"), "png")
+
+
+def _zip_bomb_bytes() -> bytes:
+    import zipfile
+
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr("word/document.xml", b"\x00" * (2 * 1024 * 1024))
+    return buf.getvalue()
+
+
+def _png_with_size(width: int, height: int) -> bytes:
+    import struct
+    import zlib
+
+    def chunk(tag: bytes, data: bytes) -> bytes:
+        crc = zlib.crc32(tag + data) & 0xFFFFFFFF
+        return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", crc)
+
+    ihdr = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + chunk(b"IHDR", ihdr)
+        + chunk(b"IDAT", zlib.compress(b"\x00\x00\x00\x00"))
+        + chunk(b"IEND", b"")
+    )
+
+
+def _huge_pdf_page() -> bytes:
+    return b"""%PDF-1.4
+1 0 obj<< /Type /Catalog /Pages 2 0 R >>endobj
+2 0 obj<< /Type /Pages /Kids [3 0 R] /Count 1 >>endobj
+3 0 obj<< /Type /Page /Parent 2 0 R /MediaBox [0 0 20000 20000] /CropBox [0 0 20000 20000] >>endobj
+xref
+0 4
+0000000000 65535 f
+0000000009 00000 n
+0000000058 00000 n
+0000000115 00000 n
+trailer<< /Size 4 /Root 1 0 R >>
+startxref
+196
+%%EOF
+"""
+
+
+class TestExtractionLimits:
+    def test_zip_bomb_docx_is_rejected(self):
+        with pytest.raises(ExtractionError, match="compression ratio|100 MB|too many"):
+            extract_document(_zip_bomb_bytes(), "docx", "bomb.docx")
+
+    def test_oversized_pdf_page_is_rejected(self):
+        with patch("backend.services.extraction.describe_image") as mock_vision:
+            with pytest.raises(ExtractionError, match="too large"):
+                extract_document(_huge_pdf_page(), "pdf", "huge.pdf")
+        mock_vision.assert_not_called()
+
+    def test_oversized_png_is_rejected(self):
+        with patch("backend.services.extraction.describe_image") as mock_vision:
+            with pytest.raises(ExtractionError, match="too large"):
+                extract_document(_png_with_size(20000, 20000), "png", "huge.png")
+        mock_vision.assert_not_called()
+
+    def test_magic_mismatch_is_rejected(self):
+        with pytest.raises(ExtractionError, match="does not match"):
+            extract_document(b"%PDF-1.4 fake", "png", "shot.png")
+
+    def test_library_errors_are_not_returned_raw(self):
+        import zipfile
+
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as archive:
+            archive.writestr("readme.txt", "not a document")
+        with pytest.raises(ExtractionError, match="Failed to extract text") as caught:
+            extract_document(buf.getvalue(), "docx", "bad.docx")
+        assert "Traceback" not in str(caught.value)
+        assert "BadZipFile" not in str(caught.value)

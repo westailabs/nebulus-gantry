@@ -25,6 +25,23 @@ from backend.services.keyword_boost import apply_boost, boost_settings
 logger = logging.getLogger(__name__)
 
 
+def _safe_processing_error(exc: Exception) -> str:
+    """Return a user-facing error without raw library exception text."""
+    from backend.services.extraction import ExtractionError
+    from backend.services.vision_service import VisionError
+
+    if isinstance(exc, (ExtractionError, VisionError)):
+        message = str(exc).strip()
+        if message:
+            return message
+    if isinstance(exc, ValueError) and str(exc).strip() in {
+        "Collection not found",
+        "CSV file is empty",
+    }:
+        return str(exc).strip()
+    return "Document processing failed."
+
+
 class RetrievalError(Exception):
     """Document search could not run (vector store unavailable or failed)."""
 
@@ -82,8 +99,8 @@ def extract_text_from_pdf(content: bytes) -> str:
                 text_parts.append(text)
         return "\n\n".join(text_parts)
     except Exception as e:
-        logger.error(f"Failed to extract text from PDF: {e}")
-        raise ValueError(f"Failed to extract text from PDF: {e}")
+        logger.error("Failed to extract text from PDF: %s", type(e).__name__)
+        raise ValueError("Failed to extract text from PDF.") from e
 
 
 def extract_text_from_docx(content: bytes) -> str:
@@ -98,8 +115,8 @@ def extract_text_from_docx(content: bytes) -> str:
                 text_parts.append(para.text)
         return "\n\n".join(text_parts)
     except Exception as e:
-        logger.error(f"Failed to extract text from DOCX: {e}")
-        raise ValueError(f"Failed to extract text from DOCX: {e}")
+        logger.error("Failed to extract text from DOCX: %s", type(e).__name__)
+        raise ValueError("Failed to extract text from DOCX.") from e
 
 
 def extract_text_from_txt(content: bytes) -> str:
@@ -110,8 +127,8 @@ def extract_text_from_txt(content: bytes) -> str:
         try:
             return content.decode("latin-1")
         except Exception as e:
-            logger.error(f"Failed to decode text file: {e}")
-            raise ValueError(f"Failed to decode text file: {e}")
+            logger.error("Failed to decode text file: %s", type(e).__name__)
+            raise ValueError("Failed to decode text file.") from e
 
 
 def extract_text_from_csv(
@@ -370,9 +387,9 @@ class DocumentService:
             self.db.refresh(document)
 
         except Exception as e:
-            logger.error(f"Failed to process document: {e}")
+            logger.error("Failed to process document: %s", type(e).__name__)
             document.status = "failed"
-            document.error_message = str(e)
+            document.error_message = _safe_processing_error(e)
             self.db.commit()
             self.db.refresh(document)
 
