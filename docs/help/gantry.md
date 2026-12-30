@@ -126,9 +126,10 @@ On Settings you can:
 
 **Tasks** is in the top bar.
 
-The page lists planned work. You can open a task and read its plan. Creating a
-task, running a plan, and approving or denying a preview is limited. If those
-actions are not available to you, ask an administrator.
+The page lists planned work. You can open a task and read its plan, including
+the step log and the frozen diff. Creating a task, running a plan, and
+approving or denying a preview is limited. If those actions are not available
+to you, ask an administrator.
 
 Approving a preview asks for a separate confirmation after you review the
 planned change.

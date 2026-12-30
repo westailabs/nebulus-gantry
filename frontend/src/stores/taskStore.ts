@@ -57,6 +57,21 @@ export const useTaskStore = create<TaskState>((set, get) => ({
       if (task.preview_id) {
         preview = await tasksApi.getPreview(task.preview_id);
       }
+      const planSteps = preview?.payload?.plan?.steps;
+      if (planSteps && planSteps.length > 0) {
+        task.plan_steps = planSteps.map((s, i) =>
+          typeof s === 'string'
+            ? { id: String(i + 1), action: s }
+            : {
+                id: String(s.id || i + 1),
+                action: String(s.action || s),
+                summary: s.summary,
+              },
+        );
+      }
+      if (preview?.payload?.plan?.summary) {
+        task.plan_summary = preview.payload.plan.summary;
+      }
       set({ selected: task, preview, loading: false });
     } catch (err) {
       set({ error: (err as Error).message, loading: false });

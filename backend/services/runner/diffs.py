@@ -48,6 +48,19 @@ def make_file_diff(path: str, old: str | None, new: str) -> str:
     return "".join(out)
 
 
+def make_delete_diff(path: str, old: str) -> str:
+    """Build a git-style unified diff deleting ``path``."""
+    old_lines = old.splitlines(keepends=True)
+    header = f"diff --git a/{path} b/{path}\n"
+    body = "".join(f"-{line}" for line in _with_eol(old_lines))
+    count = len(old_lines)
+    hunk = f"@@ -1,{count} +0,0 @@\n" if count else "@@ -0,0 +0,0 @@\n"
+    return (
+        f"{header}deleted file mode 100644\n--- a/{path}\n+++ /dev/null\n"
+        f"{hunk}{body}"
+    )
+
+
 def _check_path(raw: str) -> str | None:
     path = raw.strip()
     if path == "/dev/null":

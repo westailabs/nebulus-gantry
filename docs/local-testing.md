@@ -109,7 +109,37 @@ Image tag is pinned (`ollama/ollama:0.6.5`).
 Default runner adapter is **mock** (`GANTRY_RUNNER_ADAPTER=mock`) and requires
 `GANTRY_ENV=dev|test|local` (compose default `dev`). The Tasks UI mock banner
 appears only when `/api/health` reports `mock_adapter: true`. Set
-`GANTRY_RUNNER_ADAPTER=grok` for the real CLI.
+`GANTRY_RUNNER_ADAPTER=grok` for the real CLI, or `local` for the local
+coding-agent adapter.
+
+### Local coding-agent adapter
+
+`GANTRY_RUNNER_ADAPTER=local` runs a tool-calling loop against a local
+OpenAI-compatible model (owner default **qwen3.6:27b** on Ollama). The runner
+copies the task worktree into a per-task workspace, lets the model call
+`list_files`, `read_file`, `write_file`, `run_command`, and `finish`, then
+returns a unified diff plus a step log to the existing preview flow. The git
+worktree stays read-only until approve/apply.
+
+Limits (override with env vars):
+
+- Hard step limit `GANTRY_LOCAL_AGENT_MAX_STEPS` (default 30)
+- Per-task wall clock `GANTRY_LOCAL_AGENT_TIMEOUT_SECONDS` (default 600)
+- Per-completion cap `GANTRY_LOCAL_AGENT_MAX_TOKENS` (default 2048) and
+  cumulative output cap `GANTRY_LOCAL_AGENT_MAX_OUTPUT_TOKENS` (default 16384)
+- Command timeout `GANTRY_LOCAL_AGENT_COMMAND_TIMEOUT` (default 30)
+- Tool output cap `GANTRY_LOCAL_AGENT_TOOL_OUTPUT_CAP` (default 8000)
+
+`GANTRY_LOCAL_AGENT_URL` defaults to `http://localhost:11434` in code. The host
+must be loopback, `ollama`, or a private address; the HTTP client sets
+`trust_env=False`. With the compose `ollama` profile, set
+`GANTRY_LOCAL_AGENT_URL=http://ollama:11434` and pull `qwen3.6:27b` after
+seeding. File and command tools stay inside
+`GANTRY_LOCAL_AGENT_WORKSPACE_ROOT` (compose default `/tmp/gantry-local-agent`
+on the runner tmpfs). Absolute paths, `..`, and escaping symlinks are refused.
+`run_command` allows only `python` / `python3` / `pytest` (and `python -m
+pytest` / `unittest`). Tools make no network calls. This chunk does not add
+git push, GitHub tokens, or a container sandbox.
 
 ### Host LLM / egress (opt-in)
 
@@ -213,7 +243,7 @@ deletes task worktrees and SQLite data.
 | Isolation gate refuses start | Work containers must stay on `gantry-internal`; do not attach LTM or add extra_hosts |
 | Want host Ollama | Isolation gate refuses the egress overlay (extra_hosts + second network) |
 | compose up fails on tokens | Set distinct 32+ char `GANTRY_RUNNER_TOKEN` / `GANTRY_APPLY_TOKEN`; remove `GANTRY_INTERNAL_TOKEN` |
-| MOCK_ADAPTER_ACTIVE | Expected when `GANTRY_ENV=dev` + adapter=mock; set `GANTRY_RUNNER_ADAPTER=grok` otherwise |
+| MOCK_ADAPTER_ACTIVE | Expected when `GANTRY_ENV=dev` + adapter=mock; set `GANTRY_RUNNER_ADAPTER=grok` or `local` otherwise |
 | Want in-compose Ollama | Seed models (egress once), then `--profile ollama` + `NEBULUS_LLM_URL=http://ollama:11434` |
 | macOS grok binary fails in container | Use a Linux grok binary or run the adapter outside Docker |
 | Admin Docker buttons dead | Expected: `GANTRY_DOCKER_HOST` unset; no docker.sock |

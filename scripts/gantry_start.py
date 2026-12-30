@@ -488,7 +488,7 @@ def _summarize(config_raw: str, profiles: list[str]) -> list[str]:
     if adapter == "mock":
         lines.append(
             "warning=MOCK_ADAPTER_ACTIVE "
-            "(requires GANTRY_ENV=dev|test|local; use GANTRY_RUNNER_ADAPTER=grok otherwise)"
+            "(requires GANTRY_ENV=dev|test|local; use GANTRY_RUNNER_ADAPTER=grok or local otherwise)"
         )
     for line in config_raw.splitlines():
         stripped = line.strip()
