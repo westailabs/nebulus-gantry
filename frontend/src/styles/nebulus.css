@@ -375,7 +375,7 @@
   --n-panel-2: #3A3A3A;
   --n-text: #E6E1DC;
   --n-text-secondary: #D4CFC8;
-  --n-muted: #C4A46A;
+  --n-muted: #CDB07A;
   --n-border: #5A647E;
   --n-hover: #404656;
   --n-accent: #CC7833;
@@ -397,8 +397,8 @@
   --n-gray-100: #E6E1DC;
   --n-gray-200: #E6E1DC;
   --n-gray-300: #D4CFC8;
-  --n-gray-400: #C4A46A;
-  --n-gray-500: #C4A46A;
+  --n-gray-400: #CDB07A;
+  --n-gray-500: #CDB07A;
   --n-gray-600: #404656;
   --n-gray-700: #3A3A3A;
   --n-gray-800: #323232;
@@ -435,7 +435,7 @@
   --n-accent-fg: #121212;
   --n-accent-weak: rgb(47 128 237 / 14%);
   --n-accent-ghost: rgb(47 128 237 / 8%);
-  --n-success: #0EAA60;
+  --n-success: #1FBF72;
   --n-warning: #E0B040;
   --n-danger: #F08080;
   --n-code-bg: #0E0E0E;
@@ -466,7 +466,7 @@
   --n-cyan-300: #4C97F0;
   --n-cyan-400: #4C97F0;
   --n-cyan-700: #2A2A2A;
-  --n-green-400: #0EAA60;
+  --n-green-400: #1FBF72;
   --n-red-400: #F08080;
   --n-yellow-400: #E0B040;
   --n-yellow-500: #E0B040;
@@ -585,8 +585,17 @@ html[data-theme="railscasts"] ::selection {
   color: #E6E1DC;
 }
 
-html[data-theme="railscasts"] :is(input, select, textarea):not(:focus) {
+html[data-theme="railscasts"] :is(input, select, textarea):not(:focus),
+html[data-theme="railscasts"] button.border-gray-600 {
   border-color: #8A8A8A;
+}
+
+html[data-theme="railscasts"] [role="switch"][aria-checked="false"] {
+  background-color: #8A8A8A;
+}
+
+html[data-theme="railscasts"] .text-gray-600 {
+  color: var(--n-muted);
 }
 
 html[data-theme="railscasts"] .bg-blue-500\/15.text-blue-300 {
@@ -621,8 +630,17 @@ html[data-theme="grok-bot"] .bg-gray-700.rounded-xl {
   border-radius: 9999px;
 }
 
-html[data-theme="grok-bot"] :is(input, select, textarea):not(:focus) {
+html[data-theme="grok-bot"] :is(input, select, textarea):not(:focus),
+html[data-theme="grok-bot"] button.border-gray-600 {
   border-color: #777777;
+}
+
+html[data-theme="grok-bot"] [role="switch"][aria-checked="false"] {
+  background-color: #777777;
+}
+
+html[data-theme="grok-bot"] .text-gray-600 {
+  color: var(--n-muted);
 }
 
 html[data-theme="grok-bot"] .bg-blue-500\/15.text-blue-300 {

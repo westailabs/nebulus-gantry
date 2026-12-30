@@ -46,6 +46,7 @@ describe('theme presets', () => {
       accent: '#CC7833',
       success: '#A5C261',
       warning: '#FFC66D',
+      muted: '#CDB07A',
       hover: '#404656',
       danger: '#FF9A8C',
       userBubble: '#3A3A3A',
@@ -57,7 +58,7 @@ describe('theme presets', () => {
       text: '#EDEDED',
       muted: '#9A9A9A',
       accent: '#2F80ED',
-      success: '#0EAA60',
+      success: '#1FBF72',
       userBubble: '#2A2A2A',
       userBubbleFg: '#EDEDED',
     });
@@ -101,8 +102,10 @@ describe('theme presets', () => {
     expect(contrastRatio(railscasts!.tokens.danger, railscasts!.tokens.surface)).toBeGreaterThanOrEqual(5.5);
     expect(contrastRatio(railscasts!.tokens.danger, railscasts!.tokens.surface2)).toBeGreaterThanOrEqual(5.5);
     expect(contrastRatio(railscasts!.tokens.textSecondary, railscasts!.tokens.hover)).toBeGreaterThanOrEqual(4.5);
+    expect(contrastRatio(railscasts!.tokens.muted, railscasts!.tokens.hover)).toBeGreaterThanOrEqual(4.5);
     expect(contrastRatio(grokBot!.tokens.success, grokBot!.tokens.bg)).toBeGreaterThanOrEqual(4.5);
     expect(contrastRatio(grokBot!.tokens.success, grokBot!.tokens.surface)).toBeGreaterThanOrEqual(4.5);
+    expect(contrastRatio(grokBot!.tokens.success, '#1A3A27')).toBeGreaterThanOrEqual(4.5);
   });
 });
 
