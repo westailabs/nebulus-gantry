@@ -4,6 +4,7 @@ from __future__ import annotations
 import os
 import sys
 import time
+from pathlib import Path
 
 os.environ.setdefault("DATABASE_URL", "sqlite:///:memory:")
 
@@ -687,17 +688,15 @@ def test_diff_refuses_secret_in_touched_path(kind):
     assert f"{token}.txt" not in str(caught.value)
 
 
-def test_diff_refuses_secret_on_deleted_line():
+def test_diff_allows_secret_on_deleted_line():
     from backend.services.runner.diffs import make_file_diff, refuse_added_secrets
 
     token = "ghp_" + ("B" * 24)
     diff = make_file_diff("notes.txt", f"token {token}\nkeep\n", "keep\n")
-    with pytest.raises(RunnerError, match=r"notes\.txt:") as caught:
-        refuse_added_secrets(diff)
-    assert token not in str(caught.value)
+    refuse_added_secrets(diff)
 
 
-def test_diff_refuses_secret_on_context_line():
+def test_diff_allows_secret_on_context_line():
     from backend.services.runner.diffs import make_file_diff, refuse_added_secrets
 
     token = "ghp_" + ("C" * 24)
@@ -706,9 +705,7 @@ def test_diff_refuses_secret_on_context_line():
         f"token {token}\nkeep\n",
         f"token {token}\nchanged\n",
     )
-    with pytest.raises(RunnerError, match=r"notes\.txt:") as caught:
-        refuse_added_secrets(diff)
-    assert token not in str(caught.value)
+    refuse_added_secrets(diff)
 
 
 def test_plan_refuses_text_file_turned_binary(sandbox_on, tmp_path):
@@ -769,23 +766,18 @@ def test_plan_refuses_text_file_turned_symlink(sandbox_on, tmp_path):
     assert (worktree / "notes.txt").read_text(encoding="utf-8") == "plain text\n"
 
 
-def test_sandbox_imports_encodings_from_uv_managed_python(sandbox_on, tmp_path):
+def _uv_bin():
     import shutil
-    import subprocess
 
     uv = shutil.which("uv")
     if uv is None:
         pytest.skip("uv is required for the managed-interpreter sandbox test")
-    subprocess.run([uv, "python", "install", "3.12.16"], check=True, capture_output=True)
-    venv = tmp_path / "uv-managed"
-    subprocess.run(
-        [uv, "venv", str(venv), "--python", "3.12.16"],
-        check=True,
-        capture_output=True,
-    )
-    python = venv / "bin" / "python"
+    return uv
+
+
+def _assert_encodings(python, tmp_path):
     workspace = tmp_path / "ws"
-    workspace.mkdir()
+    workspace.mkdir(exist_ok=True)
     (workspace / "enc.py").write_text(
         "import encodings, sys\nprint('encodings-ok', sys.prefix)\n",
         encoding="utf-8",
@@ -793,6 +785,112 @@ def test_sandbox_imports_encodings_from_uv_managed_python(sandbox_on, tmp_path):
     output = run_sandboxed([str(python), "enc.py"], workspace, timeout=8, output_cap=4000)
     assert "encodings-ok" in output
     assert "No module named 'encodings'" not in output
+
+
+def test_sandbox_imports_encodings_from_uv_managed_python(sandbox_on, tmp_path):
+    import subprocess
+
+    uv = _uv_bin()
+    subprocess.run([uv, "python", "install", "3.12"], check=True, capture_output=True)
+    venv = tmp_path / "uv-managed"
+    subprocess.run(
+        [uv, "venv", str(venv), "--python", "3.12"],
+        check=True,
+        capture_output=True,
+    )
+    _assert_encodings(venv / "bin" / "python", tmp_path)
+
+
+def test_sandbox_imports_encodings_from_pinned_uv_python(sandbox_on, tmp_path):
+    import subprocess
+
+    uv = _uv_bin()
+    subprocess.run([uv, "python", "install", "3.12.16"], check=True, capture_output=True)
+    venv = tmp_path / "uv-pinned"
+    subprocess.run(
+        [uv, "venv", str(venv), "--python", "3.12.16"],
+        check=True,
+        capture_output=True,
+    )
+    _assert_encodings(venv / "bin" / "python", tmp_path)
+
+
+def test_sandbox_imports_encodings_from_multi_hop_uv_python(sandbox_on, tmp_path):
+    import subprocess
+
+    uv = _uv_bin()
+    subprocess.run([uv, "python", "install", "3.12"], check=True, capture_output=True)
+    real = tmp_path / "uv-real"
+    subprocess.run(
+        [uv, "venv", str(real), "--python", "3.12"],
+        check=True,
+        capture_output=True,
+    )
+    hop1 = tmp_path / "hop1"
+    hop2 = tmp_path / "hop2" / "bin"
+    hop2.mkdir(parents=True)
+    hop1.symlink_to(real)
+    (hop2 / "python").symlink_to(hop1 / "bin" / "python")
+    _assert_encodings(hop2 / "python", tmp_path)
+
+
+def test_sandbox_refuses_home_bind_for_venv_symlink(sandbox_on, tmp_path, monkeypatch):
+    home = Path(os.environ.get("HOME") or str(Path.home()))
+    link = home / f"gantry-s10-{os.getpid()}-python"
+    if link.exists() or link.is_symlink():
+        link.unlink()
+    link.symlink_to(sys.executable)
+    marker = home / f"gantry-s10-{os.getpid()}-marker"
+    marker.write_text("home-secret\n", encoding="utf-8")
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    (workspace / "hello.py").write_text(
+        "from pathlib import Path\n"
+        f"marker = Path({str(marker)!r})\n"
+        "print('HOME_VISIBLE' if marker.exists() else 'HOME_HIDDEN')\n"
+        "print('home-link-ok')\n",
+        encoding="utf-8",
+    )
+    try:
+        output = run_sandboxed([str(link), "hello.py"], workspace, timeout=8, output_cap=4000)
+    finally:
+        link.unlink(missing_ok=True)
+        marker.unlink(missing_ok=True)
+    refused = "refused to bind" in output
+    assert refused or ("home-link-ok" in output and "HOME_HIDDEN" in output)
+    assert "HOME_VISIBLE" not in output
+
+
+def test_sandbox_self_check_fails_when_prefix_mount_is_writable(sandbox_on, tmp_path):
+    import shutil
+    import subprocess
+
+    uv = shutil.which("uv")
+    if uv is None:
+        pytest.skip("uv is required for the forced-rw venv self-check")
+    venv = tmp_path / "rw-venv"
+    subprocess.run(
+        [uv, "venv", str(venv), "--python", "3.12"],
+        check=True,
+        capture_output=True,
+    )
+    env = os.environ.copy()
+    env["GANTRY_LOCAL_AGENT_SANDBOX"] = "1"
+    env["PYTHONPATH"] = str(Path(__file__).resolve().parents[2])
+    script = (
+        "from backend.services.runner.sandbox import verify_sandbox\n"
+        "raise SystemExit(0 if verify_sandbox(force=True) else 2)\n"
+    )
+    python = str(venv / "bin" / "python")
+    ok = subprocess.run(
+        [python, "-c", script], env=env, capture_output=True, text=True, timeout=30,
+    )
+    assert ok.returncode == 0, ok.stdout + ok.stderr
+    env["GANTRY_SANDBOX_TEST_RW_PREFIX"] = "1"
+    proc = subprocess.run(
+        [python, "-c", script], env=env, capture_output=True, text=True, timeout=30,
+    )
+    assert proc.returncode == 2
 
 
 def test_sandbox_runs_through_symlinked_python(sandbox_on, tmp_path):

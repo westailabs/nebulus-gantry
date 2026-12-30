@@ -50,6 +50,7 @@ from backend.services.runner.worktree import get_or_create_worktree  # noqa: E40
 @pytest.fixture(autouse=True)
 def runner_env(tmp_path, monkeypatch):
     monkeypatch.setattr(settings, "worktree_root", str(tmp_path / "worktrees"))
+    monkeypatch.setenv("GANTRY_PLAN_ROOT", str(tmp_path / "plans"))
     monkeypatch.setattr(settings, "runner_adapter", "mock")
     monkeypatch.setenv("GANTRY_ENV", "dev")
     monkeypatch.setattr(settings, "runner_url", "")
@@ -709,8 +710,11 @@ class TestRemoteServices:
                 }
             payload = body["payload"]
             assert hash_payload(payload) == body["content_hash"]
+            from backend.services.runner.plan_patch import read_plan_diff
+
+            raw = read_plan_diff(payload["task_id"])
             return svc_mod.apply_diff(
-                body["preview_id"], payload["diff"], payload["worktree_path"]
+                body["preview_id"], raw, payload["worktree_path"]
             ).to_dict()
 
         runner_tok = "r" * 32
@@ -772,9 +776,13 @@ class TestRemoteServices:
         client = TestClient(apply_app.app)
         worktree = get_or_create_worktree("task-a1")
         diff = make_file_diff(MOCK_FILENAME, None, "z\n")
+        from backend.services.runner.plan_patch import raw_diff_sha256, write_plan_diff
+
+        write_plan_diff("task-a1", diff)
         payload = {
             "task_id": "task-a1",
             "diff": diff,
+            "raw_diff_sha256": raw_diff_sha256(diff),
             "plan": {"steps": [], "summary": "", "adapter": "mock"},
             "worktree_path": str(worktree),
         }
@@ -792,6 +800,7 @@ class TestRemoteServices:
         assert (worktree / MOCK_FILENAME).read_text() == "z\n"
         mismatched = dict(body, content_hash="0" * 64)
         assert client.post("/internal/apply", json=mismatched, headers=headers).status_code == 422
+        write_plan_diff("task-a1", make_file_diff(MOCK_FILENAME, None, "q\n"))
         bad_payload = dict(payload, diff=make_file_diff(MOCK_FILENAME, None, "q\n"))
         bad = {
             "preview_id": "prev-a2",

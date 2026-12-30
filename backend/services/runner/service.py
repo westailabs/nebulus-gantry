@@ -22,9 +22,27 @@ from backend.services.preview_store import (
 from backend.services.runner import task_store as ts
 from backend.services.runner.adapters import get_adapter
 from backend.services.runner.adapters.base import PlanResult
-from backend.services.runner.apply_service import ApplyResult, apply_diff
-from backend.services.runner.diffs import diff_paths, refuse_added_secrets, sensitive_diff_paths
+from backend.services.redact import redact_explicit_secrets
+from backend.services.runner.apply_service import (
+    ApplyResult,
+    already_applied_result,
+    apply_diff,
+)
+from backend.services.runner.diffs import (
+    diff_paths,
+    diff_secret_warnings,
+    mask_diff_record,
+    refuse_added_secrets,
+    removed_secret_notices,
+    sensitive_diff_paths,
+)
 from backend.services.runner.errors import ApplyError, RemoteServiceError, RunnerError, TaskNotFound
+from backend.services.runner.plan_patch import (
+    delete_plan_diff,
+    load_checked_plan_diff,
+    raw_diff_sha256,
+    write_plan_diff,
+)
 from backend.services.runner.internal_auth import INTERNAL_TOKEN_HEADER, apply_token, runner_token
 from backend.services.runner.task_store import Task, TaskStore, get_task_store
 from backend.services.runner.worktree import get_or_create_worktree, worktree_path_for
@@ -128,14 +146,23 @@ class RunnerService:
             refuse_added_secrets(plan.diff)
             paths = diff_paths(plan.diff)
         except RunnerError as exc:
-            self.tasks.update(task.id, status=ts.STATUS_FAILED, error=str(exc))
+            delete_plan_diff(task.id)
+            self.tasks.update(
+                task.id,
+                status=ts.STATUS_FAILED,
+                error=redact_explicit_secrets(str(exc)),
+            )
             raise
+        write_plan_diff(task.id, plan.diff)
         payload = {
             "task_id": task.id,
-            "diff": plan.diff,
+            "diff": mask_diff_record(plan.diff),
+            "raw_diff_sha256": raw_diff_sha256(plan.diff),
             "plan": {"steps": plan.steps, "summary": plan.summary, "adapter": plan.adapter},
             "worktree_path": worktree,
             "sensitive_paths": sensitive_diff_paths(paths),
+            "secret_warnings": diff_secret_warnings(plan.diff),
+            "removed_secrets": removed_secret_notices(plan.diff),
         }
         preview = self.previews.create(
             ACTION_TYPE,
@@ -166,7 +193,14 @@ class RunnerService:
         preview = self.previews.get(preview_id)
         if preview.action_type != ACTION_TYPE:
             raise PreviewNotFound(f"Preview not found: {preview_id}")
+        if preview.is_expired():
+            delete_plan_diff(str(preview.payload.get("task_id") or ""))
         return preview
+
+    def discard_expired_plan(self, preview_id: str) -> None:
+        preview = self.get_preview(preview_id)
+        if preview.is_expired():
+            delete_plan_diff(str(preview.payload.get("task_id") or ""))
 
     def deny_preview(
         self,
@@ -183,12 +217,15 @@ class RunnerService:
             audit("runner.deny", {"preview_id": preview_id, "content_hash": preview.content_hash})
         denied = self.previews.deny(preview_id, actor_id=actor_id, actor_role=actor_role)
         task = self._current_task(denied)
+        delete_plan_diff(str(denied.payload.get("task_id") or ""))
         if task is not None:
             self.tasks.update(task.id, status=ts.STATUS_DENIED)
         return denied
 
     def _apply(self, preview: ActionPreview, pending_id: int | None = None) -> ApplyResult:
         payload = preview.payload
+        task_id = str(payload.get("task_id") or "")
+        expected = str(payload.get("raw_diff_sha256") or "")
         if settings.apply_url:
             data = _post_remote(
                 f"{settings.apply_url}/internal/apply",
@@ -200,13 +237,26 @@ class RunnerService:
                 },
                 token=apply_token(),
             )
+            delete_plan_diff(task_id)
             return ApplyResult(**data)
-        return apply_diff(
-            preview.preview_id,
-            payload["diff"],
-            payload["worktree_path"],
-            pending_id=pending_id,
-        )
+        try:
+            from backend.services.runner.plan_patch import plan_diff_path
+
+            if not plan_diff_path(task_id).is_file():
+                prior = already_applied_result(
+                    preview.preview_id, str(payload.get("worktree_path") or "")
+                )
+                if prior is not None:
+                    return prior
+            raw = load_checked_plan_diff(task_id, expected)
+            return apply_diff(
+                preview.preview_id,
+                raw,
+                payload["worktree_path"],
+                pending_id=pending_id,
+            )
+        finally:
+            delete_plan_diff(task_id)
 
     def approve_and_apply(
         self,
@@ -254,8 +304,13 @@ class RunnerService:
         try:
             result = self._apply(consumed, pending_id=pending_id)
         except (ApplyError, RunnerError) as exc:
+            delete_plan_diff(str(consumed.payload.get("task_id") or ""))
             if task is not None:
-                self.tasks.update(task.id, status=ts.STATUS_FAILED, error=str(exc))
+                self.tasks.update(
+                    task.id,
+                    status=ts.STATUS_FAILED,
+                    error=redact_explicit_secrets(str(exc)),
+                )
             raise
         if task is not None:
             self.tasks.update(task.id, status=ts.STATUS_APPLIED, error=None)

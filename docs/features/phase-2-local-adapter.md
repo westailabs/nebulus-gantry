@@ -25,10 +25,11 @@ and network tools. Command execution is phase 2.2 and stays off unless
 - [x] Model URL allowlist shared with vision: loopback, `ollama`, or private
       hosts; unwrap IPv4-mapped IPv6; reject unspecified, link-local, multicast,
       and reserved addresses; `trust_env=False`
-- [x] Tool output and summaries redacted before preview storage. Apply diffs
-      stay unmodified; secrets in touched paths or hunk lines refuse the plan;
-      the Tasks UI shows a redacted display copy. Binary and non-UTF-8 files
-      are skipped.
+- [x] Tool output and summaries redacted before preview storage. Apply uses the
+      raw `plan.diff` after a content-hash check. Touched paths stay scanned.
+      High-confidence secrets on `+` lines refuse the plan. Weaker matches
+      warn. `-` and context lines never refuse. Stored records and the Tasks
+      display keep masked copies. Binary and non-UTF-8 files are skipped.
 - [x] Tests with a fake model client (no real Ollama in CI)
 - [x] Docs for adapter limits and env vars
 

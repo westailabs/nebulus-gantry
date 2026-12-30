@@ -199,6 +199,26 @@ export function Tasks() {
                       hash {preview.content_hash.slice(0, 12)}…
                     </p>
                   )}
+                  {(preview?.payload?.removed_secrets?.length ?? 0) > 0 && (
+                    <div
+                      className="mt-2 rounded border border-amber-700/60 bg-amber-950/40 px-3 py-2 text-sm text-amber-100"
+                      role="status"
+                      data-testid="removed-secret-warning"
+                    >
+                      {preview?.payload?.removed_secrets?.map((notice) => (
+                        <p key={notice}>{notice}</p>
+                      ))}
+                    </div>
+                  )}
+                  {(preview?.payload?.secret_warnings?.length ?? 0) > 0 && (
+                    <div
+                      className="mt-2 rounded border border-amber-700/60 bg-amber-950/40 px-3 py-2 text-sm text-amber-100"
+                      role="status"
+                      data-testid="secret-warning"
+                    >
+                      {preview?.payload?.secret_warnings?.join(' ')}
+                    </div>
+                  )}
                   {(preview?.payload?.sensitive_paths?.length ?? 0) > 0 && (
                     <div
                       className="mt-2 rounded border border-amber-700/60 bg-amber-950/40 px-3 py-2 text-sm text-amber-100"

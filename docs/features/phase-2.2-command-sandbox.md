@@ -10,8 +10,10 @@ UID, no network, no parent environment, no parent `/proc`, and only that run's
 `0700` workspace mounted read-write. The parent creates a unique `0700`
 `mkdtemp` jail per command and deletes it in `finally`, including when the
 child fails to launch. The child `pivot_root`s into that jail, mounts a
-private tmpfs at `/tmp`, remounts system paths read-only, follows interpreter
-symlink chains hop by hop, and drops every capability set. The runner image
+private tmpfs at `/tmp`, remounts system paths read-only, resolves every
+interpreter symlink component, recreates those symlinks, binds only the
+resolved interpreter directories, refuses to bind `$HOME` or an ancestor of
+`$HOME`, and drops every capability set. The runner image
 has no Docker socket, so this chunk uses process namespaces rather than a
 nested container.
 
@@ -24,8 +26,9 @@ there until that smoke test passes.
 
 - [x] `GANTRY_LOCAL_AGENT_SANDBOX` off by default
 - [x] Startup self-check: network blocked, parent loopback unreachable, parent
-      env hidden, sibling workspace hidden, `/usr` and `/opt` read-only, no
-      extra fds or sockets, capabilities cleared
+      env hidden, sibling workspace hidden, `/usr`, `/opt`, and the
+      interpreter/venv prefixes read-only, no extra fds or sockets,
+      capabilities cleared
 - [x] `run_command` omitted unless the self-check passes
 - [x] Process-group kill on timeout (`start_new_session` + `killpg`)
 - [x] CPU, memory, pids, nproc, wall-clock, and output-size caps clamped to the
@@ -38,12 +41,15 @@ there until that smoke test passes.
 - [x] Lookout N3: flag `conftest.py`, CI workflows, git hooks, `sitecustomize.py`,
       `.pth`, `pytest.ini`, `.envrc`, `pyproject.toml`, `setup.py`,
       `.pre-commit-config.yaml`, and `Makefile` in the approval UI
-- [x] Apply diffs stay byte-identical to the approved patch. Touched paths and
-      every hunk line are scanned for explicit secrets and a match refuses the
-      plan. The Tasks UI may show a redacted display copy. High-entropy
-      matching is not used on diffs. Secret-like filenames are not copied into
-      the workspace. Binary and non-UTF-8 files are skipped in the snapshot
-      and refused at apply. A text file turned into a binary or symlink is refused
+- [x] Apply diffs stay byte-identical to the approved patch. Touched paths stay
+      scanned. Content refuse applies to `+` lines only, and only for
+      high-confidence secret shapes. Weaker matches warn in the approval view.
+      `-` and context lines never refuse. The approval view shows `+` lines
+      raw and masks `-` and context lines. Stored records keep masked copies
+      plus the content hash. The raw patch lives only in `plan.diff`.
+      Secret-like filenames are not copied into the workspace. Binary and
+      non-UTF-8 files are skipped in the snapshot and refused at apply. A
+      text file turned into a binary or symlink is refused
 
 ## 3. Technical Implementation
 

@@ -11,6 +11,18 @@ import pytest  # noqa: F401, E402
 
 
 @pytest.fixture(autouse=True)
+def _plan_patch_root(tmp_path):
+    """Keep raw plan patches inside the test temp directory."""
+    previous = os.environ.get("GANTRY_PLAN_ROOT")
+    os.environ["GANTRY_PLAN_ROOT"] = str(tmp_path / "plans")
+    yield
+    if previous is None:
+        os.environ.pop("GANTRY_PLAN_ROOT", None)
+    else:
+        os.environ["GANTRY_PLAN_ROOT"] = previous
+
+
+@pytest.fixture(autouse=True)
 def _reset_login_rate_limit():
     """Keep failed-login counters from leaking between tests."""
     from backend.utils.rate_limit import _reset_store

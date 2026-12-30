@@ -5,7 +5,12 @@ import difflib
 import re
 from pathlib import PurePosixPath
 
-from backend.services.redact import added_line_secret
+from backend.services.redact import (
+    added_line_secret,
+    high_confidence_secret,
+    redact_explicit_secrets,
+    weak_secret_warning,
+)
 from backend.services.runner.errors import InvalidDiffError, RunnerError
 
 _NO_EOL = "\\ No newline at end of file\n"
@@ -107,20 +112,22 @@ def sensitive_diff_paths(paths: list[str]) -> list[str]:
     return flagged
 
 
-def _check_path(raw: str) -> str | None:
+def _check_path(raw: str, location: str = "path") -> str | None:
     path = raw.strip()
     if path == "/dev/null":
         return None
     if path.startswith('"'):
-        raise InvalidDiffError(f"Quoted diff paths are not supported: {raw!r}")
+        raise InvalidDiffError(
+            f"Quoted diff paths are not supported in a {location} header"
+        )
     if path.startswith(("a/", "b/")):
         path = path[2:]
     posix = PurePosixPath(path)
     if not path or posix.is_absolute() or "\\" in path or ".." in posix.parts:
-        raise InvalidDiffError(f"Diff path escapes the worktree: {raw!r}")
+        raise InvalidDiffError(f"Diff path escapes the worktree in a {location} header")
     normalized = posix.as_posix()
     if normalized == ".git" or normalized.startswith(_FORBIDDEN_PREFIXES) or "/.git/" in f"/{normalized}":
-        raise InvalidDiffError(f"Diff touches git metadata: {raw!r}")
+        raise InvalidDiffError(f"Diff touches git metadata in a {location} header")
     return normalized
 
 
@@ -142,12 +149,15 @@ def diff_paths(diff: str) -> list[str]:  # noqa: C901
     saw_new = False
     old_left = new_left = 0
 
-    def add(raw: str) -> None:
-        checked = _check_path(raw)
+    line_no = 0
+
+    def add(raw: str, location: str) -> None:
+        checked = _check_path(raw, f"{location} line {line_no}")
         if checked:
             paths.add(checked)
 
     for line in diff.splitlines():
+        line_no += 1
         if old_left > 0 or new_left > 0:
             if line.startswith(" ") or line == "":
                 old_left -= 1
@@ -176,18 +186,20 @@ def diff_paths(diff: str) -> list[str]:  # noqa: C901
             saw_file_mode = True
         header = _GIT_HEADER.match(line)
         if header:
-            add(header.group("a"))
-            add(header.group("b"))
+            add(header.group("a"), "diff --git")
+            add(header.group("b"), "diff --git")
         elif line.startswith(("rename from ", "rename to ", "copy from ", "copy to ")):
-            add(line.split(" ", 2)[2])
+            kind = "rename" if line.startswith("rename ") else "copy"
+            add(line.split(" ", 2)[2], kind)
         else:
             match = _PATH_LINE.match(line)
             if match:
                 if line.startswith("--- "):
                     saw_old = True
+                    add(match.group("path"), "---")
                 elif line.startswith("+++ "):
                     saw_new = True
-                add(match.group("path"))
+                    add(match.group("path"), "+++")
     if old_left > 0 or new_left > 0:
         raise InvalidDiffError("Truncated hunk")
     if not saw_old or not saw_new:
@@ -276,32 +288,27 @@ def _scan_hunk_line(
     if line.startswith("+"):
         new_line += 1
         new_left -= 1
-        if added_line_secret(line[1:]):
+        if high_confidence_secret(line[1:]):
             raise _secret_line_error(current, new_line)
     elif line.startswith("-"):
         old_line += 1
         old_left -= 1
-        if added_line_secret(line[1:]):
-            raise _secret_line_error(current, old_line)
     elif line.startswith(" ") or line == "":
         old_left -= 1
         new_left -= 1
         old_line += 1
         new_line += 1
-        payload = line[1:] if line.startswith(" ") else line
-        if added_line_secret(payload):
-            raise _secret_line_error(current, new_line)
     elif not line.startswith("\\"):
         raise InvalidDiffError("Malformed hunk body")
     return old_line, new_line, old_left, new_left
 
 
 def refuse_added_secrets(diff: str) -> None:
-    """Refuse a plan when a touched path or hunk line contains an explicit secret.
+    """Refuse a plan when a touched path or added line contains a high-confidence secret.
 
     Paths from ``diff --git``, ``---`` / ``+++``, and rename/copy headers are
-    scanned, as are ``+``, ``-``, and context lines. Path errors name only the
-    header location. Line errors never include the secret text.
+    scanned. Content refuse applies to ``+`` lines only. Path errors name only
+    the header location. Line errors never include the secret text.
     """
     current = ""
     new_line = 0
@@ -319,3 +326,105 @@ def refuse_added_secrets(diff: str) -> None:
         found = _scan_path_headers(line)
         if found:
             current = found
+
+
+def _mask_line(line: str) -> str:
+    if not line:
+        return line
+    prefix = line[0] if line[0] in "+- " else ""
+    body = line[1:] if prefix else line
+    return prefix + redact_explicit_secrets(body)
+
+
+def _walk_hunk_lines(diff: str):
+    current = ""
+    new_line = 0
+    old_line = 0
+    old_left = new_left = 0
+    for line in diff.splitlines():
+        if old_left > 0 or new_left > 0:
+            if line.startswith("+"):
+                new_line += 1
+                new_left -= 1
+                yield current, new_line, "+", line
+            elif line.startswith("-"):
+                old_line += 1
+                old_left -= 1
+                yield current, old_line, "-", line
+            elif line.startswith(" ") or line == "":
+                old_left -= 1
+                new_left -= 1
+                old_line += 1
+                new_line += 1
+                yield current, new_line, " ", line
+            continue
+        if _HUNK.match(line):
+            old_left, new_left, old_line, new_line = _hunk_starts(line)
+            continue
+        found = _scan_path_headers(line)
+        if found:
+            current = found
+
+
+def diff_secret_warnings(diff: str) -> list[str]:
+    """Return approval warnings for weaker secrets on added lines."""
+    warnings: list[str] = []
+    for path, line_no, kind, line in _walk_hunk_lines(diff):
+        if kind != "+":
+            continue
+        if weak_secret_warning(line[1:]):
+            where = f"{path}:{line_no}" if path else str(line_no)
+            warnings.append(f"Possible secret on added line {where}")
+    return warnings
+
+
+def removed_secret_notices(diff: str) -> list[str]:
+    """Flag secrets removed on ``-`` lines. Values are masked."""
+    notices: list[str] = []
+    for path, line_no, kind, line in _walk_hunk_lines(diff):
+        if kind != "-":
+            continue
+        body = line[1:]
+        if not (high_confidence_secret(body) or added_line_secret(body)):
+            continue
+        where = f"{path}:{line_no}" if path else str(line_no)
+        masked = redact_explicit_secrets(body)
+        notices.append(
+            "This change removes a secret at "
+            f"{where}. It stays in git history, so rotate it. {masked}"
+        )
+    return notices
+
+
+def approval_diff_view(diff: str) -> str:
+    """Show ``+`` lines raw. Mask ``-`` and context lines."""
+    old_left = new_left = 0
+    out: list[str] = []
+    for line in diff.splitlines(keepends=True):
+        raw = line[:-1] if line.endswith("\n") else line
+        ending = "\n" if line.endswith("\n") else ""
+        if old_left > 0 or new_left > 0:
+            if raw.startswith("+"):
+                new_left -= 1
+                out.append(line)
+            elif raw.startswith("-"):
+                old_left -= 1
+                out.append(_mask_line(raw) + ending)
+            elif raw.startswith(" ") or raw == "":
+                old_left -= 1
+                new_left -= 1
+                out.append(_mask_line(raw) + ending)
+            else:
+                out.append(line)
+            continue
+        hunk = _HUNK.match(raw)
+        if hunk:
+            old_left = int(hunk.group("old") if hunk.group("old") is not None else 1)
+            new_left = int(hunk.group("new") if hunk.group("new") is not None else 1)
+        out.append(line)
+    return "".join(out)
+
+
+def mask_diff_record(diff: str) -> str:
+    """Mask explicit secrets in every stored or logged copy of a diff."""
+    return redact_explicit_secrets(diff)

@@ -121,11 +121,30 @@ def _load_task(svc: RunnerService, task_id: str, user) -> Task:
 
 
 def _preview_view(preview: ActionPreview) -> dict[str, Any]:
-    from backend.services.redact import redact_diff_display
+    from backend.services.runner.diffs import (
+        approval_diff_view,
+        diff_secret_warnings,
+        mask_diff_record,
+        removed_secret_notices,
+    )
+    from backend.services.runner.plan_patch import plan_diff_path, read_plan_diff
 
     data = preview.to_dict()
     payload = dict(preview.payload)
-    display_diff = redact_diff_display(str(payload.get("diff") or ""))
+    task_id = str(payload.get("task_id") or "")
+    raw = ""
+    if task_id and not preview.is_expired():
+        try:
+            if plan_diff_path(task_id).is_file():
+                raw = read_plan_diff(task_id)
+        except Exception:
+            raw = ""
+    if raw:
+        display_diff = approval_diff_view(raw)
+        payload["secret_warnings"] = diff_secret_warnings(raw)
+        payload["removed_secrets"] = removed_secret_notices(raw)
+    else:
+        display_diff = mask_diff_record(str(payload.get("diff") or ""))
     payload["diff"] = display_diff
     data["payload"] = payload
     data["task_id"] = payload.get("task_id")

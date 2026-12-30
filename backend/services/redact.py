@@ -15,18 +15,18 @@ _REDACTIONS: tuple[tuple[re.Pattern[str], str], ...] = (
         re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b"),
         "[JWT_REDACTED]",
     ),
-    (re.compile(r"\bsk-[A-Za-z0-9_\-]{8,}"), "sk-[REDACTED]"),
-    (re.compile(r"\bghp_[A-Za-z0-9_]{20,}"), "ghp_[REDACTED]"),
-    (re.compile(r"\bgho_[A-Za-z0-9_]{20,}"), "gho_[REDACTED]"),
-    (re.compile(r"\bghu_[A-Za-z0-9_]{20,}"), "ghu_[REDACTED]"),
-    (re.compile(r"\bghs_[A-Za-z0-9_]{20,}"), "ghs_[REDACTED]"),
-    (re.compile(r"\bghr_[A-Za-z0-9_]{20,}"), "ghr_[REDACTED]"),
-    (re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}"), "github_pat_[REDACTED]"),
-    (re.compile(r"\bglpat-[A-Za-z0-9_\-]{16,}"), "glpat-[REDACTED]"),
-    (re.compile(r"\bxox[baprs]-[A-Za-z0-9\-]{10,}"), "xox-[REDACTED]"),
-    (re.compile(r"\bAIza[0-9A-Za-z_\-]{20,}"), "AIza[REDACTED]"),
-    (re.compile(r"\bya29\.[0-9A-Za-z_\-]{20,}"), "ya29.[REDACTED]"),
-    (re.compile(r"\bxai-[A-Za-z0-9_\-]{20,}"), "xai-[REDACTED]"),
+    (re.compile(r"(?<![A-Za-z0-9])sk-[A-Za-z0-9_\-]{8,}"), "sk-[REDACTED]"),
+    (re.compile(r"(?<![A-Za-z0-9])ghp_[A-Za-z0-9_]{20,}"), "ghp_[REDACTED]"),
+    (re.compile(r"(?<![A-Za-z0-9])gho_[A-Za-z0-9_]{20,}"), "gho_[REDACTED]"),
+    (re.compile(r"(?<![A-Za-z0-9])ghu_[A-Za-z0-9_]{20,}"), "ghu_[REDACTED]"),
+    (re.compile(r"(?<![A-Za-z0-9])ghs_[A-Za-z0-9_]{20,}"), "ghs_[REDACTED]"),
+    (re.compile(r"(?<![A-Za-z0-9])ghr_[A-Za-z0-9_]{20,}"), "ghr_[REDACTED]"),
+    (re.compile(r"(?<![A-Za-z0-9])github_pat_[A-Za-z0-9_]{20,}"), "github_pat_[REDACTED]"),
+    (re.compile(r"(?<![A-Za-z0-9])glpat-[A-Za-z0-9_\-]{16,}"), "glpat-[REDACTED]"),
+    (re.compile(r"(?<![A-Za-z0-9])xox[baprs]-[A-Za-z0-9\-]{10,}"), "xox-[REDACTED]"),
+    (re.compile(r"(?<![A-Za-z0-9])AIza[0-9A-Za-z_\-]{20,}"), "AIza[REDACTED]"),
+    (re.compile(r"(?<![A-Za-z0-9])ya29\.[0-9A-Za-z_\-]{20,}"), "ya29.[REDACTED]"),
+    (re.compile(r"(?<![A-Za-z0-9])xai-[A-Za-z0-9_\-]{20,}"), "xai-[REDACTED]"),
     # AWS access key IDs (AKIA… / ASIA…), case-insensitive (R3-4).
     (
         re.compile(r"\b((?:AKIA|ASIA)[A-Z0-9]{16})\b", re.IGNORECASE),
@@ -63,6 +63,26 @@ _REDACTIONS: tuple[tuple[re.Pattern[str], str], ...] = (
 DEFAULT_BYTE_CAP = 2000
 _HIGH_ENTROPY = re.compile(r"(?<![A-Za-z0-9+/=_\-])([A-Za-z0-9+/=_\-]{32,})(?![A-Za-z0-9+/=_\-])")
 _PRIVATE_KEY_HEADER = re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")
+_HIGH_CONFIDENCE = (
+    _PRIVATE_KEY_HEADER,
+    re.compile(r"(?<![A-Za-z0-9])eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}"),
+    re.compile(
+        r"(?<![A-Za-z0-9])(?:"
+        r"ghp_[A-Za-z0-9_]{20,}|gho_[A-Za-z0-9_]{20,}|ghu_[A-Za-z0-9_]{20,}|"
+        r"ghs_[A-Za-z0-9_]{20,}|ghr_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}|"
+        r"glpat-[A-Za-z0-9_\-]{16,}|xox[baprs]-[A-Za-z0-9\-]{10,}|"
+        r"AIza[0-9A-Za-z_\-]{20,}|ya29\.[0-9A-Za-z_\-]{20,}|"
+        r"sk-[A-Za-z0-9_\-]{8,}|xai-[A-Za-z0-9_\-]{20,})"
+    ),
+    re.compile(r"(?<![A-Za-z0-9])(?:AKIA|ASIA)[A-Z0-9]{16}", re.IGNORECASE),
+    re.compile(
+        r"""(?i)(?<![A-Za-z0-9_])(?:password|secret|token|api[_-]?key)\s*[=:]\s*(['"])[^'"]+\1"""
+    ),
+)
+_WEAK_ASSIGN = re.compile(
+    r"""(?i)\b([A-Za-z0-9_.-]*(?:password|passwd|pwd|secret|token|api[_-]?key))"""
+    r"""\s*[=:]\s*(['"])([^'"]+)\2"""
+)
 
 
 def _high_entropy(token: str) -> bool:
@@ -115,6 +135,23 @@ def added_line_secret(text: str) -> bool:
     if _PRIVATE_KEY_HEADER.search(text):
         return True
     return redact_explicit_secrets(text) != text
+
+
+def high_confidence_secret(text: str) -> bool:
+    """True for prefixed tokens, PEM headers, JWTs, AWS keys, or quoted literals."""
+    return any(pattern.search(text) for pattern in _HIGH_CONFIDENCE)
+
+
+def weak_secret_warning(text: str) -> bool:
+    """True for weaker secret-like text that should warn, not refuse."""
+    if high_confidence_secret(text):
+        return False
+    if _WEAK_ASSIGN.search(text):
+        return True
+    for match in _HIGH_ENTROPY.finditer(text):
+        if _high_entropy(match.group(1)):
+            return True
+    return False
 
 
 def redact_text(text: str, *, byte_cap: int = DEFAULT_BYTE_CAP) -> str:

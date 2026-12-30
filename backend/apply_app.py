@@ -14,8 +14,9 @@ from pydantic import BaseModel, Field
 
 from backend.config import settings
 from backend.services.preview_store import content_hash as hash_payload
-from backend.services.runner.apply_service import apply_diff
+from backend.services.runner.apply_service import already_applied_result, apply_diff
 from backend.services.runner.errors import ApplyError, InvalidDiffError, RunnerError
+from backend.services.runner.plan_patch import delete_plan_diff, load_checked_plan_diff
 from backend.services.runner.internal_auth import (
     apply_token,
     make_token_dependency,
@@ -95,19 +96,35 @@ def apply(body: ApplyRequest) -> dict:
             status_code=422,
             detail="content_hash does not match the frozen preview payload",
         )
-    diff = body.payload.get("diff")
     worktree_path = body.payload.get("worktree_path")
-    if not isinstance(diff, str) or not isinstance(worktree_path, str):
+    task_id = body.payload.get("task_id")
+    expected = body.payload.get("raw_diff_sha256")
+    if not isinstance(worktree_path, str) or not isinstance(task_id, str):
         raise HTTPException(
             status_code=422,
-            detail="Frozen payload must include string diff and worktree_path",
+            detail="Frozen payload must include string task_id and worktree_path",
+        )
+    if not isinstance(expected, str) or len(expected) < 16:
+        raise HTTPException(
+            status_code=422,
+            detail="Frozen payload must include the raw plan content hash",
         )
     try:
+        from backend.services.runner.plan_patch import plan_diff_path
+
+        if not plan_diff_path(task_id).is_file():
+            prior = already_applied_result(body.preview_id, worktree_path)
+            if prior is not None:
+                return prior.to_dict()
+        raw = load_checked_plan_diff(task_id, expected)
         result = apply_diff(
-            body.preview_id, diff, worktree_path, pending_id=body.pending_id
+            body.preview_id, raw, worktree_path, pending_id=body.pending_id
         )
     except (ApplyError, InvalidDiffError) as exc:
+        delete_plan_diff(task_id)
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     except RunnerError as exc:
+        delete_plan_diff(task_id)
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    delete_plan_diff(task_id)
     return result.to_dict()

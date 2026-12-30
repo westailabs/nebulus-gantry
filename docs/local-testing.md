@@ -152,18 +152,25 @@ hard links, FIFOs, and other non-regular files are refused. File opens use
 network calls. The adapter's model client is the OpenAI-compatible request to
 `GANTRY_LOCAL_AGENT_URL`. Sandboxed commands have no network. Each command gets
 a unique `0700` jail that is deleted afterwards, including when the child
-fails to launch. The jail follows venv interpreter symlink chains hop by hop,
-keeps those symlinks intact, and binds the command interpreter's venv and
-stdlib prefixes read-only. The self-check
-fails if any extra file descriptor remains or if `/opt` is writable. Tool
-output and the finish summary are passed through secret redaction. The stored
-apply diff is never rewritten: every touched path and every hunk line
-(`+`, `-`, and context) is scanned for explicit secret patterns
-(`ghp_` / `gho_` / `github_pat_`, private-key headers, JWTs, Slack, GitLab,
-and Google tokens). A match refuses the plan. Path errors name only the
-header location, and line errors do not include the secret. High-entropy
-matching is not applied to diffs. The Tasks UI shows a display copy with
-explicit secrets masked. Binary and non-UTF-8 files stay out of the snapshot
+fails to launch. The jail resolves every symlink component of the interpreter path, recreates
+those symlinks, and binds only the resolved venv and stdlib directories
+read-only. It never binds `$HOME` or an ancestor of `$HOME`; a bind that
+would do so refuses to start. The self-check fails if any extra file
+descriptor remains, if `/opt` is writable, or if the interpreter or venv
+prefix is writable. Tool output and the finish summary are passed through
+secret redaction. Touched paths are still scanned. Content refuse applies to
+`+` lines only, and only for high-confidence shapes: prefixed tokens
+(`ghp_`, `gho_`, `github_pat_`, and similar), PEM private-key headers, JWTs,
+AKIA/ASIA keys, Slack/GitLab/Google tokens, and
+`password|secret|token|api_key = "<literal>"`. Weaker matches only warn in
+the approval view. `-` and context lines never refuse. The approval view
+shows `+` lines raw and masks `-` and context lines. A removed secret is
+flagged with the value masked. The stored preview, logs, error text, and
+the apply record keep masked copies plus the content hash. The raw patch
+lives only in `plan.diff` (mode `0600`) inside a `0700` task directory.
+Apply checks that hash, writes the raw patch byte-identical, and deletes
+`plan.diff` after apply, reject, expiry, or failure. Path errors name only
+the header type and line, and line errors do not include the secret. Binary and non-UTF-8 files stay out of the snapshot
 and diff, are listed as skipped, and apply refuses any change to them. A plan
 that turns an existing text file into a binary or a symlink is refused. The approval UI flags
 `conftest.py`, CI workflow files, git hooks, and other files that can change

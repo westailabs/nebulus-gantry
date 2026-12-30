@@ -73,6 +73,8 @@ def _child_env() -> dict[str, str]:
     }
     if pythonpath:
         env["PYTHONPATH"] = pythonpath
+    if (os.environ.get("GANTRY_SANDBOX_TEST_RW_PREFIX") or "").strip() == "1":
+        env["GANTRY_SANDBOX_TEST_RW_PREFIX"] = "1"
     return env
 
 
@@ -253,6 +255,22 @@ def _probe_script(parent_pid: int, sibling: str, marker: str, port: int) -> str:
         "opt = [line for line in mounts.splitlines() if ' /opt ' in line]\n"
         "opt_ro = (not opt) or all((' ro,' in line) or line.split()[3].startswith('ro') for line in opt)\n"
         "print('OPT_RO' if opt_ro else 'OPT_RW')\n"
+        "import sys\n"
+        "def _mount_ro(path):\n"
+        "    best = ''\n"
+        "    flags = ''\n"
+        "    for line in mounts.splitlines():\n"
+        "        parts = line.split()\n"
+        "        if len(parts) < 4:\n"
+        "            continue\n"
+        "        mnt = parts[1]\n"
+        "        if path == mnt or path.startswith(mnt.rstrip('/') + '/'):\n"
+        "            if len(mnt) >= len(best):\n"
+        "                best = mnt\n"
+        "                flags = parts[3]\n"
+        "    return bool(best) and (flags.startswith('ro') or ',ro' in (',' + flags))\n"
+        "prefix_ok = _mount_ro(sys.prefix) and _mount_ro(sys.base_prefix)\n"
+        "print('PREFIX_RO' if prefix_ok else 'PREFIX_RW')\n"
         "fds = []\n"
         "sock = False\n"
         "for name in os.listdir('/proc/self/fd'):\n"
@@ -280,6 +298,7 @@ def _self_check_ok(output: str, parent_uid: int) -> bool:
         "SIBLING_HIDDEN",
         "USR_RO",
         "OPT_RO",
+        "PREFIX_RO",
         "SOCK_HIDDEN",
         "FDS_OK",
         "CAPS_ZERO",
@@ -292,6 +311,7 @@ def _self_check_ok(output: str, parent_uid: int) -> bool:
         "SIBLING_LEAK",
         "USR_RW",
         "OPT_RW",
+        "PREFIX_RW",
         "SOCK_LEAK",
         "FDS_LEAK",
         "CAPS_LIVE",

@@ -9,6 +9,7 @@ from __future__ import annotations
 import ctypes
 import ctypes.util
 import os
+import pwd
 import resource
 import signal
 import subprocess
@@ -97,7 +98,11 @@ def _write_proc(path: str, value: str) -> None:
         os.close(fd)
 
 
-def _bind_ro(source: str, target: str) -> None:
+def _force_rw_prefix() -> bool:
+    return (os.environ.get("GANTRY_SANDBOX_TEST_RW_PREFIX") or "").strip() == "1"
+
+
+def _bind_ro(source: str, target: str, *, readonly: bool = True) -> None:
     if not os.path.exists(source):
         return
     if os.path.isdir(source):
@@ -106,12 +111,13 @@ def _bind_ro(source: str, target: str) -> None:
         os.makedirs(os.path.dirname(target), exist_ok=True)
         Path(target).touch()
     _mount(source, target, None, MS_BIND | MS_REC)
-    _mount(
-        None,
-        target,
-        None,
-        MS_BIND | MS_REMOUNT | MS_RDONLY | MS_NOSUID | MS_NODEV,
-    )
+    if readonly:
+        _mount(
+            None,
+            target,
+            None,
+            MS_BIND | MS_REMOUNT | MS_RDONLY | MS_NOSUID | MS_NODEV,
+        )
 
 
 def _bind_dev(jail: str, name: str) -> None:
@@ -201,27 +207,47 @@ def _supervise(argv: list[str], timeout: float, pids: int) -> int:
         time.sleep(0.05)
 
 
-def _symlink_hops(path: str) -> list[str]:
-    hops: list[str] = []
-    current = path
-    seen: set[str] = set()
-    while current and current not in seen:
-        seen.add(current)
-        hops.append(current)
-        if not os.path.islink(current):
-            break
-        target = os.readlink(current)
-        if not os.path.isabs(target):
-            target = os.path.normpath(os.path.join(os.path.dirname(current), target))
-        current = target
-    return hops
-
-
 _SYSTEM_ROOTS = ("/", "/usr", "/opt", "/bin", "/lib", "/lib64", "/sbin")
 
 
 def _under_system_root(path: str) -> bool:
     return any(path == root or path.startswith(root + "/") for root in _SYSTEM_ROOTS if root != "/")
+
+
+def _host_home() -> str:
+    try:
+        return os.path.realpath(pwd.getpwuid(os.getuid()).pw_dir)
+    except (KeyError, OSError):
+        return os.path.realpath(os.path.expanduser("~"))
+
+
+def _forbidden_home_bind(path: str, home: str) -> bool:
+    real = os.path.realpath(path) if os.path.lexists(path) else os.path.normpath(path)
+    if real == home:
+        return True
+    return home.startswith(real.rstrip("/") + "/")
+
+
+def _resolve_links(path: str) -> tuple[list[tuple[str, str]], str]:
+    """Follow every symlink component. Return (link, target) pairs and the real path."""
+    pending = list(Path(os.path.abspath(path)).parts[1:])
+    current = "/"
+    links: list[tuple[str, str]] = []
+    hops = 0
+    while pending:
+        nxt = os.path.join(current, pending.pop(0))
+        if os.path.islink(nxt):
+            hops += 1
+            if hops > 40:
+                _die("sandbox interpreter symlink chain is too long")
+            target = os.readlink(nxt)
+            links.append((nxt, target))
+            joined = target if os.path.isabs(target) else os.path.join(current, target)
+            current = "/"
+            pending = list(Path(os.path.normpath(joined)).parts[1:]) + pending
+            continue
+        current = nxt
+    return links, current
 
 
 def _interpreter_prefixes(python: str) -> list[str]:
@@ -240,34 +266,56 @@ def _interpreter_prefixes(python: str) -> list[str]:
     return [line.strip() for line in output.splitlines() if line.strip()]
 
 
+def _recreate_symlink(jail: str, link_path: str, target: str) -> None:
+    dest = os.path.join(jail, link_path.lstrip("/"))
+    os.makedirs(os.path.dirname(dest), exist_ok=True)
+    if os.path.lexists(dest):
+        return
+    os.symlink(target, dest)
+
+
 def _bind_python_paths(jail: str, command: list[str]) -> None:
     command_python = command[0] if command else ""
+    home = _host_home()
     candidates = [
         sys.executable,
         sys.prefix,
         sys.base_prefix,
         command_python,
         *_interpreter_prefixes(command_python),
+        *_interpreter_prefixes(sys.executable),
     ]
-    visited: set[str] = set()
-    bound: set[str] = set()
+    links: list[tuple[str, str]] = []
+    prefixes: list[str] = []
     for raw in candidates:
+        if not raw or not os.path.lexists(raw):
+            continue
+        found, resolved = _resolve_links(raw)
+        links.extend(found)
+        prefixes.append(resolved)
+        prefixes.extend(_interpreter_prefixes(resolved))
+    bound: set[str] = set()
+    readonly = not _force_rw_prefix()
+    for raw in prefixes:
         if not raw:
             continue
-        for path in _symlink_hops(raw):
-            if path in visited or path in _SYSTEM_ROOTS or _under_system_root(path):
-                continue
-            visited.add(path)
-            if not os.path.lexists(path):
-                continue
-            # Bind a symlink's directory so the link stays a link. Binding the
-            # symlink itself follows the target and breaks venv pyvenv.cfg lookup.
-            bind_src = str(Path(path).parent) if os.path.islink(path) else path
-            if bind_src in bound or bind_src in _SYSTEM_ROOTS or _under_system_root(bind_src):
-                continue
-            bound.add(bind_src)
-            target = os.path.join(jail, bind_src.lstrip("/"))
-            _bind_ro(bind_src, target)
+        real = os.path.realpath(raw)
+        if real in _SYSTEM_ROOTS or _under_system_root(real) or real in bound:
+            continue
+        if not os.path.exists(real):
+            continue
+        if _forbidden_home_bind(real, home):
+            _die("sandbox refused to bind a home directory")
+        bound.add(real)
+        _bind_ro(real, os.path.join(jail, real.lstrip("/")), readonly=readonly)
+    seen: set[str] = set()
+    for link_path, target in links:
+        if link_path in seen:
+            continue
+        seen.add(link_path)
+        if any(link_path == src or link_path.startswith(src.rstrip("/") + "/") for src in bound):
+            continue
+        _recreate_symlink(jail, link_path, target)
 
 
 def _pivot_into(jail: str) -> None:

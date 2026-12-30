@@ -47,6 +47,8 @@ export interface RunnerPreview {
     };
     worktree_path?: string;
     sensitive_paths?: string[];
+    secret_warnings?: string[];
+    removed_secrets?: string[];
     [key: string]: unknown;
   };
 }
