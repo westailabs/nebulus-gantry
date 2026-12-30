@@ -48,12 +48,13 @@ This document serves as the **long-term memory** for AI agents working on **Nebu
 
 ## 5. Knowledge Vault & RAG Patterns (Tier 1.5)
 
-- **Document Service Architecture**: `DocumentService` handles upload, text extraction, chunking, and ChromaDB indexing. Text extractors: `pypdf` for PDF, `python-docx` for DOCX, direct read for TXT/CSV.
+- **Document Service Architecture**: `DocumentService` handles upload, text extraction, chunking, and ChromaDB indexing. Shared extraction lives in `backend/services/extraction.py`: pypdf/python-docx/openpyxl/python-pptx for Office and text PDFs; images and low-text PDF pages go through the local vision client in `backend/services/vision_service.py` (Ollama `/api/generate`). Chat itself stays on the text model.
 - **Chunking Strategy**: 2000-character chunks with 100-character overlap. Metadata includes `document_id`, `chunk_index`, `filename` for citation reconstruction.
 - **ChromaDB Collection Naming**: User documents use `user_{user_id}_documents` collection pattern (mirrors LTM pattern `user_{user_id}_ltm`).
 - **RAG Context Injection**: `build_rag_context()` in `chat.py` queries ChromaDB for top-k similar chunks, formats them with `[Source: filename]` headers, and prepends to system prompt alongside LTM context.
-- **Document Scope**: Conversations can optionally scope RAG to specific documents/collections via `document_scope` JSON field. If empty, RAG searches all user documents.
-- **Frontend Integration**: `KnowledgeVault.tsx` is a collapsible sidebar section. Uses `documentStore` for state. Upload triggers immediate indexing (status: processing → ready/failed).
+- **Document Scope**: Conversations scope RAG via `document_scope` JSON. Chat retrieves sources only when that field is set; an empty scope means document search is off. Chat attach uploads through `/api/documents/upload` and then adds `{type:"document", id}` to the current thread.
+- **Frontend Integration**: `KnowledgeVault.tsx` is a collapsible sidebar section. Uses `documentStore` for state. Upload triggers immediate indexing (status: processing → ready/failed). Failed processing now returns HTTP 400 with the extractor/vision error so the UI can show it.
+- **Vision / upload limits**: `NEBULUS_VISION_URL`, `NEBULUS_VISION_MODEL`, `NEBULUS_VISION_TIMEOUT`, and `NEBULUS_VISION_MAX_PAGES` configure the local vision step. Default URL is `http://localhost:11434`. Inside the isolated compose network, set the URL to `http://ollama:11434` with the ollama profile; do not add extra_hosts. Uploads are capped at 25 MB in the API. A reverse proxy in front of Gantry must allow at least 32 MB (`client_max_body_size` / Caddy `request_body max_size`) and a long read timeout for cold vision loads.
 
 ## 6. Personas Patterns (Tier 1.5)
 
@@ -143,7 +144,7 @@ This document serves as the **long-term memory** for AI agents working on **Nebu
 - Uploaded two test documents (`test-doc.txt`, `api-guide.txt`)
 - Semantic search correctly ranked `api-guide.txt` higher for authentication queries
 - Chat with document scope correctly retrieved:
-  - Supported formats (PDF, TXT, CSV, DOCX) and 10MB limit
+  - Supported formats (PDF, TXT, CSV, DOCX) and 10MB limit (historical; current vault limit is 25 MB and includes XLSX, PPTX, and images)
   - Key components (React 19, FastAPI, TabbyAPI, ChromaDB)
 - Responses grounded in document content, not hallucinated
 

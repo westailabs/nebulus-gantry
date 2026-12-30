@@ -16,7 +16,7 @@ class Document(Base):
         Integer, ForeignKey("collections.id", ondelete="SET NULL"), nullable=True
     )
     filename = Column(String(255), nullable=False)
-    content_type = Column(String(100), nullable=False)  # pdf, txt, csv, docx
+    content_type = Column(String(100), nullable=False)  # pdf, txt, csv, docx, xlsx, pptx, images
     file_size = Column(Integer, nullable=False)  # bytes
     chunk_count = Column(Integer, default=0)
     status = Column(String(20), default="processing")  # processing, ready, failed

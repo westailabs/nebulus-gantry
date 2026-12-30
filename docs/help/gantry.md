@@ -11,7 +11,7 @@ Gantry is a signed-in chat app for asking questions, working with uploaded docum
 
 Home is chat. Threads can be started, pinned, or exported from the thread list, and searched with Search or Ctrl+K. In a thread, the persona control and the Docs control are in the chat header.
 
-Knowledge Vault is in the left sidebar. Collections can be created, and PDF, TXT, CSV, or DOCX files up to 10 MB can be uploaded. Collections are put in scope with Docs. If no collection is in scope, document search is unavailable for that thread.
+Knowledge Vault is in the left sidebar. Collections can be created, and documents, spreadsheets, slides, or images up to 25 MB can be uploaded. Chat can attach a file so the next answer can use it. Docs puts collections in scope. If nothing is in scope, document search is unavailable for that thread.
 
 Personas change the assistant's instructions. The persona is switched in the chat header. The persona new chats start with is chosen on Settings, opened from the gear icon. Custom personas are created and edited on the Personas page.
 
@@ -63,11 +63,16 @@ thread list.
 2. Create a collection with **New Collection**.
 3. Choose a collection, then **Upload** a file.
 
-Supported files: PDF, TXT, CSV, and DOCX. Each file can be up to 10 MB.
+Supported files: PDF, DOCX, XLSX, PPTX, TXT, CSV, PNG, JPG, WEBP, and GIF.
+Each file can be up to 25 MB. Scanned PDF pages and images are read locally.
 
-Uploading a file does not put it in the current chat by itself. Open the thread,
-click **Docs** in the chat header, and select the collections that should be in
-scope. The Docs button shows how many collections are selected.
+You can also attach a file from the chat box, paste an image, or drop a file
+onto the message field. That upload is added to the current thread so the next
+answer can use it.
+
+Uploading from the vault does not put a file in the current chat by itself.
+Open the thread, click **Docs** in the chat header, and select the collections
+that should be in scope. The Docs button shows how many collections are selected.
 
 When collections are in scope, answers that use those files can include
 citations. If nothing relevant is found, the assistant should say so.

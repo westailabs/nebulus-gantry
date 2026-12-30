@@ -33,6 +33,9 @@ gantry.example.com {
 	# API (path is preserved: backend routes start with /api, including /api/health).
 	# No `encode` here: compression can buffer SSE. flush_interval -1 keeps streaming.
 	handle /api/* {
+		request_body {
+			max_size 32MB
+		}
 		reverse_proxy 127.0.0.1:8003 {
 			flush_interval -1
 		}

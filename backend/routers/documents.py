@@ -110,7 +110,45 @@ ALLOWED_CONTENT_TYPES = {
     "text/plain": "txt",
     "text/csv": "csv",
     "application/vnd.openxmlformats-officedocument.wordprocessingml.document": "docx",
+    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": "xlsx",
+    "application/vnd.openxmlformats-officedocument.presentationml.presentation": "pptx",
+    "image/png": "png",
+    "image/jpeg": "jpeg",
+    "image/jpg": "jpeg",
+    "image/webp": "webp",
+    "image/gif": "gif",
 }
+
+EXT_TO_TYPE = {
+    "pdf": "pdf",
+    "txt": "txt",
+    "text": "txt",
+    "csv": "csv",
+    "docx": "docx",
+    "xlsx": "xlsx",
+    "pptx": "pptx",
+    "png": "png",
+    "jpg": "jpeg",
+    "jpeg": "jpeg",
+    "webp": "webp",
+    "gif": "gif",
+}
+
+MAX_UPLOAD_BYTES = 25 * 1024 * 1024
+ALLOWED_TYPES_MESSAGE = (
+    "Unsupported file type. Allowed: PDF, DOCX, XLSX, PPTX, TXT, CSV, "
+    "PNG, JPG, WEBP, GIF"
+)
+
+
+def resolve_doc_type(filename: str, content_type: str) -> str | None:
+    """Map a filename/MIME pair to a normalized document type."""
+    ext = filename.rsplit(".", 1)[-1].lower() if "." in filename else ""
+    if ext in EXT_TO_TYPE:
+        return EXT_TO_TYPE[ext]
+    if content_type in ALLOWED_CONTENT_TYPES:
+        return ALLOWED_CONTENT_TYPES[content_type]
+    return None
 
 
 @router.post("/upload", response_model=DocumentResponse)
@@ -123,37 +161,18 @@ async def upload_document(
     db: DBSession = Depends(get_db),
 ):
     """Upload a document to the knowledge vault."""
-    # Validate content type
-    content_type = file.content_type or ""
-    if content_type not in ALLOWED_CONTENT_TYPES:
-        # Try to infer from filename
-        filename = file.filename or ""
-        ext = filename.rsplit(".", 1)[-1].lower() if "." in filename else ""
-        if ext == "pdf":
-            doc_type = "pdf"
-        elif ext in ("txt", "text"):
-            doc_type = "txt"
-        elif ext == "csv":
-            doc_type = "csv"
-        elif ext == "docx":
-            doc_type = "docx"
-        else:
-            raise HTTPException(
-                status_code=400,
-                detail="Unsupported file type. Allowed: PDF, TXT, CSV, DOCX",
-            )
-    else:
-        doc_type = ALLOWED_CONTENT_TYPES[content_type]
+    filename = file.filename or ""
+    doc_type = resolve_doc_type(filename, file.content_type or "")
+    if not doc_type:
+        raise HTTPException(status_code=400, detail=ALLOWED_TYPES_MESSAGE)
 
     # Read file content
     content = await file.read()
 
-    # Validate file size (max 10MB)
-    max_size = 10 * 1024 * 1024
-    if len(content) > max_size:
+    if len(content) > MAX_UPLOAD_BYTES:
         raise HTTPException(
             status_code=400,
-            detail="File too large. Maximum size is 10MB.",
+            detail="File too large. Maximum size is 25MB.",
         )
 
     try:
@@ -170,6 +189,15 @@ async def upload_document(
             detail={"filename": file.filename, "error": str(e)[:200]}, ip_address=client_ip(request),
         )
         raise HTTPException(status_code=400, detail=str(e))
+    if document.status != "ready":
+        error = document.error_message or "Document processing failed"
+        AuditService(db).record(
+            "document.upload_failed", user=user, resource_type="document",
+            resource_id=document.id,
+            detail={"filename": file.filename, "error": error[:200]},
+            ip_address=client_ip(request),
+        )
+        raise HTTPException(status_code=400, detail=error)
     AuditService(db).record(
         "document.upload", user=user, resource_type="document", resource_id=document.id,
         doc_ids=[document.id], ip_address=client_ip(request),

@@ -1,0 +1,72 @@
+"""Tests for the local Ollama vision client."""
+import os
+from unittest.mock import MagicMock, patch
+
+os.environ.setdefault("DATABASE_URL", "sqlite:///:memory:")
+
+import httpx  # noqa: E402
+import pytest  # noqa: E402
+
+from backend.services.vision_service import (  # noqa: E402
+    VisionError,
+    describe_image,
+    vision_settings,
+)
+
+
+def test_vision_settings_defaults(monkeypatch):
+    monkeypatch.delenv("NEBULUS_VISION_URL", raising=False)
+    monkeypatch.delenv("NEBULUS_VISION_MODEL", raising=False)
+    monkeypatch.delenv("NEBULUS_VISION_TIMEOUT", raising=False)
+    monkeypatch.delenv("NEBULUS_VISION_MAX_PAGES", raising=False)
+    settings = vision_settings()
+    assert settings["url"] == "http://localhost:11434"
+    assert settings["model"] == "gemma4:26b"
+    assert settings["timeout"] >= 120
+    assert settings["max_pages"] >= 1
+
+
+def test_describe_image_posts_ollama_generate(monkeypatch):
+    monkeypatch.setenv("NEBULUS_VISION_URL", "http://localhost:11434")
+    monkeypatch.setenv("NEBULUS_VISION_MODEL", "gemma4:26b")
+    response = MagicMock()
+    response.status_code = 200
+    response.json.return_value = {"response": "A red square. Text: none"}
+    response.raise_for_status = MagicMock()
+
+    with patch("backend.services.vision_service.httpx.Client") as client_cls:
+        client = MagicMock()
+        client.__enter__.return_value = client
+        client.post.return_value = response
+        client_cls.return_value = client
+        text = describe_image(b"\x89PNG\r\n\x1a\n" + b"fake")
+
+    assert "red square" in text
+    args, kwargs = client.post.call_args
+    assert args[0].endswith("/api/generate")
+    payload = kwargs["json"]
+    assert payload["model"] == "gemma4:26b"
+    assert payload["images"]
+    assert payload["stream"] is False
+
+
+def test_describe_image_unreachable_is_explicit(monkeypatch):
+    monkeypatch.setenv("NEBULUS_VISION_URL", "http://localhost:11434")
+    with patch("backend.services.vision_service.httpx.Client") as client_cls:
+        client = MagicMock()
+        client.__enter__.return_value = client
+        client.post.side_effect = httpx.ConnectError("connection refused")
+        client_cls.return_value = client
+        with pytest.raises(VisionError, match="unreachable"):
+            describe_image(b"png-bytes")
+
+
+def test_describe_image_timeout_is_explicit(monkeypatch):
+    monkeypatch.setenv("NEBULUS_VISION_TIMEOUT", "180")
+    with patch("backend.services.vision_service.httpx.Client") as client_cls:
+        client = MagicMock()
+        client.__enter__.return_value = client
+        client.post.side_effect = httpx.TimeoutException("timed out")
+        client_cls.return_value = client
+        with pytest.raises(VisionError, match="timed out"):
+            describe_image(b"png-bytes")

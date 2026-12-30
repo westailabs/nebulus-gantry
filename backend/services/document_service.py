@@ -4,7 +4,7 @@ Document Service for managing the Knowledge Vault.
 Provides:
 - Collection CRUD operations
 - Document upload, processing, and indexing
-- Text extraction from PDF, DOCX, TXT, CSV
+- Text extraction from PDF, Office files, TXT, CSV, and images
 - Chunking and embedding into ChromaDB
 - Semantic search across documents
 """
@@ -340,29 +340,11 @@ class DocumentService:
             if content_type == "csv":
                 headers, data_rows = extract_text_from_csv(content)
                 chunks = chunk_csv(headers, data_rows)
-            elif content_type == "pdf":
-                text = extract_text_from_pdf(content)
-                if not text.strip():
-                    raise ValueError(
-                        "No text could be extracted from the document"
-                    )
-                chunks = chunk_text(text)
-            elif content_type == "docx":
-                text = extract_text_from_docx(content)
-                if not text.strip():
-                    raise ValueError(
-                        "No text could be extracted from the document"
-                    )
-                chunks = chunk_text(text)
-            elif content_type == "txt":
-                text = extract_text_from_txt(content)
-                if not text.strip():
-                    raise ValueError(
-                        "No text could be extracted from the document"
-                    )
-                chunks = chunk_text(text)
             else:
-                raise ValueError(f"Unsupported content type: {content_type}")
+                from backend.services.extraction import extract_document
+
+                text = extract_document(content, content_type, filename)
+                chunks = chunk_text(text)
 
             document.chunk_count = len(chunks)
 

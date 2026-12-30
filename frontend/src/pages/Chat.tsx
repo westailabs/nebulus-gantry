@@ -12,8 +12,8 @@ import { useAuthStore } from '../stores/authStore';
 import { useDispatchStore } from '../stores/dispatchStore';
 import { useConfigStore, useHideDevChrome } from '../stores/configStore';
 import { quickPromptsFor } from '../demo/quickPrompts';
-import { chatApi, dispatchApi } from '../services/api';
-import type { Citation, Message, MessageMeta, Conversation, Persona } from '../types/api';
+import { chatApi, dispatchApi, documentApi } from '../services/api';
+import type { Citation, Message, MessageMeta, Conversation, Persona, DocumentScope } from '../types/api';
 
 const OVERLORD_ROUTING_ENABLED = false; // Direct LLM mode for appliance
 
@@ -30,7 +30,11 @@ export function Chat() {
   // Temp id of the streamed assistant placeholder until it is replaced by the saved message.
   const [unsavedAssistantId, setUnsavedAssistantId] = useState<number | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [attaching, setAttaching] = useState(false);
+  const [attachError, setAttachError] = useState<string | null>(null);
+  const [attachedNames, setAttachedNames] = useState<string[]>([]);
   const pendingMessageRef = useRef<{ content: string; model?: string } | null>(null);
+  const previousConversationIdRef = useRef<number | null>(currentConversationId);
 
   // Clear dispatch events when conversation changes
   useEffect(() => {
@@ -39,9 +43,19 @@ export function Chat() {
 
   // Fetch messages when conversation changes
   useEffect(() => {
+    const previousId = previousConversationIdRef.current;
+    previousConversationIdRef.current = currentConversationId;
+    // Keep chips when a welcome-screen attach creates the first conversation.
+    if (previousId && previousId !== currentConversationId) {
+      setAttachedNames([]);
+      setAttachError(null);
+    }
+
     if (!currentConversationId) {
       setMessages([]);
       setCurrentConversation(null);
+      setAttachedNames([]);
+      setAttachError(null);
       return;
     }
 
@@ -65,8 +79,12 @@ export function Chat() {
   }, [currentConversationId]);
 
   // Handle document scope change
-  const handleScopeChange = useCallback(() => {
-    // Scope is persisted server-side; no local state needed
+  const handleScopeChange = useCallback((scope: DocumentScope[] | null) => {
+    setCurrentConversation((prev) =>
+      prev
+        ? { ...prev, document_scope: scope ? JSON.stringify(scope) : null }
+        : prev
+    );
   }, []);
 
   // Handle persona change
@@ -252,6 +270,45 @@ export function Chat() {
     }
   }, [currentConversationId, handleSendMessage]);
 
+  const parseScope = (raw: string | null): DocumentScope[] => {
+    if (!raw) return [];
+    try {
+      const parsed = JSON.parse(raw) as DocumentScope[];
+      return Array.isArray(parsed) ? parsed : [];
+    } catch {
+      return [];
+    }
+  };
+
+  const handleAttach = useCallback(
+    async (file: File) => {
+      setAttachError(null);
+      setAttaching(true);
+      try {
+        let conversationId = currentConversationId;
+        if (!conversationId) {
+          conversationId = await createConversation();
+        }
+        const uploaded = await documentApi.uploadDocument(file);
+        const latest = await chatApi.getConversation(conversationId);
+        const scope = parseScope(latest.conversation.document_scope);
+        if (!scope.some((item) => item.type === 'document' && item.id === uploaded.id)) {
+          scope.push({ type: 'document', id: uploaded.id });
+        }
+        const updated = await documentApi.setDocumentScope(conversationId, scope);
+        setCurrentConversation(updated);
+        setAttachedNames((prev) =>
+          prev.includes(uploaded.filename) ? prev : [...prev, uploaded.filename]
+        );
+      } catch (err) {
+        setAttachError((err as Error).message || 'Could not attach the file.');
+      } finally {
+        setAttaching(false);
+      }
+    },
+    [currentConversationId, createConversation]
+  );
+
   // Handle sending from the welcome screen — create conversation first, then send
   const handleWelcomeSend = useCallback(
     async (content: string, model?: string) => {
@@ -287,6 +344,7 @@ export function Chat() {
               <div className="flex items-center gap-2">
                 <DocumentScopeSelector
                   conversationId={currentConversationId}
+                  documentScope={currentConversation?.document_scope}
                   onScopeChange={handleScopeChange}
                 />
                 <PersonaSelector
@@ -340,13 +398,24 @@ export function Chat() {
             {/* Message Input */}
             <MessageInput
               onSend={handleSendMessage}
+              onAttach={handleAttach}
+              attachedNames={attachedNames}
+              attaching={attaching}
+              attachError={attachError}
               disabled={isSending}
               placeholder="Message Gantry..."
             />
           </>
         ) : (
           /* Welcome screen with personalized greeting */
-          <WelcomeScreen onSend={handleWelcomeSend} isSending={isSending} />
+          <WelcomeScreen
+            onSend={handleWelcomeSend}
+            onAttach={handleAttach}
+            attaching={attaching}
+            attachError={attachError}
+            attachedNames={attachedNames}
+            isSending={isSending}
+          />
         )}
       </div>
 
@@ -366,7 +435,21 @@ function getGreeting(): string {
 /** CPA demo welcome line. Exact agreed wording; no offline or compliance claims. */
 const DEMO_WELCOME_SUBTITLE = 'Your data stays on your own hardware';
 
-export function WelcomeScreen({ onSend, isSending }: { onSend: (content: string, model?: string) => void; isSending: boolean }) {
+export function WelcomeScreen({
+  onSend,
+  onAttach,
+  attaching = false,
+  attachError = null,
+  attachedNames = [],
+  isSending,
+}: {
+  onSend: (content: string, model?: string) => void;
+  onAttach?: (file: File) => Promise<void> | void;
+  attaching?: boolean;
+  attachError?: string | null;
+  attachedNames?: string[];
+  isSending: boolean;
+}) {
   const user = useAuthStore((state) => state.user);
   const firstName = user?.display_name?.split(' ')[0] || 'there';
   const demoMode = useConfigStore((state) => state.demoMode);
@@ -420,6 +503,10 @@ export function WelcomeScreen({ onSend, isSending }: { onSend: (content: string,
       {/* Welcome screen input */}
       <MessageInput
         onSend={onSend}
+        onAttach={onAttach}
+        attaching={attaching}
+        attachError={attachError}
+        attachedNames={attachedNames}
         disabled={isSending}
         placeholder="Message Gantry..."
       />

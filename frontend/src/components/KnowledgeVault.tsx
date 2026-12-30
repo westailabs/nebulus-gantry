@@ -1,6 +1,10 @@
 import { useState, useEffect, useRef } from 'react';
 import { useDocumentStore } from '../stores/documentStore';
 import { useConfigStore } from '../stores/configStore';
+import { showError } from '../stores/toastStore';
+
+const VAULT_ACCEPT =
+  '.pdf,.txt,.csv,.docx,.xlsx,.pptx,.png,.jpg,.jpeg,.webp,.gif';
 
 export function KnowledgeVault() {
   const {
@@ -8,6 +12,7 @@ export function KnowledgeVault() {
     documents,
     selectedCollectionId,
     isLoading,
+    error,
     fetchCollections,
     createCollection,
     deleteCollection,
@@ -63,8 +68,8 @@ export function KnowledgeVault() {
     setUploading(true);
     try {
       await uploadDocument(file, selectedCollectionId ?? undefined);
-    } catch {
-      // Error handled in store
+    } catch (err) {
+      showError((err as Error).message || 'Upload failed');
     } finally {
       setUploading(false);
       if (fileInputRef.current) {
@@ -130,7 +135,7 @@ export function KnowledgeVault() {
             <input
               ref={fileInputRef}
               type="file"
-              accept=".pdf,.txt,.csv,.docx"
+              accept={VAULT_ACCEPT}
               className="hidden"
               onChange={handleUpload}
             />
@@ -145,6 +150,12 @@ export function KnowledgeVault() {
               {uploading ? 'Uploading...' : 'Upload'}
             </button>
           </div>
+
+          {error && (
+            <div className="px-3 text-xs text-red-400" role="alert">
+              {error}
+            </div>
+          )}
 
           {/* New Collection Form */}
           {showNewCollection && (
@@ -251,7 +262,9 @@ export function KnowledgeVault() {
                       <span className="text-yellow-500">Processing...</span>
                     )}
                     {doc.status === 'failed' && (
-                      <span className="text-red-500" title={doc.error_message || 'Failed'}>Failed</span>
+                      <span className="text-red-500" title={doc.error_message || 'Failed'}>
+                        {doc.error_message || 'Failed'}
+                      </span>
                     )}
                     {doc.status === 'ready' && (
                       <span className="text-gray-500">{formatFileSize(doc.file_size)}</span>
