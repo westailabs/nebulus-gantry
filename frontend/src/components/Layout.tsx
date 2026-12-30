@@ -10,7 +10,7 @@ function navLinkClass({ isActive }: { isActive: boolean }) {
     'text-sm rounded px-2 py-1.5 transition-colors duration-200',
     'focus:outline-none focus:ring-2 focus:ring-blue-500/50',
     isActive
-      ? 'text-white bg-gray-700 font-medium'
+      ? 'text-gray-100 bg-gray-700 font-medium'
       : 'text-gray-400 hover:text-gray-200 hover:bg-gray-700/60',
   ].join(' ');
 }

@@ -78,7 +78,7 @@ export function Personas() {
         {/* Header */}
         <div className="flex items-center justify-between mb-6">
           <div>
-            <h1 className="text-2xl font-bold text-white">Personas</h1>
+            <h1 className="text-2xl font-bold text-gray-100">Personas</h1>
             <p className="text-gray-400 text-sm mt-1">
               Create custom personas with specific system prompts and preferences
             </p>
@@ -123,11 +123,11 @@ export function Personas() {
                 className="bg-gray-800 border border-gray-700 rounded-lg p-4 hover:border-gray-600 transition-colors"
               >
                 <div className="flex items-start justify-between mb-2">
-                  <h3 className="text-lg font-medium text-white">{persona.name}</h3>
+                  <h3 className="text-lg font-medium text-gray-100">{persona.name}</h3>
                   <div className="flex gap-1">
                     <button
                       onClick={() => openEditModal(persona)}
-                      className="p-1.5 text-gray-400 hover:text-white hover:bg-gray-700 rounded"
+                      className="p-1.5 text-gray-400 hover:text-gray-100 hover:bg-gray-700 rounded"
                       title="Edit persona"
                     >
                       <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
@@ -173,7 +173,7 @@ export function Personas() {
             <div className="bg-gray-800 border border-gray-700 rounded-lg w-full max-w-lg max-h-[90vh] overflow-y-auto">
               <form onSubmit={handleSubmit}>
                 <div className="p-4 border-b border-gray-700">
-                  <h2 className="text-lg font-medium text-white">
+                  <h2 className="text-lg font-medium text-gray-100">
                     {editingPersona ? 'Edit Persona' : 'Create Persona'}
                   </h2>
                 </div>

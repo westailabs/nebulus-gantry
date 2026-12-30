@@ -75,7 +75,7 @@ export function PersonaSelector({
           {/* Default option */}
           <button
             className={`w-full text-left px-3 py-2 text-sm hover:bg-gray-700 transition-colors ${
-              currentPersonaId === null ? 'bg-gray-700 text-white' : 'text-gray-300'
+              currentPersonaId === null ? 'bg-gray-700 text-gray-100' : 'text-gray-300'
             }`}
             onClick={() => handleSelectPersona(null)}
           >
@@ -95,7 +95,7 @@ export function PersonaSelector({
                   <button
                     key={persona.id}
                     className={`w-full text-left px-3 py-2 text-sm hover:bg-gray-700 transition-colors ${
-                      currentPersonaId === persona.id ? 'bg-gray-700 text-white' : 'text-gray-300'
+                      currentPersonaId === persona.id ? 'bg-gray-700 text-gray-100' : 'text-gray-300'
                     }`}
                     onClick={() => handleSelectPersona(persona)}
                   >
@@ -118,7 +118,7 @@ export function PersonaSelector({
                   <button
                     key={persona.id}
                     className={`w-full text-left px-3 py-2 text-sm hover:bg-gray-700 transition-colors ${
-                      currentPersonaId === persona.id ? 'bg-gray-700 text-white' : 'text-gray-300'
+                      currentPersonaId === persona.id ? 'bg-gray-700 text-gray-100' : 'text-gray-300'
                     }`}
                     onClick={() => handleSelectPersona(persona)}
                   >

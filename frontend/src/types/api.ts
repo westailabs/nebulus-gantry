@@ -247,10 +247,12 @@ export interface UpdatePersonaRequest {
 
 export interface UserPreferences {
   default_persona_id: number | null;
+  theme?: string | null;
 }
 
 export interface UserPreferencesUpdate {
   default_persona_id?: number | null;
+  theme?: string | null;
 }
 
 export interface CreateCollectionRequest {

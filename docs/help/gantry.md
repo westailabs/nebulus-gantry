@@ -100,8 +100,8 @@ On Settings you can:
 - See your display name, email, and role (display name changes go through an
   administrator)
 - Update your sign-in credentials
-- Switch **Appearance** between Dark and Light (Light is not available yet;
-  Dark stays on)
+- Choose an **Appearance** theme: Gantry Dark, Light, Cyberpunk, Dracula,
+  Nord, Monokai, or Solarized Dark
 - Turn chat display options on or off: always show timestamps, show usage
   counts, and show generation speed
 - See the **Active Model** name

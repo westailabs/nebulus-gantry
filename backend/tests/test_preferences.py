@@ -81,6 +81,7 @@ class TestPreferenceService:
         user, _ = _make_user(db)
         prefs = PreferenceService(db).get_preferences(user.id)
         assert prefs.default_persona_id is None
+        assert prefs.theme is None
 
     def test_set_system_persona_as_default(self, db):
         user, _ = _make_user(db)
@@ -201,6 +202,7 @@ class TestPreferenceRoutes:
         empty = client.get("/api/preferences", cookies={"session_token": token})
         assert empty.status_code == 200
         assert empty.json()["default_persona_id"] is None
+        assert empty.json()["theme"] is None
 
         saved = client.patch(
             "/api/preferences",
@@ -246,6 +248,35 @@ class TestPreferenceRoutes:
         )
         assert ok.status_code == 200
         assert user_b.id is not None
+
+    def test_patch_theme_without_changing_persona(self, client, db):
+        user, token = _make_user(db)
+        persona = PersonaService(db).create_persona(
+            None, "General Assistant", "Helpful"
+        )
+        client.patch(
+            "/api/preferences",
+            json={"default_persona_id": persona.id},
+            cookies={"session_token": token},
+        )
+        saved = client.patch(
+            "/api/preferences",
+            json={"theme": "cyberpunk"},
+            cookies={"session_token": token},
+        )
+        assert saved.status_code == 200
+        assert saved.json()["theme"] == "cyberpunk"
+        assert saved.json()["default_persona_id"] == persona.id
+        assert user.id is not None
+
+    def test_patch_rejects_unknown_theme(self, client, db):
+        _, token = _make_user(db)
+        response = client.patch(
+            "/api/preferences",
+            json={"theme": "not-a-theme"},
+            cookies={"session_token": token},
+        )
+        assert response.status_code == 422
 
 
 class TestAdminDeleteUserWithPreferences:

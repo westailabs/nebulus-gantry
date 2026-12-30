@@ -135,7 +135,7 @@ export function PersonasTab() {
       {/* Header */}
       <div className="flex items-center justify-between mb-6">
         <div>
-          <h2 className="text-lg font-medium text-white">System Personas</h2>
+          <h2 className="text-lg font-medium text-gray-100">System Personas</h2>
           <p className="text-gray-400 text-sm">Personas available to all users</p>
         </div>
         <button
@@ -190,7 +190,7 @@ export function PersonasTab() {
                   <td className="py-3 px-4 text-right">
                     <button
                       onClick={() => openEditModal(persona)}
-                      className="p-1.5 text-gray-400 hover:text-white hover:bg-gray-700 rounded mr-1"
+                      className="p-1.5 text-gray-400 hover:text-gray-100 hover:bg-gray-700 rounded mr-1"
                       title="Edit"
                     >
                       <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
@@ -220,7 +220,7 @@ export function PersonasTab() {
           <div className="bg-gray-800 border border-gray-700 rounded-lg w-full max-w-lg max-h-[90vh] overflow-y-auto">
             <form onSubmit={handleSubmit}>
               <div className="p-4 border-b border-gray-700">
-                <h2 className="text-lg font-medium text-white">
+                <h2 className="text-lg font-medium text-gray-100">
                   {editingPersona ? 'Edit System Persona' : 'Create System Persona'}
                 </h2>
               </div>
