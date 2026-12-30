@@ -85,3 +85,12 @@ def test_vision_url_allows_ollama_and_private_hosts(monkeypatch):
     assert validate_vision_url("http://ollama:11434") == "http://ollama:11434"
     assert validate_vision_url("http://192.168.1.20:11434").startswith("http://192.168.")
     assert validate_vision_url("http://localhost:11434").startswith("http://localhost")
+
+
+def test_vision_url_rejects_unspecified_and_link_local_hosts():
+    from backend.services.vision_service import validate_vision_url
+
+    with pytest.raises(VisionError, match="loopback, ollama, or a private host"):
+        validate_vision_url("http://0.0.0.0:11434")
+    with pytest.raises(VisionError, match="loopback, ollama, or a private host"):
+        validate_vision_url("http://169.254.1.20:11434")
