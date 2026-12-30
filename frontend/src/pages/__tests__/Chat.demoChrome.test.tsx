@@ -21,6 +21,7 @@ vi.mock('../../services/api', () => ({
     }),
   },
   dispatchApi: { sendMessage: vi.fn() },
+  documentApi: {},
 }));
 
 const admin = { id: 1, email: 'a@example.com', display_name: 'Setup Admin', role: 'admin' as const };

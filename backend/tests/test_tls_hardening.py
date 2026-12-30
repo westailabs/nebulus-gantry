@@ -312,7 +312,7 @@ class TestTlsSamples:
     caddy = (REPO_ROOT / "deploy" / "tls" / "Caddyfile.sample").read_text()
 
     def test_nginx_body_limit_covers_uploads(self):
-        assert "client_max_body_size 12m;" in self.nginx
+        assert "client_max_body_size 32m;" in self.nginx
 
     def test_nginx_routes_api_straight_to_backend_port(self):
         assert "location /api/" in self.nginx

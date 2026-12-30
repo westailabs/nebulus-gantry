@@ -3,14 +3,21 @@ Documents Router for Knowledge Vault.
 
 Endpoints for managing collections and documents.
 """
+import asyncio
 import logging
-from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, Form, Request
+import os
+
+from fastapi import APIRouter, Depends, HTTPException, Request
 from sqlalchemy.orm import Session as DBSession
+from starlette.concurrency import run_in_threadpool
+from starlette.datastructures import Headers, UploadFile
+from starlette.formparsers import MultiPartException, MultiPartParser
 
 from backend.dependencies import get_db
 from backend.routers.auth import get_current_user
 from backend.services.audit_service import AuditService, client_ip
 from backend.services.document_service import DocumentService
+from backend.services.extraction import ExtractionError, assert_magic_bytes
 from backend.schemas.document import (
     CollectionCreate,
     CollectionUpdate,
@@ -110,66 +117,198 @@ ALLOWED_CONTENT_TYPES = {
     "text/plain": "txt",
     "text/csv": "csv",
     "application/vnd.openxmlformats-officedocument.wordprocessingml.document": "docx",
+    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": "xlsx",
+    "application/vnd.openxmlformats-officedocument.presentationml.presentation": "pptx",
+    "image/png": "png",
+    "image/jpeg": "jpeg",
+    "image/jpg": "jpeg",
+    "image/webp": "webp",
+    "image/gif": "gif",
 }
+
+EXT_TO_TYPE = {
+    "pdf": "pdf",
+    "txt": "txt",
+    "text": "txt",
+    "csv": "csv",
+    "docx": "docx",
+    "xlsx": "xlsx",
+    "pptx": "pptx",
+    "png": "png",
+    "jpg": "jpeg",
+    "jpeg": "jpeg",
+    "webp": "webp",
+    "gif": "gif",
+}
+
+MAX_UPLOAD_BYTES = 25 * 1024 * 1024
+MAX_UPLOAD_BODY_BYTES = MAX_UPLOAD_BYTES + (1024 * 1024)
+DEFAULT_UPLOAD_TIMEOUT = 600
+DEFAULT_UPLOAD_CONCURRENCY = 2
+ALLOWED_TYPES_MESSAGE = (
+    "Unsupported file type. Allowed: PDF, DOCX, XLSX, PPTX, TXT, CSV, "
+    "PNG, JPG, WEBP, GIF"
+)
+_upload_slots: asyncio.Semaphore | None = None
+
+
+def _upload_concurrency() -> int:
+    raw = (os.getenv("NEBULUS_UPLOAD_CONCURRENCY") or "").strip()
+    try:
+        value = int(raw) if raw else DEFAULT_UPLOAD_CONCURRENCY
+    except ValueError:
+        value = DEFAULT_UPLOAD_CONCURRENCY
+    return max(1, value)
+
+
+def _upload_timeout() -> int:
+    raw = (os.getenv("NEBULUS_UPLOAD_TIMEOUT") or "").strip()
+    try:
+        value = int(raw) if raw else DEFAULT_UPLOAD_TIMEOUT
+    except ValueError:
+        value = DEFAULT_UPLOAD_TIMEOUT
+    return max(30, value)
+
+
+def _upload_semaphore() -> asyncio.Semaphore:
+    global _upload_slots
+    if _upload_slots is None:
+        _upload_slots = asyncio.Semaphore(_upload_concurrency())
+    return _upload_slots
+
+
+async def _read_capped_body(request: Request) -> bytes:
+    """Read the request body, stopping once the upload cap is exceeded."""
+    declared = request.headers.get("content-length")
+    if declared:
+        try:
+            if int(declared) > MAX_UPLOAD_BODY_BYTES:
+                raise HTTPException(
+                    status_code=400,
+                    detail="File too large. Maximum size is 25MB.",
+                )
+        except ValueError:
+            pass
+    chunks: list[bytes] = []
+    total = 0
+    async for chunk in request.stream():
+        total += len(chunk)
+        if total > MAX_UPLOAD_BODY_BYTES:
+            raise HTTPException(
+                status_code=400,
+                detail="File too large. Maximum size is 25MB.",
+            )
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
+async def _parse_upload_form(request: Request) -> tuple[UploadFile, int | None]:
+    body = await _read_capped_body(request)
+
+    async def _stream():
+        yield body
+
+    parser = MultiPartParser(
+        Headers(request.headers),
+        _stream(),
+        max_files=1,
+        max_fields=8,
+        max_part_size=MAX_UPLOAD_BYTES,
+    )
+    try:
+        form = await parser.parse()
+    except MultiPartException as exc:
+        raise HTTPException(status_code=400, detail="Upload one file at a time.") from exc
+
+    upload = form.get("file")
+    if not isinstance(upload, UploadFile):
+        raise HTTPException(status_code=400, detail="Upload one file at a time.")
+    raw_collection = form.get("collection_id")
+    collection_id = None
+    if raw_collection not in (None, ""):
+        try:
+            collection_id = int(str(raw_collection))
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail="Collection not found") from exc
+    return upload, collection_id
+
+
+def resolve_doc_type(filename: str, content_type: str) -> str | None:
+    """Map a filename/MIME pair to a normalized document type."""
+    ext = filename.rsplit(".", 1)[-1].lower() if "." in filename else ""
+    if ext in EXT_TO_TYPE:
+        return EXT_TO_TYPE[ext]
+    if content_type in ALLOWED_CONTENT_TYPES:
+        return ALLOWED_CONTENT_TYPES[content_type]
+    return None
 
 
 @router.post("/upload", response_model=DocumentResponse)
 async def upload_document(
     request: Request,
-    file: UploadFile = File(...),
-    collection_id: int | None = Form(None),
     user=Depends(get_current_user),
     service: DocumentService = Depends(get_document_service),
     db: DBSession = Depends(get_db),
 ):
     """Upload a document to the knowledge vault."""
-    # Validate content type
-    content_type = file.content_type or ""
-    if content_type not in ALLOWED_CONTENT_TYPES:
-        # Try to infer from filename
-        filename = file.filename or ""
-        ext = filename.rsplit(".", 1)[-1].lower() if "." in filename else ""
-        if ext == "pdf":
-            doc_type = "pdf"
-        elif ext in ("txt", "text"):
-            doc_type = "txt"
-        elif ext == "csv":
-            doc_type = "csv"
-        elif ext == "docx":
-            doc_type = "docx"
-        else:
-            raise HTTPException(
-                status_code=400,
-                detail="Unsupported file type. Allowed: PDF, TXT, CSV, DOCX",
-            )
-    else:
-        doc_type = ALLOWED_CONTENT_TYPES[content_type]
+    file, collection_id = await _parse_upload_form(request)
+    filename = file.filename or ""
+    doc_type = resolve_doc_type(filename, file.content_type or "")
+    if not doc_type:
+        raise HTTPException(status_code=400, detail=ALLOWED_TYPES_MESSAGE)
 
-    # Read file content
     content = await file.read()
-
-    # Validate file size (max 10MB)
-    max_size = 10 * 1024 * 1024
-    if len(content) > max_size:
+    if len(content) > MAX_UPLOAD_BYTES:
         raise HTTPException(
             status_code=400,
-            detail="File too large. Maximum size is 10MB.",
+            detail="File too large. Maximum size is 25MB.",
         )
+    try:
+        assert_magic_bytes(content, doc_type)
+    except ExtractionError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     try:
-        document = service.upload_document(
-            user_id=user.id,
-            filename=file.filename or "unnamed",
-            content=content,
-            content_type=doc_type,
-            collection_id=collection_id,
-        )
-    except ValueError as e:
+        async with _upload_semaphore():
+            document = await asyncio.wait_for(
+                run_in_threadpool(
+                    service.upload_document,
+                    user.id,
+                    file.filename or "unnamed",
+                    content,
+                    doc_type,
+                    collection_id,
+                ),
+                timeout=_upload_timeout(),
+            )
+    except asyncio.TimeoutError as exc:
         AuditService(db).record(
             "document.upload_failed", user=user, resource_type="document",
-            detail={"filename": file.filename, "error": str(e)[:200]}, ip_address=client_ip(request),
+            detail={"filename": file.filename, "error": "timeout"},
+            ip_address=client_ip(request),
         )
-        raise HTTPException(status_code=400, detail=str(e))
+        raise HTTPException(
+            status_code=400,
+            detail="Document processing timed out. Try a smaller file.",
+        ) from exc
+    except ValueError as e:
+        safe = str(e) if isinstance(e, ExtractionError) else "Document processing failed."
+        if str(e) == "Collection not found":
+            safe = "Collection not found"
+        AuditService(db).record(
+            "document.upload_failed", user=user, resource_type="document",
+            detail={"filename": file.filename, "error": safe[:200]}, ip_address=client_ip(request),
+        )
+        raise HTTPException(status_code=400, detail=safe)
+    if document.status != "ready":
+        error = document.error_message or "Document processing failed"
+        AuditService(db).record(
+            "document.upload_failed", user=user, resource_type="document",
+            resource_id=document.id,
+            detail={"filename": file.filename, "error": error[:200]},
+            ip_address=client_ip(request),
+        )
+        raise HTTPException(status_code=400, detail=error)
     AuditService(db).record(
         "document.upload", user=user, resource_type="document", resource_id=document.id,
         doc_ids=[document.id], ip_address=client_ip(request),

@@ -87,7 +87,7 @@ yourself. The backend upstream is `127.0.0.1:8003` on Nebulus (a dev checkout us
 - [`deploy/tls/Caddyfile.sample`](../deploy/tls/Caddyfile.sample): automatic certificates, or `tls internal`
   for a LAN name.
 - [`deploy/tls/nginx-gantry.conf.sample`](../deploy/tls/nginx-gantry.conf.sample): bring your own certificate.
-  Includes `client_max_body_size 12m` (document uploads are up to 10 MB), the Mozilla intermediate AEAD
+  Includes `client_max_body_size 32m` (document uploads are up to 25 MB), the Mozilla intermediate AEAD
   cipher list, no session tickets, `X-Forwarded-For` overwritten with `$remote_addr`, and `/api/` routed
   straight to the backend (the health route is `/api/health`).
 - Certificates for a LAN or tailnet name: a Tailscale certificate (`tailscale cert`, or `tailscale serve`, which

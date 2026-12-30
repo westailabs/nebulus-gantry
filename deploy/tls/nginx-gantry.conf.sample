@@ -62,8 +62,8 @@ server {
 
     # API. No URI part on proxy_pass, so the /api prefix is preserved. This also covers /api/health.
     location /api/ {
-        # Gantry's document limit is 10 MB; nginx's default is 1 MB.
-        client_max_body_size 12m;
+        # Gantry's document limit is 25 MB; nginx's default is 1 MB.
+        client_max_body_size 32m;
 
         proxy_pass http://127.0.0.1:8003;
         proxy_http_version 1.1;
@@ -76,7 +76,8 @@ server {
         # SSE streaming.
         proxy_buffering off;
         proxy_cache off;
-        proxy_read_timeout 300s;
+        # Vision uploads can wait on a cold local model load.
+        proxy_read_timeout 600s;
     }
 
     # Frontend (Vite dev server, or replace with a static root).

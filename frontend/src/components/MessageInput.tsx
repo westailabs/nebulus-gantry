@@ -1,27 +1,50 @@
 import { useState, useRef, useEffect, useCallback } from 'react';
-import type { KeyboardEvent, ChangeEvent } from 'react';
+import type { KeyboardEvent, ChangeEvent, ClipboardEvent, DragEvent } from 'react';
 import { modelsApi } from '../services/api';
 import type { Model } from '../types/api';
 import { useChatStore } from '../stores/chatStore';
 import { useHideDevChrome } from '../stores/configStore';
 
+export const CHAT_ATTACH_ACCEPT =
+  '.pdf,.txt,.csv,.docx,.xlsx,.pptx,.png,.jpg,.jpeg,.webp,.gif';
+
+function mayUseVision(file: File): boolean {
+  const name = file.name.toLowerCase();
+  return (
+    file.type.startsWith('image/')
+    || file.type === 'application/pdf'
+    || /\.(png|jpe?g|webp|gif|pdf)$/.test(name)
+  );
+}
+
 interface MessageInputProps {
   onSend: (content: string, model?: string) => void;
+  onAttach?: (file: File) => Promise<void> | void;
+  attachedNames?: string[];
+  attaching?: boolean;
+  attachError?: string | null;
   disabled?: boolean;
   placeholder?: string;
 }
 
 export function MessageInput({
   onSend,
+  onAttach,
+  attachedNames = [],
+  attaching = false,
+  attachError = null,
   disabled = false,
   placeholder = 'Message Gantry...',
 }: MessageInputProps) {
   const [content, setContent] = useState('');
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const fileInputRef = useRef<HTMLInputElement>(null);
   const [models, setModels] = useState<Model[]>([]);
   const [selectedModel, setSelectedModel] = useState<string | null>(null);
   const [showModelPicker, setShowModelPicker] = useState(false);
   const modelPickerRef = useRef<HTMLDivElement>(null);
+  const [dragOver, setDragOver] = useState(false);
+  const [attachHint, setAttachHint] = useState('Reading file…');
 
   const { isModelSwitching, targetModel, setModelSwitching } = useChatStore();
   // CPA demo mode: non-admins get no model picker; the instance's loaded model is used.
@@ -141,7 +164,58 @@ export function MessageInput({
     }
   };
 
-  const canSubmit = content.trim().length > 0 && !disabled;
+  const submitFiles = async (files: FileList | File[] | null) => {
+    if (!onAttach || !files || files.length === 0 || attaching || disabled) {
+      return;
+    }
+    for (const file of Array.from(files)) {
+      setAttachHint(
+        mayUseVision(file)
+          ? 'Reading file… vision can take about a minute on first use.'
+          : 'Reading file…'
+      );
+      await onAttach(file);
+    }
+  };
+
+  const handleFileChange = async (e: ChangeEvent<HTMLInputElement>) => {
+    await submitFiles(e.target.files);
+    if (fileInputRef.current) {
+      fileInputRef.current.value = '';
+    }
+  };
+
+  const handlePaste = (e: ClipboardEvent<HTMLTextAreaElement>) => {
+    if (!onAttach) return;
+    const files = e.clipboardData?.files;
+    if (files && files.length > 0) {
+      e.preventDefault();
+      void submitFiles(files);
+      return;
+    }
+    const items = e.clipboardData?.items;
+    if (!items) return;
+    const pasted: File[] = [];
+    for (const item of Array.from(items)) {
+      if (item.kind === 'file') {
+        const file = item.getAsFile();
+        if (file) pasted.push(file);
+      }
+    }
+    if (pasted.length > 0) {
+      e.preventDefault();
+      void submitFiles(pasted);
+    }
+  };
+
+  const handleDrop = (e: DragEvent<HTMLDivElement>) => {
+    if (!onAttach) return;
+    e.preventDefault();
+    setDragOver(false);
+    void submitFiles(e.dataTransfer.files);
+  };
+
+  const canSubmit = content.trim().length > 0 && !disabled && !attaching;
 
   return (
     <div className="p-3 sm:p-4 border-t border-gray-700">
@@ -188,14 +262,76 @@ export function MessageInput({
             )}
           </div>
         )}
-        <div className="flex items-end gap-2 sm:gap-3 bg-gray-700 rounded-xl px-3 sm:px-4 py-2.5 sm:py-3 focus-within:ring-2 focus-within:ring-blue-500/50 transition-shadow duration-200">
+        {attachedNames.length > 0 && (
+          <div className="mb-2 flex flex-wrap gap-1.5">
+            {attachedNames.map((name) => (
+              <span
+                key={name}
+                className="px-2 py-0.5 text-xs rounded-full bg-blue-500/15 text-blue-300 border border-blue-500/30"
+              >
+                {name}
+              </span>
+            ))}
+          </div>
+        )}
+        {attaching && (
+          <div className="mb-2 text-xs text-yellow-500/90">
+            {attachHint}
+          </div>
+        )}
+        {attachError && (
+          <div className="mb-2 text-xs text-red-300" role="alert">
+            {attachError}
+          </div>
+        )}
+        <div
+          className={`flex items-end gap-2 sm:gap-3 bg-gray-700 rounded-xl px-3 sm:px-4 py-2.5 sm:py-3 focus-within:ring-2 focus-within:ring-blue-500/50 transition-shadow duration-200 ${
+            dragOver ? 'ring-2 ring-blue-400' : ''
+          }`}
+          onDragOver={(e) => {
+            if (!onAttach) return;
+            e.preventDefault();
+            setDragOver(true);
+          }}
+          onDragLeave={() => setDragOver(false)}
+          onDrop={handleDrop}
+        >
+          {onAttach && (
+            <>
+              <input
+                ref={fileInputRef}
+                type="file"
+                accept={CHAT_ATTACH_ACCEPT}
+                className="hidden"
+                onChange={handleFileChange}
+              />
+              <button
+                type="button"
+                onClick={() => fileInputRef.current?.click()}
+                disabled={disabled || attaching}
+                className="p-2 rounded-lg text-gray-300 hover:text-white hover:bg-gray-600/60 disabled:text-gray-500 disabled:cursor-not-allowed"
+                aria-label="Attach file"
+                title="Attach a document or image"
+              >
+                <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                  <path
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                    strokeWidth={2}
+                    d="M15.172 7l-6.586 6.586a2 2 0 102.828 2.828l6.414-6.586a4 4 0 00-5.656-5.656l-6.415 6.585a6 6 0 108.486 8.486L20.5 13"
+                  />
+                </svg>
+              </button>
+            </>
+          )}
           <textarea
             ref={textareaRef}
             value={content}
             onChange={handleChange}
             onKeyDown={handleKeyDown}
+            onPaste={handlePaste}
             placeholder={placeholder}
-            disabled={disabled}
+            disabled={disabled || attaching}
             rows={1}
             className="flex-1 bg-transparent text-gray-100 placeholder-gray-400 outline-none text-sm resize-none leading-relaxed min-h-[22px] max-h-[200px] disabled:text-gray-500 disabled:cursor-not-allowed"
             style={{ height: 'auto' }}
