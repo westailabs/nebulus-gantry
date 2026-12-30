@@ -140,7 +140,7 @@ export function Tasks() {
                   type="button"
                   className={`w-full rounded px-2 py-1.5 text-left text-sm transition-colors ${
                     selected?.task_id === t.task_id
-                      ? 'bg-gray-700 text-white'
+                      ? 'bg-gray-700 text-gray-100'
                       : 'text-gray-300 hover:bg-gray-800'
                   }`}
                   onClick={() => void selectTask(t.task_id)}

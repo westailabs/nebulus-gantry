@@ -69,7 +69,7 @@ This document serves as the **long-term memory** for AI agents working on **Nebu
 - **Admin Log Streaming**: Fully implemented. `DockerService.stream_logs()` → SSE endpoint → `LogsTab` with live viewer, auto-scroll, pause/clear, connection status. Uses `EventSource` with cookie auth.
 - **Knowledge Vault (Tier 1.5)**: Fully implemented. Document upload (PDF/TXT/CSV/DOCX), ChromaDB indexing, RAG retrieval with citations, collection management. 22 tests.
 - **Personas (Tier 1.5)**: Fully implemented. User and system personas, temperature control, conversation assignment, admin management. 26 tests.
-- **Light/Dark Theme**: Implemented. `Settings.tsx` toggles `.dark` class on `<html>` via `document.documentElement.classList.toggle()`. Theme persists in `localStorage('nebulus-theme')`. Default is dark.
+- **Theme system**: Settings offers Gantry Dark (default), Light, Cyberpunk, Dracula, Nord, Monokai, and Solarized Dark. `frontend/src/theme/themes.ts` is the preset list. `applyTheme()` sets `data-theme` on `<html>`, toggles `.dark` for non-light themes, writes semantic CSS variables, and persists `localStorage('nebulus-theme')`. Legacy stored values `dark` and `light` still resolve. `index.html` applies the stored theme before first paint. Tailwind gray/blue/cyan utilities are remapped to those variables so existing classes follow the theme. The choice is also saved on `PATCH /api/preferences` as optional `theme`.
 - **v2 Maturity**: Tier 1 complete (1.1-1.5). 272 backend tests passing. Ready for Tier 2 (compliance features).
 
 ## 8. Session Notes (2026-02-05)

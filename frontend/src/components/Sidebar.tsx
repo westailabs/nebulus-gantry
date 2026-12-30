@@ -77,8 +77,8 @@ function ConversationItem({
     <div
       className={`group relative flex items-start gap-2 px-3 py-2 rounded-lg cursor-pointer transition-colors duration-200 ${
         isActive
-          ? 'bg-gray-700 text-white'
-          : 'text-gray-200 hover:bg-gray-800 hover:text-white'
+          ? 'bg-gray-700 text-gray-100'
+          : 'text-gray-200 hover:bg-gray-800 hover:text-gray-100'
       }`}
       onClick={onSelect}
     >
@@ -147,7 +147,7 @@ function ConversationItem({
       {/* Export dropdown */}
       <div className="relative">
         <button
-          className="p-1 rounded text-gray-400 hover:bg-gray-600 hover:text-white transition-colors duration-200 focus:outline-none focus:ring-2 focus:ring-blue-500/50"
+          className="p-1 rounded text-gray-400 hover:bg-gray-600 hover:text-gray-100 transition-colors duration-200 focus:outline-none focus:ring-2 focus:ring-blue-500/50"
           onClick={(e) => {
             e.stopPropagation();
             setShowExportMenu(!showExportMenu);
@@ -175,7 +175,7 @@ function ConversationItem({
             onClick={(e) => e.stopPropagation()}
           >
             <button
-              className="w-full px-3 py-2 text-left text-sm text-gray-300 hover:bg-gray-700 hover:text-white"
+              className="w-full px-3 py-2 text-left text-sm text-gray-300 hover:bg-gray-700 hover:text-gray-100"
               onClick={() => {
                 onExport('json');
                 setShowExportMenu(false);
@@ -184,7 +184,7 @@ function ConversationItem({
               Export as JSON
             </button>
             <button
-              className="w-full px-3 py-2 text-left text-sm text-gray-300 hover:bg-gray-700 hover:text-white"
+              className="w-full px-3 py-2 text-left text-sm text-gray-300 hover:bg-gray-700 hover:text-gray-100"
               onClick={() => {
                 onExport('pdf');
                 setShowExportMenu(false);
@@ -233,7 +233,7 @@ interface SearchResultItemProps {
 function SearchResultItem({ result, onSelect }: SearchResultItemProps) {
   return (
     <div
-      className="px-3 py-2 rounded-lg cursor-pointer transition-colors duration-200 text-gray-300 hover:bg-gray-800 hover:text-white"
+      className="px-3 py-2 rounded-lg cursor-pointer transition-colors duration-200 text-gray-300 hover:bg-gray-800 hover:text-gray-100"
       onClick={onSelect}
     >
       <div className="text-sm font-medium truncate">{result.conversation_title}</div>

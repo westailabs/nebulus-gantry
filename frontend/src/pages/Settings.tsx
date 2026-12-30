@@ -4,20 +4,19 @@ import { useAuthStore } from '../stores/authStore';
 import { modelsApi, authApi, personaApi, preferencesApi } from '../services/api';
 import { usePreferencesStore } from '../stores/preferencesStore';
 import type { Model, Persona } from '../types/api';
+import {
+  THEMES,
+  applyTheme,
+  getStoredThemeId,
+  type ThemeId,
+} from '../theme/themes';
 
-const THEME_KEY = 'nebulus-theme';
 const APP_VERSION = '2.3.1';
-
-type Theme = 'dark' | 'light';
-
-function getStoredTheme(): Theme {
-  return (localStorage.getItem(THEME_KEY) as Theme) || 'dark';
-}
 
 export function Settings() {
   const navigate = useNavigate();
   const user = useAuthStore((state) => state.user);
-  const [theme, setTheme] = useState<Theme>(getStoredTheme);
+  const [theme, setTheme] = useState<ThemeId>(getStoredThemeId);
   const [activeModel, setActiveModel] = useState<Model | null>(null);
   const [modelsLoading, setModelsLoading] = useState(true);
 
@@ -41,10 +40,28 @@ export function Settings() {
     };
   }, []);
 
-  const handleThemeChange = (newTheme: Theme) => {
-    setTheme(newTheme);
-    localStorage.setItem(THEME_KEY, newTheme);
-    document.documentElement.classList.toggle('dark', newTheme === 'dark');
+  useEffect(() => {
+    let cancelled = false;
+    preferencesApi.get()
+      .then((prefs) => {
+        if (cancelled || !prefs.theme) return;
+        const next = applyTheme(prefs.theme);
+        setTheme(next);
+      })
+      .catch(() => {
+        // Local theme stays in place if preferences cannot be loaded.
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  const handleThemeChange = (newTheme: ThemeId) => {
+    const next = applyTheme(newTheme);
+    setTheme(next);
+    preferencesApi.update({ theme: next }).catch(() => {
+      // localStorage already holds the choice if the account save fails.
+    });
   };
 
   return (
@@ -152,57 +169,43 @@ export function Settings() {
             </h2>
           </div>
           <div className="px-4 sm:px-6 py-4">
-            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-              <div>
-                <p className="text-sm font-medium text-gray-200">Theme</p>
-                <p className="text-xs text-gray-500 mt-0.5">
-                  Choose your preferred color scheme
-                </p>
-              </div>
-              <div className="flex items-center gap-1 bg-gray-700/50 border border-gray-600 rounded-lg p-0.5">
-                <button
-                  onClick={() => handleThemeChange('dark')}
-                  className={`flex items-center gap-1.5 px-3 py-1.5 rounded-md text-sm transition-colors duration-200 ${
-                    theme === 'dark'
-                      ? 'bg-gray-600 text-gray-100 shadow-sm'
-                      : 'text-gray-400 hover:text-gray-200'
-                  }`}
-                >
-                  <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                    <path
-                      strokeLinecap="round"
-                      strokeLinejoin="round"
-                      strokeWidth={1.5}
-                      d="M20.354 15.354A9 9 0 018.646 3.646 9.003 9.003 0 0012 21a9.003 9.003 0 008.354-5.646z"
-                    />
-                  </svg>
-                  Dark
-                </button>
-                <button
-                  onClick={() => handleThemeChange('light')}
-                  className={`flex items-center gap-1.5 px-3 py-1.5 rounded-md text-sm transition-colors duration-200 ${
-                    theme === 'light'
-                      ? 'bg-gray-600 text-gray-100 shadow-sm'
-                      : 'text-gray-400 hover:text-gray-200'
-                  }`}
-                >
-                  <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                    <path
-                      strokeLinecap="round"
-                      strokeLinejoin="round"
-                      strokeWidth={1.5}
-                      d="M12 3v1m0 16v1m9-9h-1M4 12H3m15.364 6.364l-.707-.707M6.343 6.343l-.707-.707m12.728 0l-.707.707M6.343 17.657l-.707.707M16 12a4 4 0 11-8 0 4 4 0 018 0z"
-                    />
-                  </svg>
-                  Light
-                </button>
-              </div>
-            </div>
-            {theme === 'light' && (
-              <p className="text-xs text-amber-400/80 mt-3">
-                Light theme is not yet available. Dark mode will remain active.
+            <div className="mb-3">
+              <p className="text-sm font-medium text-gray-200">Theme</p>
+              <p className="text-xs text-gray-500 mt-0.5">
+                Choose a color scheme. The change applies immediately.
               </p>
-            )}
+            </div>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2" role="group" aria-label="Theme">
+              {THEMES.map((preset) => {
+                const selected = theme === preset.id;
+                return (
+                  <button
+                    key={preset.id}
+                    type="button"
+                    aria-pressed={selected}
+                    onClick={() => handleThemeChange(preset.id)}
+                    className={`flex items-center gap-3 rounded-lg border px-3 py-2 text-left transition-colors duration-200 ${
+                      selected
+                        ? 'border-blue-500 bg-gray-700/70 text-gray-100'
+                        : 'border-gray-600 bg-gray-800/40 text-gray-300 hover:border-gray-500'
+                    }`}
+                  >
+                    <span
+                      data-testid={`theme-swatch-${preset.label}`}
+                      className="flex h-8 w-12 overflow-hidden rounded border border-gray-600"
+                      aria-hidden="true"
+                    >
+                      <span className="h-full w-1/2" style={{ backgroundColor: preset.preview.bg }} />
+                      <span className="flex h-full w-1/2 flex-col">
+                        <span className="h-1/2" style={{ backgroundColor: preset.preview.surface }} />
+                        <span className="h-1/2" style={{ backgroundColor: preset.preview.accent }} />
+                      </span>
+                    </span>
+                    <span className="text-sm font-medium">{preset.label}</span>
+                  </button>
+                );
+              })}
+            </div>
           </div>
         </section>
 

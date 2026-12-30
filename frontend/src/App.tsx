@@ -6,6 +6,8 @@ import { Layout } from './components/Layout';
 import { ProtectedRoute } from './components/ProtectedRoute';
 import { DemoAdminRoute } from './components/DemoAdminRoute';
 import { ToastContainer } from './components/Toast';
+import { preferencesApi } from './services/api';
+import { applyTheme } from './theme/themes';
 import { Login } from './pages/Login';
 import { Chat } from './pages/Chat';
 import { Admin } from './pages/Admin';
@@ -17,6 +19,7 @@ import { Tasks } from './pages/Tasks';
 
 function App() {
   const checkAuth = useAuthStore((state) => state.checkAuth);
+  const user = useAuthStore((state) => state.user);
   const loadConfig = useConfigStore((state) => state.load);
 
   useEffect(() => {
@@ -24,6 +27,21 @@ function App() {
     loadConfig();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  useEffect(() => {
+    if (!user) return;
+    let cancelled = false;
+    preferencesApi.get()
+      .then((prefs) => {
+        if (!cancelled && prefs.theme) applyTheme(prefs.theme);
+      })
+      .catch(() => {
+        // Keep the locally stored theme if account preferences are unavailable.
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [user]);
 
   return (
     <BrowserRouter>

@@ -191,7 +191,7 @@ export function KnowledgeVault() {
               <button
                 className={`w-full flex items-center gap-2 px-3 py-1.5 text-xs rounded transition-colors ${
                   selectedCollectionId === null
-                    ? 'bg-gray-700 text-white'
+                    ? 'bg-gray-700 text-gray-100'
                     : 'text-gray-400 hover:bg-gray-800 hover:text-gray-200'
                 }`}
                 onClick={() => selectCollection(null)}
@@ -207,7 +207,7 @@ export function KnowledgeVault() {
                   key={collection.id}
                   className={`group flex items-center gap-2 px-3 py-1.5 text-xs rounded cursor-pointer transition-colors ${
                     selectedCollectionId === collection.id
-                      ? 'bg-gray-700 text-white'
+                      ? 'bg-gray-700 text-gray-100'
                       : 'text-gray-400 hover:bg-gray-800 hover:text-gray-200'
                   }`}
                   onClick={() => selectCollection(collection.id)}

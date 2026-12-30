@@ -67,13 +67,13 @@ export function MessageBubble({ message, isUnsaved = false }: MessageBubbleProps
             {message.content}
           </div>
         ) : (
-          <div className="prose prose-sm prose-invert max-w-none break-words [&>*:first-child]:mt-0 [&>*:last-child]:mb-0">
+          <div className="prose prose-sm max-w-none break-words [&>*:first-child]:mt-0 [&>*:last-child]:mb-0">
             <Markdown
               remarkPlugins={[remarkGfm]}
               components={{
                 pre({ children }) {
                   return (
-                    <pre className="bg-gray-900 rounded-lg p-3 overflow-x-auto text-sm">
+                    <pre className="bg-gray-900 rounded-lg p-3 overflow-x-auto text-sm text-gray-100">
                       {children}
                     </pre>
                   );

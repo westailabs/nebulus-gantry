@@ -1,3 +1,4 @@
+import { useEffect, useState } from 'react';
 import {
   BarChart,
   Bar,
@@ -21,6 +22,29 @@ const COLORS = [
   '#06B6D4', '#F97316', '#84CC16', '#EC4899', '#6B7280',
 ];
 
+function cssVar(name: string, fallback: string): string {
+  if (typeof document === 'undefined') return fallback;
+  return getComputedStyle(document.documentElement).getPropertyValue(name).trim() || fallback;
+}
+
+function useChartTheme() {
+  const [, setTick] = useState(0);
+  useEffect(() => {
+    const onTheme = () => setTick((value) => value + 1);
+    window.addEventListener('gantry-theme', onTheme);
+    return () => window.removeEventListener('gantry-theme', onTheme);
+  }, []);
+  return {
+    grid: cssVar('--n-gray-700', '#374151'),
+    tick: cssVar('--n-gray-400', '#9CA3AF'),
+    axis: cssVar('--n-gray-500', '#6B7280'),
+    tooltipBg: cssVar('--n-gray-800', '#1F2937'),
+    tooltipBorder: cssVar('--n-gray-700', '#374151'),
+    tooltipText: cssVar('--n-gray-100', '#F9FAFB'),
+    legend: cssVar('--n-gray-300', '#D1D5DB'),
+  };
+}
+
 interface ChartBlockProps {
   chartData: ChartData;
   className?: string;
@@ -28,6 +52,7 @@ interface ChartBlockProps {
 
 export function ChartBlock({ chartData, className = '' }: ChartBlockProps) {
   const { type, title, xKey, yKey, data, description } = chartData;
+  const chartTheme = useChartTheme();
 
   if (!data || data.length === 0) {
     return (
@@ -44,25 +69,25 @@ export function ChartBlock({ chartData, className = '' }: ChartBlockProps) {
         return (
           <ResponsiveContainer width="100%" height={300}>
             <BarChart data={data} margin={{ top: 20, right: 30, left: 20, bottom: 5 }}>
-              <CartesianGrid strokeDasharray="3 3" stroke="#374151" />
+              <CartesianGrid strokeDasharray="3 3" stroke={chartTheme.grid} />
               <XAxis
                 dataKey={xKey}
-                tick={{ fontSize: 12, fill: '#9CA3AF' }}
-                stroke="#6B7280"
+                tick={{ fontSize: 12, fill: chartTheme.tick }}
+                stroke={chartTheme.axis}
               />
               <YAxis
-                tick={{ fontSize: 12, fill: '#9CA3AF' }}
-                stroke="#6B7280"
+                tick={{ fontSize: 12, fill: chartTheme.tick }}
+                stroke={chartTheme.axis}
               />
               <Tooltip
                 contentStyle={{
-                  backgroundColor: '#1F2937',
-                  border: '1px solid #374151',
+                  backgroundColor: chartTheme.tooltipBg,
+                  border: `1px solid ${chartTheme.tooltipBorder}`,
                   borderRadius: '8px',
-                  color: '#F9FAFB',
+                  color: chartTheme.tooltipText,
                 }}
               />
-              <Legend wrapperStyle={{ color: '#D1D5DB' }} />
+              <Legend wrapperStyle={{ color: chartTheme.legend }} />
               <Bar
                 dataKey={yKey}
                 fill={COLORS[0]}
@@ -76,25 +101,25 @@ export function ChartBlock({ chartData, className = '' }: ChartBlockProps) {
         return (
           <ResponsiveContainer width="100%" height={300}>
             <LineChart data={data} margin={{ top: 20, right: 30, left: 20, bottom: 5 }}>
-              <CartesianGrid strokeDasharray="3 3" stroke="#374151" />
+              <CartesianGrid strokeDasharray="3 3" stroke={chartTheme.grid} />
               <XAxis
                 dataKey={xKey}
-                tick={{ fontSize: 12, fill: '#9CA3AF' }}
-                stroke="#6B7280"
+                tick={{ fontSize: 12, fill: chartTheme.tick }}
+                stroke={chartTheme.axis}
               />
               <YAxis
-                tick={{ fontSize: 12, fill: '#9CA3AF' }}
-                stroke="#6B7280"
+                tick={{ fontSize: 12, fill: chartTheme.tick }}
+                stroke={chartTheme.axis}
               />
               <Tooltip
                 contentStyle={{
-                  backgroundColor: '#1F2937',
-                  border: '1px solid #374151',
+                  backgroundColor: chartTheme.tooltipBg,
+                  border: `1px solid ${chartTheme.tooltipBorder}`,
                   borderRadius: '8px',
-                  color: '#F9FAFB',
+                  color: chartTheme.tooltipText,
                 }}
               />
-              <Legend wrapperStyle={{ color: '#D1D5DB' }} />
+              <Legend wrapperStyle={{ color: chartTheme.legend }} />
               <Line
                 type="monotone"
                 dataKey={yKey}
@@ -131,13 +156,13 @@ export function ChartBlock({ chartData, className = '' }: ChartBlockProps) {
               </Pie>
               <Tooltip
                 contentStyle={{
-                  backgroundColor: '#1F2937',
-                  border: '1px solid #374151',
+                  backgroundColor: chartTheme.tooltipBg,
+                  border: `1px solid ${chartTheme.tooltipBorder}`,
                   borderRadius: '8px',
-                  color: '#F9FAFB',
+                  color: chartTheme.tooltipText,
                 }}
               />
-              <Legend wrapperStyle={{ color: '#D1D5DB' }} />
+              <Legend wrapperStyle={{ color: chartTheme.legend }} />
             </PieChart>
           </ResponsiveContainer>
         );

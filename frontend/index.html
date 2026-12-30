@@ -1,7 +1,27 @@
 <!DOCTYPE html>
-<html lang="en" class="dark">
+<html lang="en" class="dark" data-theme="gantry-dark">
     <head>
         <meta charset="UTF-8" />
+        <script>
+          (function () {
+            var allowed = {
+              'gantry-dark': 1,
+              light: 1,
+              cyberpunk: 1,
+              dracula: 1,
+              nord: 1,
+              monokai: 1,
+              'solarized-dark': 1
+            };
+            var stored = null;
+            try { stored = localStorage.getItem('nebulus-theme'); } catch (e) {}
+            var theme = stored === 'dark' ? 'gantry-dark' : stored;
+            if (!allowed[theme]) theme = 'gantry-dark';
+            var root = document.documentElement;
+            root.setAttribute('data-theme', theme);
+            root.classList.toggle('dark', theme !== 'light');
+          })();
+        </script>
         <link rel="icon" type="image/svg+xml" href="/brand/nebulus-glyph.svg" />
         <meta name="viewport" content="width=device-width, initial-scale=1.0" />
         <meta name="description"

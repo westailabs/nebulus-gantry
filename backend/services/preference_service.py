@@ -50,6 +50,8 @@ class PreferenceService:
                 if persona is None:
                     raise ValueError("Persona not found or not available")
             raw["default_persona_id"] = persona_id
+        if "theme" in changes:
+            raw["theme"] = changes["theme"]
 
         self._write_raw(user_id, raw)
         return self.get_preferences(user_id)
@@ -92,7 +94,11 @@ class PreferenceService:
             return UserPreferencesData.model_validate(known)
         except Exception:
             logger.warning("Invalid preference values for user %s", user_id)
-            return UserPreferencesData()
+            known.pop("theme", None)
+            try:
+                return UserPreferencesData.model_validate(known)
+            except Exception:
+                return UserPreferencesData()
 
     def _write_raw(self, user_id: int, raw: dict) -> None:
         payload = json.dumps(raw)
