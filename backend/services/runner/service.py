@@ -32,7 +32,7 @@ from backend.services.runner.worktree import get_or_create_worktree, worktree_pa
 logger = logging.getLogger(__name__)
 
 ACTION_TYPE = "runner.plan_apply"
-_REMOTE_TIMEOUT = httpx.Timeout(330.0, connect=10.0)
+_REMOTE_TIMEOUT = httpx.Timeout(630.0, connect=10.0)
 
 AuditHook = Callable[[str, dict[str, Any]], None]
 

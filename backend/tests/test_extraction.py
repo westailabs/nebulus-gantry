@@ -239,6 +239,48 @@ def _png_with_size(width: int, height: int) -> bytes:
     )
 
 
+def _pdf_with_user_unit(width: int, height: int, user_unit: float) -> bytes:
+    objects = [
+        b"1 0 obj<< /Type /Catalog /Pages 2 0 R >>endobj\n",
+        b"2 0 obj<< /Type /Pages /Kids [3 0 R] /Count 1 >>endobj\n",
+        (
+            "3 0 obj<< /Type /Page /Parent 2 0 R "
+            f"/MediaBox [0 0 {width} {height}] "
+            f"/CropBox [0 0 {width} {height}] "
+            f"/UserUnit {user_unit} >>endobj\n"
+        ).encode(),
+    ]
+    out = bytearray(b"%PDF-1.4\n")
+    offsets = [0]
+    for obj in objects:
+        offsets.append(len(out))
+        out.extend(obj)
+    xref = len(out)
+    out.extend(b"xref\n0 4\n0000000000 65535 f \n")
+    for offset in offsets[1:]:
+        out.extend(f"{offset:010d} 00000 n \n".encode())
+    out.extend(
+        f"trailer<< /Size 4 /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n".encode()
+    )
+    return bytes(out)
+
+
+def _animated_image(fmt: str, frames: int, size: int) -> bytes:
+    images = [Image.new("RGB", (size, size), (index % 255, 0, 0)) for index in range(frames)]
+    buf = io.BytesIO()
+    save_kwargs = {
+        "format": fmt,
+        "save_all": True,
+        "append_images": images[1:],
+        "duration": 40,
+        "loop": 0,
+    }
+    if fmt == "WEBP":
+        save_kwargs["lossless"] = True
+    images[0].save(buf, **save_kwargs)
+    return buf.getvalue()
+
+
 def _huge_pdf_page() -> bytes:
     return b"""%PDF-1.4
 1 0 obj<< /Type /Catalog /Pages 2 0 R >>endobj
@@ -273,6 +315,60 @@ class TestExtractionLimits:
             with pytest.raises(ExtractionError, match="too large"):
                 extract_document(_png_with_size(20000, 20000), "png", "huge.png")
         mock_vision.assert_not_called()
+
+    def test_user_unit_below_one_does_not_shrink_pdf_cap(self):
+        # 4000 pt * scale 2 = 8000 px; 8000^2 is over 40 MP.
+        # UserUnit 0.1 would shrink the old estimate under the cap.
+        from pypdf import PdfReader
+        import pypdfium2 as pdfium
+
+        from backend.services.extraction import _pdf_page_points
+
+        pdf = _pdf_with_user_unit(4000, 4000, 0.1)
+        reader = PdfReader(io.BytesIO(pdf))
+        document = pdfium.PdfDocument(pdf)
+        try:
+            width, height = _pdf_page_points(document[0], reader.pages[0])
+        finally:
+            document.close()
+        assert width == 4000
+        assert height == 4000
+        with patch("backend.services.extraction.describe_image") as mock_vision:
+            with pytest.raises(ExtractionError, match="too large"):
+                extract_document(pdf, "pdf", "unit.pdf")
+        mock_vision.assert_not_called()
+
+    def test_animated_gif_frame_budget_is_rejected(self):
+        # 12 frames * 2000 * 2000 = 48 MP, while one frame is under 40 MP.
+        payload = _animated_image("GIF", frames=12, size=2000)
+        with patch("backend.services.extraction.describe_image") as mock_vision:
+            with pytest.raises(ExtractionError, match="too large"):
+                extract_document(payload, "gif", "anim.gif")
+        mock_vision.assert_not_called()
+
+    def test_animated_webp_frame_budget_is_rejected(self):
+        payload = _animated_image("WEBP", frames=12, size=2500)
+        with patch("backend.services.extraction.describe_image") as mock_vision:
+            with pytest.raises(ExtractionError, match="too large"):
+                extract_document(payload, "webp", "anim.webp")
+        mock_vision.assert_not_called()
+
+    def test_pdf_stops_when_upload_deadline_has_passed(self):
+        from backend.services.extraction import (
+            begin_upload_deadline,
+            end_upload_deadline,
+        )
+
+        token = begin_upload_deadline(0)
+        try:
+            with pytest.raises(ExtractionError, match="timed out"):
+                extract_document(
+                    _pdf_with_pages(["Enough selectable text on this page."]),
+                    "pdf",
+                    "late.pdf",
+                )
+        finally:
+            end_upload_deadline(token)
 
     def test_magic_mismatch_is_rejected(self):
         with pytest.raises(ExtractionError, match="does not match"):

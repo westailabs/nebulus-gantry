@@ -233,6 +233,27 @@ async def _parse_upload_form(request: Request) -> tuple[UploadFile, int | None]:
     return upload, collection_id
 
 
+def _upload_with_deadline(
+    service: DocumentService,
+    user_id: int,
+    filename: str,
+    content: bytes,
+    content_type: str,
+    collection_id: int | None,
+    timeout: int,
+):
+    """Run upload work with a best-effort deadline checked inside extraction."""
+    from backend.services.extraction import begin_upload_deadline, end_upload_deadline
+
+    token = begin_upload_deadline(timeout)
+    try:
+        return service.upload_document(
+            user_id, filename, content, content_type, collection_id
+        )
+    finally:
+        end_upload_deadline(token)
+
+
 def resolve_doc_type(filename: str, content_type: str) -> str | None:
     """Map a filename/MIME pair to a normalized document type."""
     ext = filename.rsplit(".", 1)[-1].lower() if "." in filename else ""
@@ -270,27 +291,16 @@ async def upload_document(
 
     try:
         async with _upload_semaphore():
-            document = await asyncio.wait_for(
-                run_in_threadpool(
-                    service.upload_document,
-                    user.id,
-                    file.filename or "unnamed",
-                    content,
-                    doc_type,
-                    collection_id,
-                ),
-                timeout=_upload_timeout(),
+            document = await run_in_threadpool(
+                _upload_with_deadline,
+                service,
+                user.id,
+                file.filename or "unnamed",
+                content,
+                doc_type,
+                collection_id,
+                _upload_timeout(),
             )
-    except asyncio.TimeoutError as exc:
-        AuditService(db).record(
-            "document.upload_failed", user=user, resource_type="document",
-            detail={"filename": file.filename, "error": "timeout"},
-            ip_address=client_ip(request),
-        )
-        raise HTTPException(
-            status_code=400,
-            detail="Document processing timed out. Try a smaller file.",
-        ) from exc
     except ValueError as e:
         safe = str(e) if isinstance(e, ExtractionError) else "Document processing failed."
         if str(e) == "Collection not found":

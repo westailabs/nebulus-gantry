@@ -78,7 +78,8 @@ export function Tasks() {
         >
           <strong>MOCK_ADAPTER_ACTIVE</strong> — runner is using the mock
           adapter. Set <code className="text-amber-50">GANTRY_RUNNER_ADAPTER=grok</code>{" "}
-          for the real CLI. Mock requires{" "}
+          for the Grok CLI or <code className="text-amber-50">local</code> for the
+          local coding agent. Mock requires{" "}
           <code className="text-amber-50">GANTRY_ENV=dev|test|local</code>.
         </div>
       )}

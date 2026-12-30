@@ -72,9 +72,13 @@ Limits that keep reading safe:
   100 MB, and may not use an extreme compression ratio.
 - A PDF may have at most 200 pages. Only a limited number of scanned pages
   are sent to the vision model.
-- Images and rendered PDF pages are capped at 40 megapixels.
+- Images and rendered PDF pages are capped at 40 megapixels. Animated
+  images count every reported frame toward that cap, and only the first
+  frame is read.
 - Extracted text is capped so a small file cannot expand into an unbounded
   document.
+- Reading a file stops between pages after about 600 seconds. That time
+  limit is best-effort: a page already in progress can finish afterward.
 
 You can also attach a file from the chat box, paste an image, or drop a file
 onto the message field. That upload is added to the current thread so the next
@@ -126,9 +130,10 @@ On Settings you can:
 
 **Tasks** is in the top bar.
 
-The page lists planned work. You can open a task and read its plan. Creating a
-task, running a plan, and approving or denying a preview is limited. If those
-actions are not available to you, ask an administrator.
+The page lists planned work. You can open a task and read its plan, including
+the step log and the frozen diff. Creating a task, running a plan, and
+approving or denying a preview is limited. If those actions are not available
+to you, ask an administrator.
 
 Approving a preview asks for a separate confirmation after you review the
 planned change.

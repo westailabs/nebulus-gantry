@@ -190,7 +190,7 @@ def _get_bool_env(name: str, default: bool = False) -> bool:
 
 
 def _get_runner_adapter() -> str:
-    """Runner adapter (GANTRY_RUNNER_ADAPTER): ``mock`` (local) or ``grok``.
+    """Runner adapter (GANTRY_RUNNER_ADAPTER): ``mock``, ``grok``, or ``local``.
 
     Mock requires ``GANTRY_ENV`` in ``dev`` / ``test`` / ``local`` (see adapters).
     """

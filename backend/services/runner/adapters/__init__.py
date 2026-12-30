@@ -1,4 +1,4 @@
-"""Runner adapters (mock and Grok CLI)."""
+"""Runner adapters (mock, Grok CLI, and local coding agent)."""
 from __future__ import annotations
 
 import logging
@@ -9,7 +9,7 @@ from backend.services.runner.errors import RunnerError
 
 logger = logging.getLogger(__name__)
 
-ADAPTER_NAMES = ("mock", "grok")
+ADAPTER_NAMES = ("mock", "grok", "local")
 # Mock is only for explicit local/test environments (S1 / Round 3).
 _MOCK_ALLOWED_ENVS = frozenset({"dev", "development", "test", "local"})
 
@@ -54,6 +54,10 @@ def get_adapter(name: str | None = None) -> RunnerAdapter:
         from backend.services.runner.adapters.grok import GrokAdapter
 
         return GrokAdapter()
+    if selected == "local":
+        from backend.services.runner.adapters.local import LocalAdapter
+
+        return LocalAdapter()
     raise RunnerError(
         f"Unknown runner adapter {selected!r}; expected one of {', '.join(ADAPTER_NAMES)}"
     )

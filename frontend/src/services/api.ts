@@ -803,8 +803,25 @@ export const tasksApi = {
     task.content_hash = data.preview?.content_hash ?? task.content_hash;
     task.diff =
       (data.preview?.payload?.diff as string | undefined) || task.diff;
-    if (data.preview?.payload?.plan_summary) {
+    const plan = (data.preview?.payload?.plan || {}) as {
+      summary?: string;
+      steps?: unknown;
+    };
+    if (plan.summary) {
+      task.plan_summary = String(plan.summary);
+    } else if (data.preview?.payload?.plan_summary) {
       task.plan_summary = String(data.preview.payload.plan_summary);
+    }
+    if (Array.isArray(plan.steps)) {
+      task.plan_steps = plan.steps.map((s, i) =>
+        typeof s === 'string'
+          ? { id: String(i + 1), action: s }
+          : {
+              id: String((s as { id?: string }).id || i + 1),
+              action: String((s as { action?: string }).action || s),
+              summary: (s as { summary?: string }).summary,
+            },
+      );
     }
     return task;
   },
