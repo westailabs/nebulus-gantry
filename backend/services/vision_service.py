@@ -6,12 +6,12 @@ itself stays on the text-only model configured by ``NEBULUS_LLM_URL``.
 from __future__ import annotations
 
 import base64
-import ipaddress
 import logging
 import os
-from urllib.parse import urlparse
 
 import httpx
+
+from backend.services.local_model_url import LocalModelUrlError, validate_local_model_url
 
 logger = logging.getLogger(__name__)
 
@@ -43,31 +43,19 @@ def _int_env(name: str, default: int, minimum: int = 1) -> int:
     return max(minimum, value)
 
 
-def _allowed_vision_host(hostname: str) -> bool:
-    host = (hostname or "").strip().lower().rstrip(".")
-    if host in {"localhost", "ollama"}:
-        return True
-    try:
-        address = ipaddress.ip_address(host)
-    except ValueError:
-        return False
-    if address.is_unspecified or address.is_link_local:
-        return False
-    return bool(address.is_loopback or address.is_private)
-
-
 def validate_vision_url(url: str) -> str:
     """Allow only loopback, ollama, or private vision hosts."""
-    parsed = urlparse(url)
-    if parsed.scheme not in {"http", "https"}:
-        raise VisionError("Vision URL must use HTTP on a local or private host.")
-    if parsed.username or parsed.password:
-        raise VisionError("Vision URL must not include credentials.")
-    if not _allowed_vision_host(parsed.hostname or ""):
+    try:
+        return validate_local_model_url(url)
+    except LocalModelUrlError as exc:
+        message = str(exc)
+        if "credentials" in message:
+            raise VisionError("Vision URL must not include credentials.") from exc
+        if "HTTP" in message:
+            raise VisionError("Vision URL must use HTTP on a local or private host.") from exc
         raise VisionError(
             "Vision URL must point at loopback, ollama, or a private host."
-        )
-    return url
+        ) from exc
 
 
 def vision_settings() -> dict:

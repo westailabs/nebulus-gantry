@@ -1,27 +1,32 @@
 """Local coding-agent adapter: tool loop against a private Ollama model.
 
 The adapter never writes the git worktree. It copies the worktree into a
-per-task workspace, lets the model call sandboxed tools, then returns a
-unified diff plus a step log for the existing preview flow.
+unique per-run workspace, lets the model call file tools, then returns a
+unified diff plus a step log for the existing preview flow. Command
+execution is not available in this chunk.
 """
 from __future__ import annotations
 
-import ipaddress
 import json
 import logging
 import os
 import time
 from dataclasses import dataclass, field
 from typing import Any, Protocol
-from urllib.parse import urlparse
 
 import httpx
 
+from backend.services.local_model_url import LocalModelUrlError, validate_local_model_url
+from backend.services.redact import redact_text
 from backend.services.runner.adapters.base import PlanResult
 from backend.services.runner.diffs import make_delete_diff, make_file_diff
 from backend.services.runner.errors import RunnerError
 from backend.services.runner.local_tools import TOOL_SCHEMAS, LocalToolRuntime
-from backend.services.runner.local_workspace import prepare_workspace, snapshot_workspace
+from backend.services.runner.local_workspace import (
+    cleanup_workspace,
+    prepare_workspace,
+    snapshot_workspace,
+)
 from backend.services.runner.worktree import validate_task_id
 
 logger = logging.getLogger(__name__)
@@ -32,15 +37,16 @@ DEFAULT_MAX_STEPS = 30
 DEFAULT_TIMEOUT_SECONDS = 600
 DEFAULT_MAX_TOKENS = 2048
 DEFAULT_MAX_OUTPUT_TOKENS = 16384
-DEFAULT_COMMAND_TIMEOUT = 30
 DEFAULT_TOOL_OUTPUT_CAP = 8000
+DEFAULT_MAX_TOOL_CALLS_PER_TURN = 8
+MAX_DIFF_BYTES = 512 * 1024
 
 SYSTEM_PROMPT = (
     "You are Gantry's local coding agent. You edit a private workspace for one "
     "task. Scope is static HTML/CSS/JS sites and Python projects. Use only the "
-    "provided tools: list_files, read_file, write_file, run_command, finish. "
-    "Stay inside the workspace. Do not request network access, git remotes, or "
-    "package installs. When the change is ready, call finish with a short summary."
+    "provided tools: list_files, read_file, write_file, finish. Stay inside the "
+    "workspace. Do not request network access, git remotes, package installs, or "
+    "shell commands. When the change is ready, call finish with a short summary."
 )
 
 
@@ -80,29 +86,23 @@ def _int_env(name: str, default: int, minimum: int = 1) -> int:
     return max(minimum, value)
 
 
-def _allowed_local_agent_host(hostname: str) -> bool:
-    host = (hostname or "").strip().lower().rstrip(".")
-    if host in {"localhost", "ollama"}:
-        return True
-    try:
-        address = ipaddress.ip_address(host)
-    except ValueError:
-        return False
-    return bool(address.is_loopback or address.is_private)
-
-
 def validate_local_agent_url(url: str) -> str:
     """Allow only loopback, ollama, or private model hosts."""
-    parsed = urlparse(url)
-    if parsed.scheme not in {"http", "https"}:
-        raise LocalAgentError("Local agent URL must use HTTP on a local or private host.")
-    if parsed.username or parsed.password:
-        raise LocalAgentError("Local agent URL must not include credentials.")
-    if not _allowed_local_agent_host(parsed.hostname or ""):
+    try:
+        return validate_local_model_url(url)
+    except LocalModelUrlError as exc:
+        message = str(exc)
+        if "credentials" in message:
+            raise LocalAgentError(
+                "Local agent URL must not include credentials."
+            ) from exc
+        if "HTTP" in message:
+            raise LocalAgentError(
+                "Local agent URL must use HTTP on a local or private host."
+            ) from exc
         raise LocalAgentError(
             "Local agent URL must point at loopback, ollama, or a private host."
-        )
-    return url
+        ) from exc
 
 
 def local_agent_settings() -> dict[str, Any]:
@@ -118,11 +118,12 @@ def local_agent_settings() -> dict[str, Any]:
         "max_output_tokens": _int_env(
             "GANTRY_LOCAL_AGENT_MAX_OUTPUT_TOKENS", DEFAULT_MAX_OUTPUT_TOKENS,
         ),
-        "command_timeout": _int_env(
-            "GANTRY_LOCAL_AGENT_COMMAND_TIMEOUT", DEFAULT_COMMAND_TIMEOUT,
-        ),
         "tool_output_cap": _int_env(
             "GANTRY_LOCAL_AGENT_TOOL_OUTPUT_CAP", DEFAULT_TOOL_OUTPUT_CAP, minimum=256,
+        ),
+        "max_tool_calls_per_turn": _int_env(
+            "GANTRY_LOCAL_AGENT_MAX_TOOL_CALLS_PER_TURN",
+            DEFAULT_MAX_TOOL_CALLS_PER_TURN,
         ),
     }
 
@@ -136,19 +137,26 @@ def workspace_diff(before: dict[str, str], after: dict[str, str]) -> str:
             parts.append(make_file_diff(path, None, after[path]))
         elif before[path] != after[path]:
             parts.append(make_file_diff(path, before[path], after[path]))
-    return "".join(parts)
+    diff = "".join(parts)
+    if len(diff.encode("utf-8")) > MAX_DIFF_BYTES:
+        raise LocalAgentError("Local agent diff exceeds the size cap")
+    return diff
 
 
-def _parse_arguments(raw: Any) -> dict[str, Any]:
+def _parse_arguments(raw: Any) -> tuple[dict[str, Any] | None, str | None]:
+    if raw is None or raw == "":
+        return {}, None
     if isinstance(raw, dict):
-        return raw
-    if isinstance(raw, str) and raw.strip():
+        return raw, None
+    if isinstance(raw, str):
         try:
             parsed = json.loads(raw)
         except json.JSONDecodeError:
-            return {}
-        return parsed if isinstance(parsed, dict) else {}
-    return {}
+            return None, "error: tool arguments are not valid JSON"
+        if isinstance(parsed, dict):
+            return parsed, None
+        return None, "error: tool arguments must be an object"
+    return None, "error: tool arguments must be an object"
 
 
 def _tool_calls_from_message(message: dict[str, Any]) -> list[dict[str, Any]]:
@@ -163,14 +171,40 @@ def _tool_calls_from_message(message: dict[str, Any]) -> list[dict[str, Any]]:
         name = str(function.get("name") or "")
         if not name:
             continue
+        arguments, parse_error = _parse_arguments(function.get("arguments"))
         calls.append(
             {
                 "id": str(item.get("id") or f"call_{index + 1}"),
                 "name": name,
-                "arguments": _parse_arguments(function.get("arguments")),
+                "arguments": arguments or {},
+                "parse_error": parse_error,
             }
         )
     return calls
+
+
+def _estimate_output_tokens(content: str, tool_calls: list[dict[str, Any]]) -> int:
+    payload = content + json.dumps(tool_calls, default=str)
+    if not payload.strip():
+        return 0
+    return max(1, (len(payload) + 3) // 4)
+
+
+def _usage_output_tokens(usage: dict[str, Any], content: str, tool_calls: list[dict[str, Any]]) -> int:
+    raw = usage.get("completion_tokens")
+    if raw is not None and str(raw).strip() != "":
+        try:
+            return max(0, int(raw))
+        except (TypeError, ValueError):
+            pass
+    return _estimate_output_tokens(content, tool_calls)
+
+
+def _redact_for_store(text: str, limit: int) -> str:
+    redacted = redact_text(text, byte_cap=max(limit * 4, 256))
+    if len(redacted) <= limit:
+        return redacted
+    return redacted[:limit]
 
 
 class OllamaChatClient:
@@ -197,12 +231,16 @@ class OllamaChatClient:
             "stream": False,
             "max_tokens": max_tokens,
         }
+        request_timeout = max(0.1, float(timeout))
         try:
-            with httpx.Client(timeout=httpx.Timeout(timeout, connect=10.0), trust_env=False) as client:
+            with httpx.Client(
+                timeout=httpx.Timeout(request_timeout, connect=min(10.0, request_timeout)),
+                trust_env=False,
+            ) as client:
                 response = client.post(endpoint, json=payload)
         except httpx.TimeoutException as exc:
             raise LocalAgentError(
-                f"Local coding model timed out after {timeout:.0f} seconds."
+                f"Local coding model timed out after {request_timeout:.0f} seconds."
             ) from exc
         except httpx.RequestError as exc:
             raise LocalAgentError(
@@ -228,12 +266,12 @@ class OllamaChatClient:
         choice = choices[0] if choices else {}
         message = choice.get("message") if isinstance(choice.get("message"), dict) else {}
         usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
-        output_tokens = int(usage.get("completion_tokens") or 0)
-        content = message.get("content") or ""
+        content = str(message.get("content") or "")
+        tool_calls = _tool_calls_from_message(message)
         return ModelTurn(
-            content=str(content),
-            tool_calls=_tool_calls_from_message(message),
-            output_tokens=output_tokens,
+            content=content,
+            tool_calls=tool_calls,
+            output_tokens=_usage_output_tokens(usage, content, tool_calls),
             finish_reason=choice.get("finish_reason"),
         )
 
@@ -253,6 +291,15 @@ def _assistant_message(turn: ModelTurn) -> dict[str, Any]:
             for call in turn.tool_calls
         ]
     return message
+
+
+def _remaining_budget(deadline: float, timeout: float) -> float:
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise LocalAgentError(
+            f"Local agent exceeded the wall-clock budget of {int(timeout)}s"
+        )
+    return remaining
 
 
 class LocalAdapter:
@@ -280,23 +327,25 @@ class LocalAdapter:
         if self._client is None:
             validate_local_agent_url(str(config["url"]))
         workspace = prepare_workspace(task_id, worktree_path)
-        before = snapshot_workspace(workspace)
-        runtime = LocalToolRuntime(
-            workspace,
-            output_cap=int(config["tool_output_cap"]),
-            command_timeout=int(config["command_timeout"]),
-        )
-        steps, summary = self._run_loop(prompt, runtime, config)
-        after = snapshot_workspace(workspace)
-        diff = workspace_diff(before, after)
-        if not diff.strip():
-            raise LocalAgentError("Local agent produced no file changes")
-        return PlanResult(
-            diff=diff,
-            steps=steps,
-            summary=summary[:2000],
-            adapter=self.name,
-        )
+        try:
+            before = snapshot_workspace(workspace)
+            runtime = LocalToolRuntime(
+                workspace,
+                output_cap=int(config["tool_output_cap"]),
+            )
+            steps, summary = self._run_loop(prompt, runtime, config)
+            after = snapshot_workspace(workspace)
+            diff = workspace_diff(before, after)
+            if not diff.strip():
+                raise LocalAgentError("Local agent produced no file changes")
+            return PlanResult(
+                diff=diff,
+                steps=steps,
+                summary=_redact_for_store(summary, 2000),
+                adapter=self.name,
+            )
+        finally:
+            cleanup_workspace(workspace)
 
     def _run_loop(
         self,
@@ -318,18 +367,17 @@ class LocalAdapter:
         per_call = int(config["max_tokens"])
 
         for step_no in range(1, max_steps + 1):
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise LocalAgentError(
-                    f"Local agent exceeded the wall-clock budget of {int(timeout)}s"
-                )
+            remaining = _remaining_budget(deadline, timeout)
             turn = client.complete(
                 messages,
                 TOOL_SCHEMAS,
                 max_tokens=min(per_call, max(1, max_output - output_tokens)),
                 timeout=remaining,
             )
-            output_tokens += max(turn.output_tokens, 0)
+            counted = turn.output_tokens
+            if counted <= 0:
+                counted = _estimate_output_tokens(turn.content, turn.tool_calls)
+            output_tokens += max(counted, 0)
             if output_tokens > max_output:
                 raise LocalAgentError(
                     f"Local agent exceeded the output token cap of {max_output}"
@@ -337,18 +385,17 @@ class LocalAdapter:
             messages.append(_assistant_message(turn))
             if not turn.tool_calls:
                 note = (turn.content or "").strip() or "model returned no tool calls"
-                steps.append(f"step {step_no}: {note[:300]}")
+                steps.append(f"step {step_no}: {_redact_for_store(note, 300)}")
                 break
-            stop = self._apply_tool_calls(step_no, turn.tool_calls, runtime, messages, steps)
+            stop = self._apply_tool_calls(
+                step_no, turn.tool_calls, runtime, messages, steps, config, deadline, timeout,
+            )
             if stop:
                 break
         else:
             raise LocalAgentError(f"Local agent exceeded the step limit of {max_steps}")
 
-        if time.monotonic() > deadline:
-            raise LocalAgentError(
-                f"Local agent exceeded the wall-clock budget of {int(timeout)}s"
-            )
+        _remaining_budget(deadline, timeout)
         summary = runtime.finish_summary or "Local agent finished the workspace changes."
         if not runtime.finished:
             steps.append("Agent stopped without calling finish")
@@ -361,16 +408,29 @@ class LocalAdapter:
         runtime: LocalToolRuntime,
         messages: list[dict[str, Any]],
         steps: list[str],
+        config: dict[str, Any],
+        deadline: float,
+        timeout: float,
     ) -> bool:
+        max_calls = int(config.get("max_tool_calls_per_turn") or DEFAULT_MAX_TOOL_CALLS_PER_TURN)
+        if len(tool_calls) > max_calls:
+            raise LocalAgentError(
+                f"Local agent exceeded the per-turn tool call cap of {max_calls}"
+            )
         for call in tool_calls:
-            result = runtime.execute(call["name"], call["arguments"])
-            preview = result.replace("\n", " ")[:180]
+            _remaining_budget(deadline, timeout)
+            if call.get("parse_error"):
+                result = str(call["parse_error"])
+            else:
+                result = runtime.execute(call["name"], call["arguments"])
+            stored = _redact_for_store(result, int(config["tool_output_cap"]))
+            preview = stored.replace("\n", " ")[:180]
             steps.append(f"step {step_no}: {call['name']} — {preview}")
             messages.append(
                 {
                     "role": "tool",
                     "tool_call_id": call["id"],
-                    "content": result,
+                    "content": stored,
                 }
             )
             if runtime.finished:

@@ -30,11 +30,12 @@ def make_file_diff(path: str, old: str | None, new: str) -> str:
     new_lines = new.splitlines(keepends=True)
     header = f"diff --git a/{path} b/{path}\n"
     if old is None:
+        prefix = f"{header}new file mode 100644\n--- /dev/null\n+++ b/{path}\n"
+        if not new_lines:
+            # git apply --check rejects a 0-line hunk on an empty new file.
+            return prefix
         body = "".join(f"+{line}" for line in _with_eol(new_lines))
-        return (
-            f"{header}new file mode 100644\n--- /dev/null\n+++ b/{path}\n"
-            f"@@ -0,0 +1,{len(new_lines)} @@\n{body}"
-        )
+        return f"{prefix}@@ -0,0 +1,{len(new_lines)} @@\n{body}"
     old_lines = old.splitlines(keepends=True)
     diff_lines = list(difflib.unified_diff(old_lines, new_lines, f"a/{path}", f"b/{path}", n=3))
     out: list[str] = [header]
@@ -52,13 +53,12 @@ def make_delete_diff(path: str, old: str) -> str:
     """Build a git-style unified diff deleting ``path``."""
     old_lines = old.splitlines(keepends=True)
     header = f"diff --git a/{path} b/{path}\n"
+    prefix = f"{header}deleted file mode 100644\n--- a/{path}\n+++ /dev/null\n"
+    if not old_lines:
+        # git apply --check rejects a 0-line hunk on an empty file.
+        return prefix
     body = "".join(f"-{line}" for line in _with_eol(old_lines))
-    count = len(old_lines)
-    hunk = f"@@ -1,{count} +0,0 @@\n" if count else "@@ -0,0 +0,0 @@\n"
-    return (
-        f"{header}deleted file mode 100644\n--- a/{path}\n+++ /dev/null\n"
-        f"{hunk}{body}"
-    )
+    return f"{prefix}@@ -1,{len(old_lines)} +0,0 @@\n{body}"
 
 
 def _check_path(raw: str) -> str | None:
@@ -91,6 +91,7 @@ def diff_paths(diff: str) -> list[str]:  # noqa: C901
         raise InvalidDiffError("Diff contains NUL bytes")
     paths: set[str] = set()
     saw_hunk = False
+    saw_file_mode = False
     old_left = new_left = 0
 
     def add(raw: str) -> None:
@@ -123,6 +124,8 @@ def diff_paths(diff: str) -> list[str]:  # noqa: C901
             old_left = int(hunk.group("old") if hunk.group("old") is not None else 1)
             new_left = int(hunk.group("new") if hunk.group("new") is not None else 1)
             continue
+        if line.startswith(("new file mode ", "deleted file mode ")):
+            saw_file_mode = True
         header = _GIT_HEADER.match(line)
         if header:
             add(header.group("a"))
@@ -135,6 +138,6 @@ def diff_paths(diff: str) -> list[str]:  # noqa: C901
                 add(match.group("path"))
     if old_left > 0 or new_left > 0:
         raise InvalidDiffError("Truncated hunk")
-    if not saw_hunk or not paths:
+    if (not saw_hunk and not saw_file_mode) or not paths:
         raise InvalidDiffError("Text is not a unified diff with hunks")
     return sorted(paths)

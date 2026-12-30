@@ -10,25 +10,34 @@ Python projects. The result is a unified diff plus a step log for the existing
 plan → preview → approve flow.
 
 Out of scope for this chunk: git push, GitHub tokens, publish, container sandbox,
-Node frameworks, network tools.
+Node frameworks, network tools, and command execution. Running code waits for
+the phase 2.2 sandbox (separate user, `--network=none`, no secrets, only that
+task's workspace mounted, no `/proc` view of the parent).
 
 ## 2. Requirements
 
-- [x] `local` adapter with tools `list_files`, `read_file`, `write_file`,
-      `run_command`, `finish`
-- [x] Hard step limit (default 30), per-task wall clock, token/output cap
-- [x] Per-task workspace under a configurable root; reject absolute paths, `..`,
-      and escaping symlinks
-- [x] Command allowlist: Python and test commands only
-- [x] Model URL allowlist: loopback, `ollama`, or private hosts; `trust_env=False`
+- [x] `local` adapter with tools `list_files`, `read_file`, `write_file`, `finish`
+- [x] Hard step limit (default 30), per-task wall clock, token/output cap,
+      per-turn tool-call cap
+- [x] Unique per-run workspace (`tempfile.mkdtemp`) under a configurable root;
+      reject absolute paths, `..`, `.git`, dead or escaping symlinks, hard links,
+      FIFOs, and non-UTF-8 files
+- [x] Model URL allowlist shared with vision: loopback, `ollama`, or private
+      hosts; unwrap IPv4-mapped IPv6; reject unspecified, link-local, multicast,
+      and reserved addresses; `trust_env=False`
+- [x] Tool output and summaries redacted before preview storage
 - [x] Tests with a fake model client (no real Ollama in CI)
 - [x] Docs for adapter limits and env vars
+
+CI for this repo sets `REQUIRE_NEBULUS_ATOM=1` so Atom-dependent checks fail
+closed when Atom is required. The local adapter itself does not call Atom.
 
 ## 3. Technical Implementation
 
 | Area | Paths |
 |------|--------|
 | Adapter | `backend/services/runner/adapters/local.py` |
+| Shared model URL check | `backend/services/local_model_url.py` |
 | Workspace / tools | `backend/services/runner/local_workspace.py`, `local_tools.py` |
 | Preview | existing `PlanResult` diff + steps |
 | Tests | `backend/tests/test_local_runner_adapter.py` |
@@ -37,5 +46,5 @@ Node frameworks, network tools.
 
 - `python3 -m pytest backend/tests -v`
 - `flake8 backend`
-- `cd frontend && npm test && npm run lint`
+- `cd frontend && npx tsc --noEmit && npm test && npm run lint && npm run build`
 - Live qwen3.6:27b is not required in CI

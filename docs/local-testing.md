@@ -116,10 +116,12 @@ coding-agent adapter.
 
 `GANTRY_RUNNER_ADAPTER=local` runs a tool-calling loop against a local
 OpenAI-compatible model (owner default **qwen3.6:27b** on Ollama). The runner
-copies the task worktree into a per-task workspace, lets the model call
-`list_files`, `read_file`, `write_file`, `run_command`, and `finish`, then
-returns a unified diff plus a step log to the existing preview flow. The git
-worktree stays read-only until approve/apply.
+copies the task worktree into a unique per-run workspace, lets the model call
+`list_files`, `read_file`, `write_file`, and `finish`, then returns a unified
+diff plus a step log to the existing preview flow. The git worktree stays
+read-only until approve/apply. This chunk does not execute code: `run_command`
+waits for the phase 2.2 sandbox (separate user, `--network=none`, no secrets,
+only that task's workspace mounted, no `/proc` view of the parent).
 
 Limits (override with env vars):
 
@@ -127,19 +129,23 @@ Limits (override with env vars):
 - Per-task wall clock `GANTRY_LOCAL_AGENT_TIMEOUT_SECONDS` (default 600)
 - Per-completion cap `GANTRY_LOCAL_AGENT_MAX_TOKENS` (default 2048) and
   cumulative output cap `GANTRY_LOCAL_AGENT_MAX_OUTPUT_TOKENS` (default 16384)
-- Command timeout `GANTRY_LOCAL_AGENT_COMMAND_TIMEOUT` (default 30)
+- Per-turn tool-call cap `GANTRY_LOCAL_AGENT_MAX_TOOL_CALLS_PER_TURN` (default 8)
 - Tool output cap `GANTRY_LOCAL_AGENT_TOOL_OUTPUT_CAP` (default 8000)
 
 `GANTRY_LOCAL_AGENT_URL` defaults to `http://localhost:11434` in code. The host
-must be loopback, `ollama`, or a private address; the HTTP client sets
-`trust_env=False`. With the compose `ollama` profile, set
-`GANTRY_LOCAL_AGENT_URL=http://ollama:11434` and pull `qwen3.6:27b` after
-seeding. File and command tools stay inside
+must be loopback, `ollama`, or a private address. Unspecified, link-local,
+multicast, reserved, and IPv4-mapped public addresses are refused. The HTTP
+client that talks to the model sets `trust_env=False`. With the compose
+`ollama` profile, set `GANTRY_LOCAL_AGENT_URL=http://ollama:11434` and pull
+`qwen3.6:27b` after seeding. File tools stay inside the per-run directory under
 `GANTRY_LOCAL_AGENT_WORKSPACE_ROOT` (compose default `/tmp/gantry-local-agent`
-on the runner tmpfs). Absolute paths, `..`, and escaping symlinks are refused.
-`run_command` allows only `python` / `python3` / `pytest` (and `python -m
-pytest` / `unittest`). Tools make no network calls. This chunk does not add
-git push, GitHub tokens, or a container sandbox.
+on the runner tmpfs). Absolute paths, `..`, `.git`, dead or escaping symlinks,
+hard links, FIFOs, and other non-regular files are refused. The file tools
+themselves make no network calls. The adapter's only network call is the
+OpenAI-compatible request to `GANTRY_LOCAL_AGENT_URL`. Tool output and the
+finish summary are passed through `redact_text` before they are stored in the
+preview or shown in the Tasks UI. This chunk does not add git push, GitHub
+tokens, or a container sandbox.
 
 ### Host LLM / egress (opt-in)
 
