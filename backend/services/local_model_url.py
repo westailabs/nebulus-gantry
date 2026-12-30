@@ -11,6 +11,7 @@ import ipaddress
 from urllib.parse import urlparse
 
 _ALLOWED_HOSTNAMES = frozenset({"localhost", "ollama"})
+_THIS_NETWORK = ipaddress.ip_network("0.0.0.0/8")
 
 
 class LocalModelUrlError(ValueError):
@@ -32,6 +33,8 @@ def allowed_local_model_host(hostname: str) -> bool:
     except ValueError:
         return False
     if address.is_unspecified or address.is_link_local or address.is_multicast:
+        return False
+    if address.version == 4 and address in _THIS_NETWORK:
         return False
     # IPv6 loopback (::1) is reserved in ipaddress; still allow loopback.
     if address.is_reserved and not address.is_loopback:

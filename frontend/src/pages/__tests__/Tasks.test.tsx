@@ -146,6 +146,44 @@ describe('Tasks page', () => {
     });
   });
 
+  it('flags conftest, CI workflows, and git hooks in the approval UI', async () => {
+    useTaskStore.setState({
+      tasks: [],
+      selected: {
+        task_id: 't1',
+        prompt: 'x',
+        status: 'planned',
+        preview_id: 'p1',
+      },
+      preview: {
+        preview_id: 'p1',
+        content_hash: 'h',
+        state: 'created',
+        action_type: 'runner.plan_apply',
+        expires_at: new Date().toISOString(),
+        payload: {
+          diff: '--- a/conftest.py\n+++ b/conftest.py\n',
+          sensitive_paths: ['conftest.py', '.github/workflows/ci.yml', 'hooks/pre-commit'],
+        },
+      },
+      loading: false,
+      error: null,
+      confirmApprove: false,
+      auditIncomplete: false,
+      loadTasks: async () => undefined,
+    });
+    render(<Tasks />);
+    expect(screen.getByTestId('sensitive-paths-warning')).toHaveTextContent(
+      /conftest\.py/,
+    );
+    expect(screen.getByTestId('sensitive-paths-warning')).toHaveTextContent(
+      /\.github\/workflows\/ci\.yml/,
+    );
+    expect(screen.getByTestId('sensitive-paths-warning')).toHaveTextContent(
+      /hooks\/pre-commit/,
+    );
+  });
+
   it('shows audit incomplete warning on apply result', async () => {
     useTaskStore.setState({
       tasks: [],

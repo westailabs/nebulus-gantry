@@ -857,9 +857,11 @@ The Tasks page plans a change, freezes a unified diff, and applies it only after
 an explicit approve. `gantry-runner` is plan-only. Adapters are `mock` (offline),
 `grok` (Grok CLI), and `local` (tool-calling loop against a private Ollama model).
 The local adapter copies the worktree into a unique per-run scratch workspace,
-runs list/read/write/finish tools (no command execution in this chunk), then
-returns the diff and step log. Worktrees stay read-only until `gantry-apply`
-applies an approved preview.
+runs list/read/write/finish tools, and offers sandboxed `run_command` only when
+`GANTRY_LOCAL_AGENT_SANDBOX` is on and the self-check passes. It then returns
+the diff and step log. Worktrees stay read-only until `gantry-apply` applies an
+approved preview. The approval UI flags `conftest.py`, CI workflows, and git
+hooks.
 See `docs/local-testing.md` for adapter env vars and limits.
 
 ## Future Architecture Considerations

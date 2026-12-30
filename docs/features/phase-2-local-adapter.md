@@ -9,10 +9,10 @@ The adapter drives a tool-calling loop against a local OpenAI-compatible model
 Python projects. The result is a unified diff plus a step log for the existing
 plan → preview → approve flow.
 
-Out of scope for this chunk: git push, GitHub tokens, publish, container sandbox,
-Node frameworks, network tools, and command execution. Running code waits for
-the phase 2.2 sandbox (separate user, `--network=none`, no secrets, only that
-task's workspace mounted, no `/proc` view of the parent).
+Out of scope for this chunk: git push, GitHub tokens, publish, Node frameworks,
+and network tools. Command execution is phase 2.2 and stays off unless
+`GANTRY_LOCAL_AGENT_SANDBOX` is enabled and the sandbox self-check passes. See
+`docs/features/phase-2.2-command-sandbox.md`.
 
 ## 2. Requirements
 

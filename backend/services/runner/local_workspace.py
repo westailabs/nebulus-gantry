@@ -119,12 +119,75 @@ def resolve_workspace_path(
     return resolved
 
 
+def open_regular_file(path: Path, flags: int) -> int:
+    """Open ``path`` with ``O_NOFOLLOW|O_NONBLOCK`` and require a unique regular file."""
+    open_flags = flags | os.O_NOFOLLOW | os.O_NONBLOCK
+    try:
+        fd = os.open(path, open_flags)
+    except OSError as exc:
+        raise RunnerError(f"Could not open {path.name}") from exc
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise RunnerError("Only unique regular files are allowed")
+        return fd
+    except Exception:
+        os.close(fd)
+        raise
+
+
+def read_regular_bytes(path: Path, max_bytes: int) -> bytes:
+    fd = open_regular_file(path, os.O_RDONLY)
+    try:
+        info = os.fstat(fd)
+        if info.st_size > max_bytes:
+            raise RunnerError("File is larger than the read cap")
+        chunks: list[bytes] = []
+        remaining = max_bytes + 1
+        while remaining > 0:
+            piece = os.read(fd, min(65536, remaining))
+            if not piece:
+                break
+            chunks.append(piece)
+            remaining -= len(piece)
+        data = b"".join(chunks)
+        if len(data) > max_bytes:
+            raise RunnerError("File is larger than the read cap")
+        return data
+    finally:
+        os.close(fd)
+
+
+def write_regular_text(path: Path, text: str) -> None:
+    encoded = text.encode("utf-8")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK
+    try:
+        fd = os.open(path, flags, 0o600)
+    except OSError as exc:
+        raise RunnerError(f"Could not write {path.name}") from exc
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise RunnerError("Only unique regular files are allowed")
+        os.ftruncate(fd, 0)
+        view = memoryview(encoded)
+        while view:
+            written = os.write(fd, view)
+            view = view[written:]
+    finally:
+        os.close(fd)
+
+
 def _safe_regular_file(path: Path, root: Path) -> os.stat_result | None:
     try:
-        info = path.lstat()
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     except OSError:
         return None
-    if not stat.S_ISREG(info.st_mode) or info.st_nlink > 1:
+    try:
+        info = os.fstat(fd)
+    finally:
+        os.close(fd)
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
         return None
     try:
         resolved = path.resolve(strict=True)
@@ -171,6 +234,7 @@ def prepare_workspace(
     base = Path(root) if root is not None else local_workspace_root()
     base.mkdir(parents=True, exist_ok=True)
     workspace = Path(tempfile.mkdtemp(prefix=f"{task_id}-", dir=base))
+    os.chmod(workspace, 0o700)
     try:
         source = Path(worktree_path)
         if source.is_dir():
@@ -209,8 +273,10 @@ def snapshot_workspace(workspace: Path) -> dict[str, str]:
             if len(files) >= MAX_SNAPSHOT_FILES or total + info.st_size > MAX_SNAPSHOT_BYTES:
                 raise RunnerError("Workspace snapshot exceeds the size cap")
             try:
-                files[rel] = path.read_text(encoding="utf-8")
+                files[rel] = read_regular_bytes(path, MAX_FILE_BYTES).decode("utf-8")
             except UnicodeDecodeError:
+                continue
+            except RunnerError:
                 continue
             except OSError as exc:
                 raise RunnerError(f"Could not read workspace file {rel}") from exc

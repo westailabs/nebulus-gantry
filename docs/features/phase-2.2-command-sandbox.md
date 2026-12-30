@@ -1,0 +1,43 @@
+# Feature: Phase 2.2 — local adapter command sandbox
+
+## 1. Overview
+
+**Branch**: from `develop`. Restores `run_command` for the local runner adapter,
+but only inside a verified sandbox. The sandbox is **off by default**.
+
+Each command runs in a throwaway Linux namespace jail: separate user namespace
+UID, no network, no parent environment, no parent `/proc`, and only that run's
+`0700` workspace mounted read-write. The runner image has no Docker socket, so
+this chunk uses process namespaces rather than a nested container.
+
+## 2. Requirements
+
+- [x] `GANTRY_LOCAL_AGENT_SANDBOX` off by default
+- [x] Startup self-check: network blocked, parent env hidden, sibling workspace hidden
+- [x] `run_command` omitted unless the self-check passes
+- [x] Process-group kill on timeout (`start_new_session` + `killpg`)
+- [x] CPU, memory, pids, wall-clock, and output-size caps clamped to the run deadline
+- [x] Allowlist remains Python / pytest / unittest; no shell
+- [x] Plumb N-A: `O_NOFOLLOW|O_NONBLOCK` opens, then `fstat` regular file with `nlink == 1`
+- [x] Plumb N-B: diffs require `---` / `+++` headers
+- [x] Lookout N6: reject `0.0.0.0/8`
+- [x] Lookout N3: flag `conftest.py`, CI workflows, and git hooks in the approval UI
+
+## 3. Technical Implementation
+
+| Area | Paths |
+|------|--------|
+| Sandbox parent | `backend/services/runner/sandbox.py` |
+| Sandbox child | `backend/services/runner/sandbox_child.py` |
+| Tools | `backend/services/runner/local_tools.py` |
+| Approval UI | `frontend/src/pages/Tasks.tsx` |
+| Tests | `backend/tests/test_runner_sandbox.py` |
+
+## 4. Verification Plan
+
+- `python3 -m pytest backend/tests/test_runner_sandbox.py -v`
+- `python3 -m pytest backend/tests -v`
+- `flake8 backend`
+- `cd frontend && npx tsc -b && npm test && npm run lint && npm run build`
+- Nested Docker / `no-new-privileges` user-namespace behavior on Nebulus compose
+  is not available in every CI host

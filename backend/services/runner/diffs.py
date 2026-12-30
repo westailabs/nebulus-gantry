@@ -61,6 +61,38 @@ def make_delete_diff(path: str, old: str) -> str:
     return f"{prefix}@@ -1,{len(old_lines)} +0,0 @@\n{body}"
 
 
+_CI_WORKFLOW_MARKERS = (
+    ".github/workflows/",
+    ".gitlab-ci.yml",
+    ".circleci/",
+    "azure-pipelines.yml",
+    "azure-pipelines.yaml",
+)
+
+
+def sensitive_diff_paths(paths: list[str]) -> list[str]:
+    """Return paths that need an extra warning in the approval UI."""
+    flagged: list[str] = []
+    for path in paths:
+        lowered = path.replace("\\", "/").lower()
+        name = lowered.rsplit("/", 1)[-1]
+        if name == "conftest.py":
+            flagged.append(path)
+            continue
+        if any(marker in lowered for marker in _CI_WORKFLOW_MARKERS):
+            flagged.append(path)
+            continue
+        if (
+            lowered.startswith("hooks/")
+            or "/hooks/" in f"/{lowered}"
+            or lowered.startswith(".husky/")
+            or "/.husky/" in f"/{lowered}"
+            or name in {"pre-commit", "pre-push", "commit-msg", "prepare-commit-msg"}
+        ):
+            flagged.append(path)
+    return flagged
+
+
 def _check_path(raw: str) -> str | None:
     path = raw.strip()
     if path == "/dev/null":
@@ -92,6 +124,8 @@ def diff_paths(diff: str) -> list[str]:  # noqa: C901
     paths: set[str] = set()
     saw_hunk = False
     saw_file_mode = False
+    saw_old = False
+    saw_new = False
     old_left = new_left = 0
 
     def add(raw: str) -> None:
@@ -135,9 +169,15 @@ def diff_paths(diff: str) -> list[str]:  # noqa: C901
         else:
             match = _PATH_LINE.match(line)
             if match:
+                if line.startswith("--- "):
+                    saw_old = True
+                elif line.startswith("+++ "):
+                    saw_new = True
                 add(match.group("path"))
     if old_left > 0 or new_left > 0:
         raise InvalidDiffError("Truncated hunk")
+    if not saw_old or not saw_new:
+        raise InvalidDiffError("Diff is missing ---/+++ file headers")
     if (not saw_hunk and not saw_file_mode) or not paths:
         raise InvalidDiffError("Text is not a unified diff with hunks")
     return sorted(paths)

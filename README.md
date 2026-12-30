@@ -97,7 +97,7 @@ bin/gantry start --ollama       # also start the bundled Ollama (profile "ollama
 
 - 🌐 **Web UI**: <http://127.0.0.1:3002> (the only published port; change with `GANTRY_HOST_PORT`, bind with `GANTRY_HOST_BIND`)
 - 🔧 The API, runner and apply services run on an internal Docker network and are not published. The API is reachable through the web proxy under `/api/`.
-- 🛠️ Tasks can plan with the mock, Grok CLI, or local coding-agent adapter (`GANTRY_RUNNER_ADAPTER`). The local adapter talks to a private Ollama model and returns a preview diff; see `docs/local-testing.md`.
+- 🛠️ Tasks can plan with the mock, Grok CLI, or local coding-agent adapter (`GANTRY_RUNNER_ADAPTER`). The local adapter talks to a private Ollama model and returns a preview diff. Sandboxed `run_command` stays off unless `GANTRY_LOCAL_AGENT_SANDBOX` is enabled; see `docs/local-testing.md`.
 
 The stack uses no host networking and no Docker socket. Work containers stay on
 `gantry-internal` (`internal: true`). The start gate refuses extra_hosts and a

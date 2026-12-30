@@ -106,6 +106,7 @@ def test_vision_url_rejects_unspecified_and_link_local_hosts():
         "http://240.0.0.1:11434",
         "http://[::ffff:169.254.169.254]:11434",
         "http://[::ffff:8.8.8.8]:11434",
+        "http://0.1.2.3:11434",
     ],
 )
 def test_vision_url_rejects_mapped_multicast_and_reserved_hosts(url):

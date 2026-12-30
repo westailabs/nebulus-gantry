@@ -23,7 +23,7 @@ from backend.services.runner import task_store as ts
 from backend.services.runner.adapters import get_adapter
 from backend.services.runner.adapters.base import PlanResult
 from backend.services.runner.apply_service import ApplyResult, apply_diff
-from backend.services.runner.diffs import diff_paths
+from backend.services.runner.diffs import diff_paths, sensitive_diff_paths
 from backend.services.runner.errors import ApplyError, RemoteServiceError, RunnerError, TaskNotFound
 from backend.services.runner.internal_auth import INTERNAL_TOKEN_HEADER, apply_token, runner_token
 from backend.services.runner.task_store import Task, TaskStore, get_task_store
@@ -125,7 +125,7 @@ class RunnerService:
             assert_within_root(worktree)
         try:
             plan = self._plan(task, worktree)
-            diff_paths(plan.diff)
+            paths = diff_paths(plan.diff)
         except RunnerError as exc:
             self.tasks.update(task.id, status=ts.STATUS_FAILED, error=str(exc))
             raise
@@ -134,6 +134,7 @@ class RunnerService:
             "diff": plan.diff,
             "plan": {"steps": plan.steps, "summary": plan.summary, "adapter": plan.adapter},
             "worktree_path": worktree,
+            "sensitive_paths": sensitive_diff_paths(paths),
         }
         preview = self.previews.create(
             ACTION_TYPE,

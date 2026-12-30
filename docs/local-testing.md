@@ -119,9 +119,9 @@ OpenAI-compatible model (owner default **qwen3.6:27b** on Ollama). The runner
 copies the task worktree into a unique per-run workspace, lets the model call
 `list_files`, `read_file`, `write_file`, and `finish`, then returns a unified
 diff plus a step log to the existing preview flow. The git worktree stays
-read-only until approve/apply. This chunk does not execute code: `run_command`
-waits for the phase 2.2 sandbox (separate user, `--network=none`, no secrets,
-only that task's workspace mounted, no `/proc` view of the parent).
+read-only until approve/apply. `run_command` is offered only when
+`GANTRY_LOCAL_AGENT_SANDBOX=1` **and** a startup self-check proves the sandbox
+works. The default is off.
 
 Limits (override with env vars):
 
@@ -131,6 +131,12 @@ Limits (override with env vars):
   cumulative output cap `GANTRY_LOCAL_AGENT_MAX_OUTPUT_TOKENS` (default 16384)
 - Per-turn tool-call cap `GANTRY_LOCAL_AGENT_MAX_TOOL_CALLS_PER_TURN` (default 8)
 - Tool output cap `GANTRY_LOCAL_AGENT_TOOL_OUTPUT_CAP` (default 8000)
+- Command sandbox `GANTRY_LOCAL_AGENT_SANDBOX` (default off). When enabled,
+  commands run in a namespace jail with `GANTRY_LOCAL_AGENT_COMMAND_TIMEOUT`
+  (default 30s), CPU `GANTRY_LOCAL_AGENT_SANDBOX_CPU_SECONDS` (default 10),
+  memory `GANTRY_LOCAL_AGENT_SANDBOX_MEMORY_BYTES` (default 512MiB), pids
+  `GANTRY_LOCAL_AGENT_SANDBOX_PIDS` (default 32), and output
+  `GANTRY_LOCAL_AGENT_SANDBOX_OUTPUT_BYTES` (default 65536)
 
 `GANTRY_LOCAL_AGENT_URL` defaults to `http://localhost:11434` in code. The host
 must be loopback, `ollama`, or a private address. Unspecified, link-local,
@@ -140,12 +146,15 @@ client that talks to the model sets `trust_env=False`. With the compose
 `qwen3.6:27b` after seeding. File tools stay inside the per-run directory under
 `GANTRY_LOCAL_AGENT_WORKSPACE_ROOT` (compose default `/tmp/gantry-local-agent`
 on the runner tmpfs). Absolute paths, `..`, `.git`, dead or escaping symlinks,
-hard links, FIFOs, and other non-regular files are refused. The file tools
-themselves make no network calls. The adapter's only network call is the
-OpenAI-compatible request to `GANTRY_LOCAL_AGENT_URL`. Tool output and the
-finish summary are passed through `redact_text` before they are stored in the
-preview or shown in the Tasks UI. This chunk does not add git push, GitHub
-tokens, or a container sandbox.
+hard links, FIFOs, and other non-regular files are refused. File opens use
+`O_NOFOLLOW|O_NONBLOCK` and then `fstat`. The file tools themselves make no
+network calls. The adapter's model client is the OpenAI-compatible request to
+`GANTRY_LOCAL_AGENT_URL`. Sandboxed commands have no network. Tool output and
+the finish summary are passed through `redact_text` before they are stored in
+the preview or shown in the Tasks UI. The approval UI flags `conftest.py`, CI
+workflow files, and git hooks. This chunk does not add git push or GitHub
+tokens. The runner still has no Docker socket; the command sandbox is a
+namespace jail, not a nested container.
 
 ### Host LLM / egress (opt-in)
 
