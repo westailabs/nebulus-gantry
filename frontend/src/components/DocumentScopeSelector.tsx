@@ -2,13 +2,25 @@ import { useState, useEffect, useRef, useCallback } from 'react';
 import { documentApi } from '../services/api';
 import type { Collection, DocumentScope } from '../types/api';
 
+function parseScope(raw: string | null | undefined): DocumentScope[] {
+  if (!raw) return [];
+  try {
+    const parsed = JSON.parse(raw) as DocumentScope[];
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
 interface DocumentScopeSelectorProps {
   conversationId: number;
+  documentScope?: string | null;
   onScopeChange: (scope: DocumentScope[] | null) => void;
 }
 
 export function DocumentScopeSelector({
   conversationId,
+  documentScope = null,
   onScopeChange,
 }: DocumentScopeSelectorProps) {
   const [isOpen, setIsOpen] = useState(false);
@@ -17,6 +29,21 @@ export function DocumentScopeSelector({
   const [selectedIds, setSelectedIds] = useState<Set<number>>(new Set());
   const dropdownRef = useRef<HTMLDivElement>(null);
   const hasFetched = useRef(false);
+  const attachedDocumentsRef = useRef<DocumentScope[]>([]);
+
+  useEffect(() => {
+    hasFetched.current = false;
+    setCollections([]);
+    setIsOpen(false);
+  }, [conversationId]);
+
+  useEffect(() => {
+    const scope = parseScope(documentScope);
+    attachedDocumentsRef.current = scope.filter((item) => item.type === 'document');
+    setSelectedIds(
+      new Set(scope.filter((item) => item.type === 'collection').map((item) => item.id))
+    );
+  }, [conversationId, documentScope]);
 
   // Close on click outside
   useEffect(() => {
@@ -65,9 +92,13 @@ export function DocumentScopeSelector({
       }
       setSelectedIds(next);
 
+      const collectionScope: DocumentScope[] = Array.from(next).map((cid) => ({
+        type: 'collection' as const,
+        id: cid,
+      }));
       const scope: DocumentScope[] | null =
-        next.size > 0
-          ? Array.from(next).map((cid) => ({ type: 'collection' as const, id: cid }))
+        collectionScope.length > 0 || attachedDocumentsRef.current.length > 0
+          ? [...attachedDocumentsRef.current, ...collectionScope]
           : null;
 
       try {
@@ -81,12 +112,14 @@ export function DocumentScopeSelector({
     [conversationId, selectedIds, onScopeChange]
   );
 
-  // Clear all selections
+  // Clear collection selections but keep files attached in this thread.
   const clearScope = useCallback(async () => {
     setSelectedIds(new Set());
+    const remaining = attachedDocumentsRef.current;
+    const scope = remaining.length > 0 ? remaining : null;
     try {
-      await documentApi.setDocumentScope(conversationId, null);
-      onScopeChange(null);
+      await documentApi.setDocumentScope(conversationId, scope);
+      onScopeChange(scope);
     } catch {
       // Silently fail
     }

@@ -10,8 +10,10 @@ import { ExportActions } from '../components/ExportActions';
 import { useChatStore } from '../stores/chatStore';
 import { useAuthStore } from '../stores/authStore';
 import { useDispatchStore } from '../stores/dispatchStore';
-import { chatApi, dispatchApi } from '../services/api';
-import type { Message, MessageMeta, Conversation, Persona } from '../types/api';
+import { useConfigStore, useHideDevChrome } from '../stores/configStore';
+import { quickPromptsFor } from '../demo/quickPrompts';
+import { chatApi, dispatchApi, documentApi } from '../services/api';
+import type { Citation, Message, MessageMeta, Conversation, Persona, DocumentScope } from '../types/api';
 
 const OVERLORD_ROUTING_ENABLED = false; // Direct LLM mode for appliance
 
@@ -19,12 +21,20 @@ const OVERLORD_ROUTING_ENABLED = false; // Direct LLM mode for appliance
 export function Chat() {
   const { currentConversationId, updateConversationTitle, createConversation, setModelSwitching } = useChatStore();
   const { sidebarOpen, toggleSidebar, addEvent, clearEvents, events } = useDispatchStore();
+  // CPA demo mode: non-admins never see the Situation Map (Halt All, Daily Budget).
+  const hideDevChrome = useHideDevChrome();
   const [messages, setMessages] = useState<Message[]>([]);
   const [currentConversation, setCurrentConversation] = useState<Conversation | null>(null);
   const [isLoading, setIsLoading] = useState(false);
   const [isSending, setIsSending] = useState(false);
+  // Temp id of the streamed assistant placeholder until it is replaced by the saved message.
+  const [unsavedAssistantId, setUnsavedAssistantId] = useState<number | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [attaching, setAttaching] = useState(false);
+  const [attachError, setAttachError] = useState<string | null>(null);
+  const [attachedNames, setAttachedNames] = useState<string[]>([]);
   const pendingMessageRef = useRef<{ content: string; model?: string } | null>(null);
+  const previousConversationIdRef = useRef<number | null>(currentConversationId);
 
   // Clear dispatch events when conversation changes
   useEffect(() => {
@@ -33,9 +43,19 @@ export function Chat() {
 
   // Fetch messages when conversation changes
   useEffect(() => {
+    const previousId = previousConversationIdRef.current;
+    previousConversationIdRef.current = currentConversationId;
+    // Keep chips when a welcome-screen attach creates the first conversation.
+    if (previousId && previousId !== currentConversationId) {
+      setAttachedNames([]);
+      setAttachError(null);
+    }
+
     if (!currentConversationId) {
       setMessages([]);
       setCurrentConversation(null);
+      setAttachedNames([]);
+      setAttachError(null);
       return;
     }
 
@@ -59,8 +79,12 @@ export function Chat() {
   }, [currentConversationId]);
 
   // Handle document scope change
-  const handleScopeChange = useCallback(() => {
-    // Scope is persisted server-side; no local state needed
+  const handleScopeChange = useCallback((scope: DocumentScope[] | null) => {
+    setCurrentConversation((prev) =>
+      prev
+        ? { ...prev, document_scope: scope ? JSON.stringify(scope) : null }
+        : prev
+    );
   }, []);
 
   // Handle persona change
@@ -108,10 +132,12 @@ export function Chat() {
       };
 
       setMessages((prev) => [...prev, userMessage, assistantMessage]);
+      setUnsavedAssistantId(tempAssistantMessageId);
 
       try {
         let fullContent = '';
         let streamMeta: MessageMeta | undefined;
+        let streamSources: Citation[] | undefined;
 
         if (OVERLORD_ROUTING_ENABLED) {
           // Dispatch mode: route through Overlord
@@ -154,8 +180,27 @@ export function Chat() {
                     : msg
                 )
               );
+            } else if (event.type === 'replace') {
+              fullContent = event.content;
+              setMessages((prev) =>
+                prev.map((msg) =>
+                  msg.id === tempAssistantMessageId
+                    ? { ...msg, content: fullContent }
+                    : msg
+                )
+              );
+            } else if (event.type === 'sources') {
+              streamSources = event.sources;
+              setMessages((prev) =>
+                prev.map((msg) =>
+                  msg.id === tempAssistantMessageId
+                    ? { ...msg, sources: event.sources }
+                    : msg
+                )
+              );
             } else if (event.type === 'done') {
               streamMeta = event.meta;
+              if (event.meta.sources) streamSources = event.meta.sources;
             }
           }
         }
@@ -164,7 +209,7 @@ export function Chat() {
         setMessages((prev) =>
           prev.map((msg) =>
             msg.id === tempAssistantMessageId
-              ? { ...msg, content: fullContent, meta: streamMeta }
+              ? { ...msg, content: fullContent, meta: streamMeta, sources: streamSources }
               : msg
           )
         );
@@ -183,6 +228,7 @@ export function Chat() {
             }
             // Also refresh messages to get proper IDs
             setMessages(data.messages);
+            setUnsavedAssistantId(null);
           } catch {
             // Silently fail on title update - not critical
           }
@@ -191,12 +237,14 @@ export function Chat() {
           try {
             const data = await chatApi.getConversation(currentConversationId);
             setMessages(data.messages);
+            setUnsavedAssistantId(null);
           } catch {
-            // Keep the streamed content if refresh fails
+            // Keep the streamed content if refresh fails (the placeholder stays marked unsaved)
           }
         }
       } catch (err) {
         setError((err as Error).message);
+        setUnsavedAssistantId(null);
         // Remove the placeholder messages on error
         setMessages((prev) =>
           prev.filter(
@@ -221,6 +269,45 @@ export function Chat() {
       handleSendMessage(content, model);
     }
   }, [currentConversationId, handleSendMessage]);
+
+  const parseScope = (raw: string | null): DocumentScope[] => {
+    if (!raw) return [];
+    try {
+      const parsed = JSON.parse(raw) as DocumentScope[];
+      return Array.isArray(parsed) ? parsed : [];
+    } catch {
+      return [];
+    }
+  };
+
+  const handleAttach = useCallback(
+    async (file: File) => {
+      setAttachError(null);
+      setAttaching(true);
+      try {
+        let conversationId = currentConversationId;
+        if (!conversationId) {
+          conversationId = await createConversation();
+        }
+        const uploaded = await documentApi.uploadDocument(file);
+        const latest = await chatApi.getConversation(conversationId);
+        const scope = parseScope(latest.conversation.document_scope);
+        if (!scope.some((item) => item.type === 'document' && item.id === uploaded.id)) {
+          scope.push({ type: 'document', id: uploaded.id });
+        }
+        const updated = await documentApi.setDocumentScope(conversationId, scope);
+        setCurrentConversation(updated);
+        setAttachedNames((prev) =>
+          prev.includes(uploaded.filename) ? prev : [...prev, uploaded.filename]
+        );
+      } catch (err) {
+        setAttachError((err as Error).message || 'Could not attach the file.');
+      } finally {
+        setAttaching(false);
+      }
+    },
+    [currentConversationId, createConversation]
+  );
 
   // Handle sending from the welcome screen — create conversation first, then send
   const handleWelcomeSend = useCallback(
@@ -257,6 +344,7 @@ export function Chat() {
               <div className="flex items-center gap-2">
                 <DocumentScopeSelector
                   conversationId={currentConversationId}
+                  documentScope={currentConversation?.document_scope}
                   onScopeChange={handleScopeChange}
                 />
                 <PersonaSelector
@@ -269,10 +357,10 @@ export function Chat() {
                   conversationId={currentConversationId}
                   disabled={isSending || isLoading}
                 />
-                {!sidebarOpen && (
+                {!hideDevChrome && !sidebarOpen && (
                   <button
                     onClick={toggleSidebar}
-                    className="p-1.5 text-gray-500 hover:text-gray-300 transition-colors rounded"
+                    className="p-1.5 text-gray-400 hover:text-gray-200 transition-colors rounded"
                     aria-label="Open situation map"
                     title="Situation Map"
                   >
@@ -303,24 +391,36 @@ export function Chat() {
             {/* Messages */}
             <MessageList
               messages={messages}
+              unsavedMessageId={unsavedAssistantId}
               isLoading={isLoading || (isSending && messages[messages.length - 1]?.content === '')}
             />
 
             {/* Message Input */}
             <MessageInput
               onSend={handleSendMessage}
+              onAttach={handleAttach}
+              attachedNames={attachedNames}
+              attaching={attaching}
+              attachError={attachError}
               disabled={isSending}
               placeholder="Message Gantry..."
             />
           </>
         ) : (
           /* Welcome screen with personalized greeting */
-          <WelcomeScreen onSend={handleWelcomeSend} isSending={isSending} />
+          <WelcomeScreen
+            onSend={handleWelcomeSend}
+            onAttach={handleAttach}
+            attaching={attaching}
+            attachError={attachError}
+            attachedNames={attachedNames}
+            isSending={isSending}
+          />
         )}
       </div>
 
       {/* Situation Map sidebar */}
-      {sidebarOpen && <SituationMap />}
+      {!hideDevChrome && sidebarOpen && <SituationMap />}
     </div>
   );
 }
@@ -332,34 +432,58 @@ function getGreeting(): string {
   return 'Good evening';
 }
 
-const QUICK_PROMPTS = [
-  { label: 'Explain some code', prompt: 'Help me understand this code and suggest improvements for readability and performance.' },
-  { label: 'Brainstorm ideas', prompt: 'Help me brainstorm creative solutions for a technical challenge I\'m working on.' },
-  { label: 'Write documentation', prompt: 'Help me write clear, concise documentation for my project.' },
-  { label: 'Debug an issue', prompt: 'I\'m running into a bug. Help me trace the issue and find the root cause.' },
-];
+/** CPA demo welcome line. Exact agreed wording; no offline or compliance claims. */
+const DEMO_WELCOME_SUBTITLE = 'Your data stays on your own hardware';
 
-function WelcomeScreen({ onSend, isSending }: { onSend: (content: string, model?: string) => void; isSending: boolean }) {
+export function WelcomeScreen({
+  onSend,
+  onAttach,
+  attaching = false,
+  attachError = null,
+  attachedNames = [],
+  isSending,
+}: {
+  onSend: (content: string, model?: string) => void;
+  onAttach?: (file: File) => Promise<void> | void;
+  attaching?: boolean;
+  attachError?: string | null;
+  attachedNames?: string[];
+  isSending: boolean;
+}) {
   const user = useAuthStore((state) => state.user);
   const firstName = user?.display_name?.split(' ')[0] || 'there';
+  const demoMode = useConfigStore((state) => state.demoMode);
+  const firmName = useConfigStore((state) => state.firmName);
+  const quickPrompts = quickPromptsFor(demoMode);
 
   return (
     <div className="flex-1 flex flex-col">
       <div className="flex-1 flex items-center justify-center px-4">
         <div className="text-center max-w-2xl w-full">
           <div className="w-16 h-16 mx-auto mb-6 rounded-full bg-gradient-to-br from-cyan-500/20 to-violet-500/20 border border-cyan-500/30 flex items-center justify-center">
-            <span className="text-3xl">🏍️</span>
+            {demoMode ? (
+              <svg className="h-7 w-7 text-cyan-200" viewBox="0 0 128 128" fill="none" stroke="currentColor" strokeWidth={10} strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" data-testid="welcome-mark">
+                <path d="M24 72H48L62 36L78 92L90 52H108" />
+              </svg>
+            ) : (
+              <span className="text-3xl">🏍️</span>
+            )}
           </div>
+          {demoMode && firmName && (
+            <p className="text-sm font-medium tracking-wide text-cyan-200/90 mb-1" data-testid="demo-firm-name">
+              {firmName}
+            </p>
+          )}
           <h2 className="text-xl sm:text-2xl font-semibold text-gray-200 mb-2">
             {getGreeting()}, {firstName}.
           </h2>
           <p className="text-gray-400 text-sm sm:text-base max-w-md mx-auto mb-8">
-            Your data stays on this device. Ask me anything.
+            {demoMode ? DEMO_WELCOME_SUBTITLE : 'Your data stays on this device. Ask me anything.'}
           </p>
 
           {/* Quick-start suggestions */}
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 max-w-lg mx-auto">
-            {QUICK_PROMPTS.map((item) => (
+            {quickPrompts.map((item) => (
               <button
                 key={item.label}
                 onClick={() => onSend(item.prompt)}
@@ -370,12 +494,19 @@ function WelcomeScreen({ onSend, isSending }: { onSend: (content: string, model?
               </button>
             ))}
           </div>
+          {demoMode && (
+            <p className="mt-8 text-xs text-gray-500">Powered by West AI Labs</p>
+          )}
         </div>
       </div>
 
       {/* Welcome screen input */}
       <MessageInput
         onSend={onSend}
+        onAttach={onAttach}
+        attaching={attaching}
+        attachError={attachError}
+        attachedNames={attachedNames}
         disabled={isSending}
         placeholder="Message Gantry..."
       />

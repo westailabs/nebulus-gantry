@@ -4,21 +4,80 @@ Document Service for managing the Knowledge Vault.
 Provides:
 - Collection CRUD operations
 - Document upload, processing, and indexing
-- Text extraction from PDF, DOCX, TXT, CSV
+- Text extraction from PDF, Office files, TXT, CSV, and images
 - Chunking and embedding into ChromaDB
 - Semantic search across documents
 """
 import csv
 import io
 import logging
+import math
+import os
+import re
 
 from sqlalchemy.orm import Session as DBSession
 
 from backend.models.collection import Collection
 from backend.models.document import Document
 from backend.services.chroma_pool import get_vector_client
+from backend.services.keyword_boost import apply_boost, boost_settings
 
 logger = logging.getLogger(__name__)
+
+
+def _safe_processing_error(exc: Exception) -> str:
+    """Return a user-facing error without raw library exception text."""
+    from backend.services.extraction import ExtractionError
+    from backend.services.vision_service import VisionError
+
+    if isinstance(exc, (ExtractionError, VisionError)):
+        message = str(exc).strip()
+        if message:
+            return message
+    if isinstance(exc, ValueError) and str(exc).strip() in {
+        "Collection not found",
+        "CSV file is empty",
+    }:
+        return str(exc).strip()
+    return "Document processing failed."
+
+
+class RetrievalError(Exception):
+    """Document search could not run (vector store unavailable or failed)."""
+
+
+# Recommended CPA-demo floor (see .env.example and docs); what a blank or bad value falls back to.
+DEFAULT_MIN_SOURCE_SIMILARITY = 0.42
+
+
+def _min_similarity() -> float:
+    """GANTRY_MIN_SOURCE_SIMILARITY in [0, 1], the minimum similarity for a cited source.
+
+    - Variable not set at all: 0, the floor is off (plain Gantry, unchanged).
+    - Set to blank/whitespace, unparseable or non-finite (a typo, an empty compose
+      substitution): the floor is NOT silently dropped. Blank falls back to 0.42; an invalid
+      or non-finite value logs a WARNING and also falls back to 0.42.
+    - Explicit 0 (or any value that clamps to 0, e.g. -0.3): the floor is off, on purpose.
+    - Any other valid number is clamped to [0, 1].
+    """
+    raw = os.getenv("GANTRY_MIN_SOURCE_SIMILARITY")
+    if raw is None:
+        return 0.0
+    raw = raw.strip()
+    if not raw:
+        return DEFAULT_MIN_SOURCE_SIMILARITY
+    try:
+        value = float(raw)
+    except ValueError:
+        logger.warning("Invalid GANTRY_MIN_SOURCE_SIMILARITY=%r; using the default floor %.2f",
+                       raw, DEFAULT_MIN_SOURCE_SIMILARITY)
+        return DEFAULT_MIN_SOURCE_SIMILARITY
+    if not math.isfinite(value):
+        logger.warning("Non-finite GANTRY_MIN_SOURCE_SIMILARITY=%r; using the default floor %.2f",
+                       raw, DEFAULT_MIN_SOURCE_SIMILARITY)
+        return DEFAULT_MIN_SOURCE_SIMILARITY
+    return min(max(value, 0.0), 1.0)
+
 
 # Chunk settings: ~500 tokens ≈ 2000 chars, with 100 char overlap
 CHUNK_SIZE = 2000
@@ -40,8 +99,8 @@ def extract_text_from_pdf(content: bytes) -> str:
                 text_parts.append(text)
         return "\n\n".join(text_parts)
     except Exception as e:
-        logger.error(f"Failed to extract text from PDF: {e}")
-        raise ValueError(f"Failed to extract text from PDF: {e}")
+        logger.error("Failed to extract text from PDF: %s", type(e).__name__)
+        raise ValueError("Failed to extract text from PDF.") from e
 
 
 def extract_text_from_docx(content: bytes) -> str:
@@ -56,8 +115,8 @@ def extract_text_from_docx(content: bytes) -> str:
                 text_parts.append(para.text)
         return "\n\n".join(text_parts)
     except Exception as e:
-        logger.error(f"Failed to extract text from DOCX: {e}")
-        raise ValueError(f"Failed to extract text from DOCX: {e}")
+        logger.error("Failed to extract text from DOCX: %s", type(e).__name__)
+        raise ValueError("Failed to extract text from DOCX.") from e
 
 
 def extract_text_from_txt(content: bytes) -> str:
@@ -68,8 +127,8 @@ def extract_text_from_txt(content: bytes) -> str:
         try:
             return content.decode("latin-1")
         except Exception as e:
-            logger.error(f"Failed to decode text file: {e}")
-            raise ValueError(f"Failed to decode text file: {e}")
+            logger.error("Failed to decode text file: %s", type(e).__name__)
+            raise ValueError("Failed to decode text file.") from e
 
 
 def extract_text_from_csv(
@@ -298,29 +357,11 @@ class DocumentService:
             if content_type == "csv":
                 headers, data_rows = extract_text_from_csv(content)
                 chunks = chunk_csv(headers, data_rows)
-            elif content_type == "pdf":
-                text = extract_text_from_pdf(content)
-                if not text.strip():
-                    raise ValueError(
-                        "No text could be extracted from the document"
-                    )
-                chunks = chunk_text(text)
-            elif content_type == "docx":
-                text = extract_text_from_docx(content)
-                if not text.strip():
-                    raise ValueError(
-                        "No text could be extracted from the document"
-                    )
-                chunks = chunk_text(text)
-            elif content_type == "txt":
-                text = extract_text_from_txt(content)
-                if not text.strip():
-                    raise ValueError(
-                        "No text could be extracted from the document"
-                    )
-                chunks = chunk_text(text)
             else:
-                raise ValueError(f"Unsupported content type: {content_type}")
+                from backend.services.extraction import extract_document
+
+                text = extract_document(content, content_type, filename)
+                chunks = chunk_text(text)
 
             document.chunk_count = len(chunks)
 
@@ -346,9 +387,9 @@ class DocumentService:
             self.db.refresh(document)
 
         except Exception as e:
-            logger.error(f"Failed to process document: {e}")
+            logger.error("Failed to process document: %s", type(e).__name__)
             document.status = "failed"
-            document.error_message = str(e)
+            document.error_message = _safe_processing_error(e)
             self.db.commit()
             self.db.refresh(document)
 
@@ -404,62 +445,51 @@ class DocumentService:
         collection_ids: list[int] | None = None,
         top_k: int = 5,
     ) -> list[dict]:
-        """Search documents using semantic search."""
-        if not self._chroma_available or not self._vector_client:
-            return []
-
+        """Search documents using semantic search (errors -> empty list)."""
+        where = {"collection_id": {"$in": collection_ids}} if collection_ids else None
         try:
-            collection_name = self._get_collection_name(user_id)
-
-            # Build filter for collection_ids if provided
-            where_filter = None
-            if collection_ids:
-                where_filter = {"collection_id": {"$in": collection_ids}}
-
-            results = self._vector_client.search(
-                collection_name, query, n_results=top_k, where=where_filter
-            )
-
-            formatted_results = []
-            if results["documents"] and results["documents"][0]:
-                documents = results["documents"][0]
-                distances = (
-                    results["distances"][0]
-                    if results.get("distances")
-                    else [0] * len(documents)
-                )
-                metadatas = (
-                    results["metadatas"][0]
-                    if results.get("metadatas")
-                    else [{}] * len(documents)
-                )
-
-                for i, doc in enumerate(documents):
-                    meta = metadatas[i] if i < len(metadatas) else {}
-                    # Convert distance to similarity (lower distance = higher similarity)
-                    similarity = 1.0 / (1.0 + (distances[i] if i < len(distances) else 0))
-                    formatted_results.append({
-                        "document_id": meta.get("document_id", 0),
-                        "filename": meta.get("filename", "Unknown"),
-                        "chunk_text": doc,
-                        "similarity": similarity,
-                        "chunk_index": meta.get("chunk_index", 0),
-                    })
-
-            return formatted_results
-
-        except Exception as e:
+            return self._search(user_id, query, where, top_k)
+        except RetrievalError as e:
             logger.error(f"Failed to search documents: {e}")
             return []
 
-    def build_rag_context(
+    def _search(self, user_id: int, query: str, where: dict | None, top_k: int) -> list[dict]:
+        """Semantic search; raises RetrievalError if the vector store is unusable."""
+        if not self._chroma_available or not self._vector_client:
+            raise RetrievalError("vector store unavailable")
+        try:
+            results = self._vector_client.search(
+                self._get_collection_name(user_id), query, n_results=top_k, where=where
+            )
+        except Exception as e:
+            raise RetrievalError(f"vector search failed: {type(e).__name__}") from e
+
+        formatted_results = []
+        if results.get("documents") and results["documents"][0]:
+            documents = results["documents"][0]
+            distances = results["distances"][0] if results.get("distances") else [0] * len(documents)
+            metadatas = results["metadatas"][0] if results.get("metadatas") else [{}] * len(documents)
+            for i, doc in enumerate(documents):
+                meta = (metadatas[i] if i < len(metadatas) else {}) or {}
+                # Convert distance to similarity (lower distance = higher similarity)
+                similarity = 1.0 / (1.0 + (distances[i] if i < len(distances) else 0))
+                formatted_results.append({
+                    "document_id": meta.get("document_id", 0),
+                    "filename": meta.get("filename", "Unknown"),
+                    "chunk_text": doc,
+                    "similarity": similarity,
+                    "chunk_index": meta.get("chunk_index", 0),
+                })
+        return formatted_results
+
+    def retrieve_sources(
         self,
         user_id: int,
         query: str,
         document_scope: list[dict] | None = None,
         top_k: int = 3,
-    ) -> str:
-        """Build RAG context from document search results.
+    ) -> list[dict]:
+        """Retrieve the top document chunks for a query, honoring the scope.
 
         Args:
             user_id: The user ID
@@ -468,41 +498,153 @@ class DocumentService:
             top_k: Number of results to return
 
         Returns:
-            Formatted context string with source citations
+            List of result dicts (document_id, filename, chunk_text,
+            similarity, chunk_index, dense_similarity, keyword_boost), best first.
+            Hits below GANTRY_MIN_SOURCE_SIMILARITY or without a document_id are
+            dropped. A bounded lexical boost may lift an exact-term near-miss
+            above the floor; the floor itself is unchanged.
+
+        Raises:
+            RetrievalError: if the vector store is unavailable or the search fails.
         """
-        # Parse document scope into collection_ids and document_ids
-        collection_ids = []
-        document_ids = []
+        collection_ids: list[int] = []
+        document_ids: list[int] = []
+        for scope in document_scope or []:
+            if scope.get("type") == "collection":
+                collection_ids.append(scope["id"])
+            elif scope.get("type") == "document":
+                document_ids.append(scope["id"])
 
-        if document_scope:
-            for scope in document_scope:
-                if scope.get("type") == "collection":
-                    collection_ids.append(scope["id"])
-                elif scope.get("type") == "document":
-                    document_ids.append(scope["id"])
-
-        # Search with collection filter if any
-        results = self.search_documents(
-            user_id=user_id,
-            query=query,
-            collection_ids=collection_ids if collection_ids else None,
-            top_k=top_k * 2,  # Get more to filter by document_ids
-        )
-
-        # Filter by document_ids if specified
+        # Scope is enforced inside the vector search (collections OR documents).
+        clauses = []
+        if collection_ids:
+            clauses.append({"collection_id": {"$in": collection_ids}})
         if document_ids:
-            results = [r for r in results if r["document_id"] in document_ids]
+            clauses.append({"document_id": {"$in": document_ids}})
+        where = None if not clauses else clauses[0] if len(clauses) == 1 else {"$or": clauses}
 
-        # Limit to top_k
-        results = results[:top_k]
-
-        if not results:
-            return ""
-
-        # Format as context with citations
-        parts = ["Relevant document context:"]
+        max_boost, window, min_score = boost_settings()
+        # Over-fetch when a boost may promote a near-miss that is just outside
+        # the raw top_k, then re-sort and truncate after the floor is applied.
+        candidate_k = top_k if max_boost <= 0 else max(top_k * 3, top_k)
+        results = self._search(user_id, query, where, candidate_k)
+        floor = _min_similarity()
+        boosted: list[dict] = []
         for r in results:
-            citation = f"[Source: {r['filename']}, chunk {r['chunk_index'] + 1}]"
-            parts.append(f"- {r['chunk_text'][:500]}... {citation}")
+            item = dict(r)
+            try:
+                dense = float(item.get("similarity", 0.0))
+            except (TypeError, ValueError):
+                dense = 0.0
+            if not math.isfinite(dense):
+                dense = 0.0
+            dense = min(max(dense, 0.0), 1.0)
+            similarity, boost = apply_boost(
+                query,
+                item.get("chunk_text") or "",
+                dense,
+                floor,
+                filename=item.get("filename") or "",
+                max_boost=max_boost,
+                window=window,
+                min_score=min_score,
+            )
+            item["dense_similarity"] = dense
+            item["keyword_boost"] = boost
+            item["similarity"] = similarity
+            if item.get("document_id") and similarity >= floor:
+                boosted.append(item)
+        boosted.sort(key=lambda h: h["similarity"], reverse=True)
+        return boosted[:top_k]
 
-        return "\n".join(parts)
+    def build_rag_context(
+        self,
+        user_id: int,
+        query: str,
+        document_scope: list[dict] | None = None,
+        top_k: int = 3,
+    ) -> str:
+        """Build RAG context (legacy string form) from document search results."""
+        try:
+            results = self.retrieve_sources(user_id, query, document_scope, top_k)
+        except RetrievalError as e:
+            logger.error(f"RAG retrieval failed: {e}")
+            return ""
+        return format_sources_context(results)
+
+    def get_chunk_text(self, user_id: int, document_id: int, chunk_index: int) -> str | None:
+        """Return the stored text of one chunk, or None if unavailable."""
+        if not self._chroma_available or not self._vector_client:
+            return None
+        try:
+            collection = self._vector_client.get_or_create_collection(
+                self._get_collection_name(user_id)
+            )
+            res = collection.get(ids=[f"doc_{document_id}_chunk_{chunk_index}"])
+            docs = res.get("documents") or []
+            return docs[0] if docs else None
+        except Exception as e:
+            logger.warning(f"Failed to fetch chunk {document_id}/{chunk_index}: {e}")
+            return None
+
+
+def sources_to_citations(results: list[dict], snippet_chars: int = 240) -> list[dict]:
+    """Convert retrieval results into numbered, client-safe citation dicts."""
+    return [
+        {
+            "n": i + 1,
+            "document_id": r["document_id"],
+            "filename": r["filename"],
+            "chunk_index": r["chunk_index"],
+            "similarity": round(float(r.get("similarity", 0.0)), 4),
+            "snippet": (r.get("chunk_text") or "")[:snippet_chars],
+        }
+        for i, r in enumerate(results)
+    ]
+
+
+# Same pattern the UI uses to link inline markers (frontend/src/components/citationUtils.ts):
+# [1] or [1, 2], but not a markdown link like [1](http://...).
+_CITE_MARKER = re.compile(r"\[(\d+(?:\s*,\s*\d+)*)\](?!\()")
+
+
+def cited_numbers(text: str) -> set[int]:
+    """Source numbers that appear as [n] / [n, m] markers in ``text``."""
+    found: set[int] = set()
+    for m in _CITE_MARKER.finditer(text or ""):
+        found.update(int(x) for x in m.group(1).split(","))
+    return found
+
+
+def cited_citations(text: str, citations: list[dict]) -> list[dict]:
+    """The citations a reply actually uses, so the UI never shows a source the text ignores.
+
+    Numbering policy: ORIGINAL numbering is kept. Citation n is the n-th retrieved chunk,
+    the same number the model saw in the prompt and wrote in its reply, so the text is never
+    rewritten and every [n] in it still points at the chunk it named. A reply citing only [2]
+    therefore shows one source with n=2. Markers with no matching citation (out of range, or
+    [0]) are ignored; no marker at all means no sources. The caller keeps the full
+    retrieval set for the audit row.
+    """
+    used = cited_numbers(text)
+    return [c for c in citations if c.get("n") in used]
+
+
+def format_sources_context(results: list[dict], chunk_chars: int = 1500) -> str:
+    """Format retrieved chunks as numbered sources for the system prompt."""
+    if not results:
+        return ""
+    parts = [
+        "Answer ONLY from the numbered sources below. Cite every fact with its "
+        "source number in square brackets, e.g. [1]. If the sources do not "
+        "contain the answer, say you could not find it in the documents and do "
+        "not write any [n] citation marker in that reply.",
+        "",
+        "Sources:",
+    ]
+    for i, r in enumerate(results):
+        parts.append(
+            f"[{i + 1}] {r['filename']} (chunk {r['chunk_index'] + 1}):\n"
+            f"{(r.get('chunk_text') or '')[:chunk_chars]}"
+        )
+    return "\n".join(parts)

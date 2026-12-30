@@ -80,7 +80,7 @@ export const useDispatchStore = create<DispatchState>((set, get) => ({
   },
 
   haltAll: async () => {
-    const result = await overlordApi.haltAll();
+    const result = await overlordApi.haltAll(true);
     // Refresh dispatches after halt
     get().fetchActiveDispatches();
     return result;

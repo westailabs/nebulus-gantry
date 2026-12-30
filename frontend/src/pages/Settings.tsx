@@ -1,23 +1,22 @@
 import { useState, useEffect, type FormEvent } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useAuthStore } from '../stores/authStore';
-import { modelsApi, authApi } from '../services/api';
+import { modelsApi, authApi, personaApi, preferencesApi } from '../services/api';
 import { usePreferencesStore } from '../stores/preferencesStore';
-import type { Model } from '../types/api';
+import type { Model, Persona } from '../types/api';
+import {
+  THEMES,
+  applyTheme,
+  getStoredThemeId,
+  type ThemeId,
+} from '../theme/themes';
 
-const THEME_KEY = 'nebulus-theme';
 const APP_VERSION = '2.3.1';
-
-type Theme = 'dark' | 'light';
-
-function getStoredTheme(): Theme {
-  return (localStorage.getItem(THEME_KEY) as Theme) || 'dark';
-}
 
 export function Settings() {
   const navigate = useNavigate();
   const user = useAuthStore((state) => state.user);
-  const [theme, setTheme] = useState<Theme>(getStoredTheme);
+  const [theme, setTheme] = useState<ThemeId>(getStoredThemeId);
   const [activeModel, setActiveModel] = useState<Model | null>(null);
   const [modelsLoading, setModelsLoading] = useState(true);
 
@@ -41,10 +40,28 @@ export function Settings() {
     };
   }, []);
 
-  const handleThemeChange = (newTheme: Theme) => {
-    setTheme(newTheme);
-    localStorage.setItem(THEME_KEY, newTheme);
-    document.documentElement.classList.toggle('dark', newTheme === 'dark');
+  useEffect(() => {
+    let cancelled = false;
+    preferencesApi.get()
+      .then((prefs) => {
+        if (cancelled || !prefs.theme) return;
+        const next = applyTheme(prefs.theme);
+        setTheme(next);
+      })
+      .catch(() => {
+        // Local theme stays in place if preferences cannot be loaded.
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  const handleThemeChange = (newTheme: ThemeId) => {
+    const next = applyTheme(newTheme);
+    setTheme(next);
+    preferencesApi.update({ theme: next }).catch(() => {
+      // localStorage already holds the choice if the account save fails.
+    });
   };
 
   return (
@@ -79,6 +96,8 @@ export function Settings() {
 
       {/* Settings sections */}
       <div className="max-w-3xl mx-auto px-4 sm:px-6 py-4 sm:py-6 space-y-4 sm:space-y-6">
+        <DefaultPersonaSection />
+
         {/* Profile Section */}
         <section className="bg-gray-800/50 border border-gray-700 rounded-lg">
           <div className="px-4 sm:px-6 py-4 border-b border-gray-700">
@@ -150,57 +169,43 @@ export function Settings() {
             </h2>
           </div>
           <div className="px-4 sm:px-6 py-4">
-            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-              <div>
-                <p className="text-sm font-medium text-gray-200">Theme</p>
-                <p className="text-xs text-gray-500 mt-0.5">
-                  Choose your preferred color scheme
-                </p>
-              </div>
-              <div className="flex items-center gap-1 bg-gray-700/50 border border-gray-600 rounded-lg p-0.5">
-                <button
-                  onClick={() => handleThemeChange('dark')}
-                  className={`flex items-center gap-1.5 px-3 py-1.5 rounded-md text-sm transition-colors duration-200 ${
-                    theme === 'dark'
-                      ? 'bg-gray-600 text-gray-100 shadow-sm'
-                      : 'text-gray-400 hover:text-gray-200'
-                  }`}
-                >
-                  <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                    <path
-                      strokeLinecap="round"
-                      strokeLinejoin="round"
-                      strokeWidth={1.5}
-                      d="M20.354 15.354A9 9 0 018.646 3.646 9.003 9.003 0 0012 21a9.003 9.003 0 008.354-5.646z"
-                    />
-                  </svg>
-                  Dark
-                </button>
-                <button
-                  onClick={() => handleThemeChange('light')}
-                  className={`flex items-center gap-1.5 px-3 py-1.5 rounded-md text-sm transition-colors duration-200 ${
-                    theme === 'light'
-                      ? 'bg-gray-600 text-gray-100 shadow-sm'
-                      : 'text-gray-400 hover:text-gray-200'
-                  }`}
-                >
-                  <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                    <path
-                      strokeLinecap="round"
-                      strokeLinejoin="round"
-                      strokeWidth={1.5}
-                      d="M12 3v1m0 16v1m9-9h-1M4 12H3m15.364 6.364l-.707-.707M6.343 6.343l-.707-.707m12.728 0l-.707.707M6.343 17.657l-.707.707M16 12a4 4 0 11-8 0 4 4 0 018 0z"
-                    />
-                  </svg>
-                  Light
-                </button>
-              </div>
-            </div>
-            {theme === 'light' && (
-              <p className="text-xs text-amber-400/80 mt-3">
-                Light theme is not yet available. Dark mode will remain active.
+            <div className="mb-3">
+              <p className="text-sm font-medium text-gray-200">Theme</p>
+              <p className="text-xs text-gray-500 mt-0.5">
+                Choose a color scheme. The change applies immediately.
               </p>
-            )}
+            </div>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2" role="group" aria-label="Theme">
+              {THEMES.map((preset) => {
+                const selected = theme === preset.id;
+                return (
+                  <button
+                    key={preset.id}
+                    type="button"
+                    aria-pressed={selected}
+                    onClick={() => handleThemeChange(preset.id)}
+                    className={`flex items-center gap-3 rounded-lg border px-3 py-2 text-left transition-colors duration-200 ${
+                      selected
+                        ? 'border-blue-500 bg-gray-700/70 text-gray-100'
+                        : 'border-gray-600 bg-gray-800/40 text-gray-300 hover:border-gray-500'
+                    }`}
+                  >
+                    <span
+                      data-testid={`theme-swatch-${preset.label}`}
+                      className="flex h-8 w-12 overflow-hidden rounded border border-gray-600"
+                      aria-hidden="true"
+                    >
+                      <span className="h-full w-1/2" style={{ backgroundColor: preset.preview.bg }} />
+                      <span className="flex h-full w-1/2 flex-col">
+                        <span className="h-1/2" style={{ backgroundColor: preset.preview.surface }} />
+                        <span className="h-1/2" style={{ backgroundColor: preset.preview.accent }} />
+                      </span>
+                    </span>
+                    <span className="text-sm font-medium">{preset.label}</span>
+                  </button>
+                );
+              })}
+            </div>
           </div>
         </section>
 
@@ -286,6 +291,116 @@ export function Settings() {
         </section>
       </div>
     </div>
+  );
+}
+
+function DefaultPersonaSection() {
+  const [personas, setPersonas] = useState<Persona[]>([]);
+  const [selectedId, setSelectedId] = useState<string>('');
+  const [loading, setLoading] = useState(true);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    async function load() {
+      try {
+        const [available, prefs] = await Promise.all([
+          personaApi.list(),
+          preferencesApi.get(),
+        ]);
+        if (cancelled) return;
+        setPersonas(available);
+        setSelectedId(
+          prefs.default_persona_id != null ? String(prefs.default_persona_id) : '',
+        );
+      } catch (err) {
+        if (!cancelled) {
+          setError((err as Error).message || 'Could not load personas');
+        }
+      } finally {
+        if (!cancelled) setLoading(false);
+      }
+    }
+    load();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  const handleChange = async (value: string) => {
+    const previous = selectedId;
+    setSelectedId(value);
+    setSaving(true);
+    setError(null);
+    try {
+      const prefs = await preferencesApi.update({
+        default_persona_id: value === '' ? null : Number(value),
+      });
+      setSelectedId(
+        prefs.default_persona_id != null ? String(prefs.default_persona_id) : '',
+      );
+    } catch (err) {
+      setSelectedId(previous);
+      setError((err as Error).message || 'Could not save default persona');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const systemDefault = personas.find((persona) => persona.is_system && persona.is_default);
+
+  return (
+    <section className="bg-gray-800/50 border border-gray-700 rounded-lg">
+      <div className="px-4 sm:px-6 py-4 border-b border-gray-700">
+        <h2 className="text-base font-medium text-gray-100 flex items-center gap-2">
+          <svg className="w-5 h-5 text-gray-400" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+            <path
+              strokeLinecap="round"
+              strokeLinejoin="round"
+              strokeWidth={1.5}
+              d="M16 7a4 4 0 11-8 0 4 4 0 018 0zM12 14a7 7 0 00-7 7h14a7 7 0 00-7-7z"
+            />
+          </svg>
+          Default persona
+        </h2>
+      </div>
+      <div className="px-4 sm:px-6 py-4 space-y-3">
+        <div>
+          <label htmlFor="default-persona" className="block text-sm font-medium text-gray-200">
+            Agent for new chats
+          </label>
+          <p className="text-xs text-gray-500 mt-0.5">
+            New conversations start with this persona. You can still change it inside a chat.
+          </p>
+        </div>
+        {loading ? (
+          <p className="text-sm text-gray-500">Loading...</p>
+        ) : (
+          <select
+            id="default-persona"
+            value={selectedId}
+            disabled={saving}
+            onChange={(event) => handleChange(event.target.value)}
+            className="w-full px-3 py-2 bg-gray-700 border border-gray-600 rounded-lg text-gray-200 text-sm focus:outline-none focus:ring-2 focus:ring-blue-500 focus:border-transparent"
+          >
+            <option value="">
+              {systemDefault
+                ? `System default (${systemDefault.name})`
+                : 'System default'}
+            </option>
+            {personas.map((persona) => (
+              <option key={persona.id} value={String(persona.id)}>
+                {persona.name}
+                {persona.is_system ? '' : ' (yours)'}
+              </option>
+            ))}
+          </select>
+        )}
+        {saving && <p className="text-xs text-gray-500">Saving...</p>}
+        {error && <p className="text-xs text-red-400">{error}</p>}
+      </div>
+    </section>
   );
 }
 

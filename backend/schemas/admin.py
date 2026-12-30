@@ -67,3 +67,28 @@ class SwitchModelResponse(BaseModel):
 
 class UnloadModelResponse(BaseModel):
     message: str
+
+
+class ChatToolsPersonaAllowlist(BaseModel):
+    persona_id: int
+    name: str
+    is_system: bool
+    allowlist: list[str]
+
+
+class ChatToolsSettingsResponse(BaseModel):
+    enabled: bool
+    setting_name: str
+    env_name: str
+    instance_allowlist: list[str]
+    available_tools: list[str]
+    personas: list[ChatToolsPersonaAllowlist]
+
+
+class ChatToolsSettingsUpdate(BaseModel):
+    enabled: bool | None = None
+    instance_allowlist: list[str] | None = None
+
+
+class ChatToolsPersonaAllowlistUpdate(BaseModel):
+    allowlist: list[str]

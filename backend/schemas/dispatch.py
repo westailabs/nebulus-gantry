@@ -16,17 +16,25 @@ class DispatchContext(BaseModel):
     """Contextual metadata for routing decisions."""
 
     active_project: str | None = None
+    # Accepted for wire compatibility only: IGNORED by gated dispatch, which
+    # always uses the server-set trust level (see conversation_router).
     trust_level: str = "standard"  # minimal | cautious | standard | elevated | full
     token_budget: int = 50000
 
 
 class DispatchRequest(BaseModel):
-    """Incoming message from the Gantry chat interface."""
+    """Incoming message from the Gantry chat interface.
+
+    Write intents (dispatch / halt) require ``preview_id`` of an approved
+    frozen preview. Questions and status queries do not.
+    """
 
     user_message: str
     conversation_history: list[dict] = Field(default_factory=list)
     context: DispatchContext = Field(default_factory=DispatchContext)
     role: str = "default"  # "default" | "pm"
+    preview_id: str | None = None
+    content_hash: str | None = None
 
 
 # ── Response (SSE stream events) ─────────────────────────────────────────────

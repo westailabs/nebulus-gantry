@@ -5,6 +5,7 @@ import type {
   OverlordDetection,
   OverlordNotificationStats,
 } from '../../types/api';
+import { formatLocalDateTime } from '../../utils/datetime';
 
 const STATE_FILTERS = ['all', 'completed', 'failed', 'denied', 'expired'] as const;
 
@@ -65,7 +66,7 @@ export function AuditTab() {
           <StatCard
             label="Last Digest"
             value={notifStats.last_digest_time
-              ? new Date(notifStats.last_digest_time).toLocaleString()
+              ? formatLocalDateTime(notifStats.last_digest_time)
               : 'Never'}
             color="blue"
             isText
@@ -125,7 +126,7 @@ export function AuditTab() {
                   <td className="py-2 pr-3"><ImpactBadge impact={p.scope_impact} /></td>
                   <td className="py-2 pr-3"><StateBadge state={p.state} /></td>
                   <td className="py-2 pr-3 text-gray-500 text-xs whitespace-nowrap">
-                    {p.created_at ? new Date(p.created_at).toLocaleString() : '-'}
+                    {p.created_at ? formatLocalDateTime(p.created_at) : '-'}
                   </td>
                   <td className="py-2 text-gray-500 text-xs max-w-[150px] truncate">
                     {p.result_summary || '-'}

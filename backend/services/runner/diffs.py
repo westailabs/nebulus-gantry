@@ -1,0 +1,127 @@
+"""Unified-diff helpers shared by adapters and the apply service."""
+from __future__ import annotations
+
+import difflib
+import re
+from pathlib import PurePosixPath
+
+from backend.services.runner.errors import InvalidDiffError
+
+_NO_EOL = "\\ No newline at end of file\n"
+_PATH_LINE = re.compile(r"^(?:---|\+\+\+) (?P<path>[^\t\n]+)")
+_HUNK = re.compile(r"^@@ -\d+(?:,(?P<old>\d+))? \+\d+(?:,(?P<new>\d+))? @@")
+_GIT_HEADER = re.compile(r"^diff --git a/(?P<a>\S+) b/(?P<b>\S+)$")
+_MODE_TOKEN = re.compile(r"\bmode (?P<mode>120000|160000)\b")
+_FORBIDDEN_PREFIXES = (".git/",)
+
+
+def _with_eol(lines: list[str]) -> list[str]:
+    out: list[str] = []
+    for line in lines:
+        if line.endswith("\n"):
+            out.append(line)
+        else:
+            out.append(line + "\n" + _NO_EOL)
+    return out
+
+
+def make_file_diff(path: str, old: str | None, new: str) -> str:
+    """Build a git-style unified diff creating (``old`` is None) or modifying ``path``."""
+    new_lines = new.splitlines(keepends=True)
+    header = f"diff --git a/{path} b/{path}\n"
+    if old is None:
+        body = "".join(f"+{line}" for line in _with_eol(new_lines))
+        return (
+            f"{header}new file mode 100644\n--- /dev/null\n+++ b/{path}\n"
+            f"@@ -0,0 +1,{len(new_lines)} @@\n{body}"
+        )
+    old_lines = old.splitlines(keepends=True)
+    diff_lines = list(difflib.unified_diff(old_lines, new_lines, f"a/{path}", f"b/{path}", n=3))
+    out: list[str] = [header]
+    for raw in diff_lines:
+        if raw.startswith(("---", "+++", "@@")):
+            out.append(raw if raw.endswith("\n") else raw + "\n")
+        elif raw.endswith("\n"):
+            out.append(raw)
+        else:
+            out.append(raw + "\n" + _NO_EOL)
+    return "".join(out)
+
+
+def _check_path(raw: str) -> str | None:
+    path = raw.strip()
+    if path == "/dev/null":
+        return None
+    if path.startswith('"'):
+        raise InvalidDiffError(f"Quoted diff paths are not supported: {raw!r}")
+    if path.startswith(("a/", "b/")):
+        path = path[2:]
+    posix = PurePosixPath(path)
+    if not path or posix.is_absolute() or "\\" in path or ".." in posix.parts:
+        raise InvalidDiffError(f"Diff path escapes the worktree: {raw!r}")
+    normalized = posix.as_posix()
+    if normalized == ".git" or normalized.startswith(_FORBIDDEN_PREFIXES) or "/.git/" in f"/{normalized}":
+        raise InvalidDiffError(f"Diff touches git metadata: {raw!r}")
+    return normalized
+
+
+def diff_paths(diff: str) -> list[str]:  # noqa: C901
+    """Return the sorted, validated worktree-relative paths a diff touches.
+
+    Hunk bodies are skipped by line count so content such as ``-- comment`` is
+    never mistaken for a file header. Raises :class:`InvalidDiffError` for empty
+    diffs, absolute/``..`` paths, ``.git`` paths, or text that is not a unified diff.
+    """
+    if not diff or not diff.strip():
+        raise InvalidDiffError("Diff is empty")
+    if "\x00" in diff:
+        raise InvalidDiffError("Diff contains NUL bytes")
+    paths: set[str] = set()
+    saw_hunk = False
+    old_left = new_left = 0
+
+    def add(raw: str) -> None:
+        checked = _check_path(raw)
+        if checked:
+            paths.add(checked)
+
+    for line in diff.splitlines():
+        if old_left > 0 or new_left > 0:
+            if line.startswith(" ") or line == "":
+                old_left -= 1
+                new_left -= 1
+            elif line.startswith("-"):
+                old_left -= 1
+            elif line.startswith("+"):
+                new_left -= 1
+            elif not line.startswith("\\"):
+                raise InvalidDiffError("Malformed hunk body")
+            continue
+        mode_match = _MODE_TOKEN.search(line)
+        if mode_match:
+            mode = mode_match.group("mode")
+            raise InvalidDiffError(
+                f"Diff uses forbidden file mode {mode} "
+                "(symlinks and submodules are not allowed)"
+            )
+        hunk = _HUNK.match(line)
+        if hunk:
+            saw_hunk = True
+            old_left = int(hunk.group("old") if hunk.group("old") is not None else 1)
+            new_left = int(hunk.group("new") if hunk.group("new") is not None else 1)
+            continue
+        header = _GIT_HEADER.match(line)
+        if header:
+            add(header.group("a"))
+            add(header.group("b"))
+        elif line.startswith(("rename from ", "rename to ", "copy from ", "copy to ")):
+            add(line.split(" ", 2)[2])
+        else:
+            match = _PATH_LINE.match(line)
+            if match:
+                add(match.group("path"))
+    if old_left > 0 or new_left > 0:
+        raise InvalidDiffError("Truncated hunk")
+    if not saw_hunk or not paths:
+        raise InvalidDiffError("Text is not a unified diff with hunks")
+    return sorted(paths)

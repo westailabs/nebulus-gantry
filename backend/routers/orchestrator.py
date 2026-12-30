@@ -119,11 +119,28 @@ async def submit_job(
     admin=Depends(require_admin),
     client: OrchestratorClient = Depends(get_client),
 ):
-    """Submit a workflow job to Atom's orchestrator."""
+    """Submit a workflow job to Atom's orchestrator.
+
+    Phase 0: raw ``workflow_yaml`` from clients is rejected. Use a named
+    ``template`` (or an approved preview that supplies YAML server-side).
+    """
+    if request.workflow_yaml:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "Raw workflow_yaml from clients is rejected (Phase 0). "
+                "Submit a named template, or apply an approved preview."
+            ),
+        )
+    if not request.template:
+        raise HTTPException(
+            status_code=400,
+            detail="template is required when workflow_yaml is not used",
+        )
     try:
         result = await client.submit_job(
             template=request.template,
-            workflow_yaml=request.workflow_yaml,
+            workflow_yaml=None,
             inputs=request.inputs,
         )
         return JobResponse(**result)

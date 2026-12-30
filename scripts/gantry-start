@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+# Thin wrapper around scripts/gantry_start.py
+set -euo pipefail
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+exec python3 "$ROOT/scripts/gantry_start.py" "$@"

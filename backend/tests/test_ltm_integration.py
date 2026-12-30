@@ -345,18 +345,18 @@ class TestSendMessageLtmIntegration:
             )
             _ = response.text
 
-        # extract_entities is called once before LLM (user content)
-        # and once after LLM (assistant response)
+        # Phase 0: entity extract is read-only (user message before LLM only)
         mock_graph.extract_entities.assert_any_call("Extract from this")
+        mock_graph.add_fact.assert_not_called()
+        mock_graph.save.assert_not_called()
 
     def test_send_message_embeds_after_response(
         self, authenticated_client, conversation_id
     ):
-        """Verifies messages are embedded into ChromaDB after streaming completes."""
+        """Phase 0: questions must not embed into Chroma as a side effect."""
         mock_memory = _mock_memory_service()
         mock_graph = _mock_graph_service()
 
-        # Mock the LLM to return a known response
         async def fake_stream(messages, **kwargs):
             yield "Hello from LLM"
 
@@ -377,27 +377,17 @@ class TestSendMessageLtmIntegration:
                 f"/api/chat/conversations/{conversation_id}/messages",
                 json={"content": "Test embedding"},
             )
-            # Read full response to trigger generator completion
             _ = response.text
 
-        # embed_message should have been called twice (user + assistant)
-        assert mock_memory.embed_message.call_count == 2
+        mock_memory.embed_message.assert_not_called()
 
     def test_send_message_updates_graph_after_response(
         self, authenticated_client, conversation_id
     ):
-        """Verifies graph is updated with entities from the assistant response."""
+        """Phase 0: questions must not write graph facts as a side effect."""
         mock_memory = _mock_memory_service()
         mock_graph = _mock_graph_service()
-        # Make extract_entities return something for the assistant response
-        mock_graph.extract_entities = MagicMock(
-            side_effect=[
-                # First call: extracting from user message (before LLM call)
-                [],
-                # Second call: extracting from assistant response (after LLM)
-                [{"type": "entity", "value": "TestEntity"}],
-            ]
-        )
+        mock_graph.extract_entities = MagicMock(return_value=[])
 
         async def fake_stream(messages, **kwargs):
             yield "Response mentioning TestEntity"
@@ -421,17 +411,13 @@ class TestSendMessageLtmIntegration:
             )
             _ = response.text
 
-        mock_graph.add_fact.assert_called_with(
-            entity1="TestEntity",
-            relationship="mentioned_in",
-            entity2=f"conversation_{conversation_id}",
-        )
-        mock_graph.save.assert_called_once()
+        mock_graph.add_fact.assert_not_called()
+        mock_graph.save.assert_not_called()
 
     def test_send_message_embed_failure_does_not_crash(
         self, authenticated_client, conversation_id
     ):
-        """Chat continues normally even if embedding fails after response."""
+        """Chat continues normally (Phase 0 no longer embeds after response)."""
         mock_memory = _mock_memory_service()
         mock_memory.embed_message = AsyncMock(side_effect=Exception("Embed failed"))
         mock_graph = _mock_graph_service()
@@ -456,7 +442,7 @@ class TestSendMessageLtmIntegration:
                 f"/api/chat/conversations/{conversation_id}/messages",
                 json={"content": "Test"},
             )
-            # Should not raise even though embed fails
+            # Should not raise
             text = response.text
 
         assert response.status_code == 200

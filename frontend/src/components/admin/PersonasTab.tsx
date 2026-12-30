@@ -1,6 +1,12 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import { adminApi } from '../../services/api';
 import type { Persona, CreatePersonaRequest } from '../../types/api';
+import {
+  SYSTEM_PROMPT_MAX_LENGTH,
+  parsePersonaPromptFile,
+  readFileAsText,
+  validatePersonaPromptFile,
+} from '../../utils/personaPromptFile';
 
 export function PersonasTab() {
   const [personas, setPersonas] = useState<Persona[]>([]);
@@ -15,6 +21,8 @@ export function PersonasTab() {
   });
   const [isSaving, setIsSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [fileError, setFileError] = useState<string | null>(null);
+  const fileInputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
     fetchPersonas();
@@ -40,6 +48,7 @@ export function PersonasTab() {
       system_prompt: '',
       temperature: 0.7,
     });
+    setFileError(null);
     setShowModal(true);
   };
 
@@ -51,7 +60,34 @@ export function PersonasTab() {
       system_prompt: persona.system_prompt,
       temperature: persona.temperature,
     });
+    setFileError(null);
     setShowModal(true);
+  };
+
+  const handlePromptFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (fileInputRef.current) fileInputRef.current.value = '';
+    if (!file) return;
+
+    const typeOrSizeError = validatePersonaPromptFile(file);
+    if (typeOrSizeError) {
+      setFileError(typeOrSizeError);
+      return;
+    }
+
+    try {
+      const parsed = parsePersonaPromptFile(await readFileAsText(file));
+      setFormData((current) => ({
+        ...current,
+        system_prompt: parsed.system_prompt,
+        name: parsed.name ?? current.name,
+        description: parsed.description ?? current.description,
+        temperature: parsed.temperature ?? current.temperature,
+      }));
+      setFileError(null);
+    } catch (err) {
+      setFileError((err as Error).message);
+    }
   };
 
   const handleSubmit = async (e: React.FormEvent) => {
@@ -99,7 +135,7 @@ export function PersonasTab() {
       {/* Header */}
       <div className="flex items-center justify-between mb-6">
         <div>
-          <h2 className="text-lg font-medium text-white">System Personas</h2>
+          <h2 className="text-lg font-medium text-gray-100">System Personas</h2>
           <p className="text-gray-400 text-sm">Personas available to all users</p>
         </div>
         <button
@@ -154,7 +190,7 @@ export function PersonasTab() {
                   <td className="py-3 px-4 text-right">
                     <button
                       onClick={() => openEditModal(persona)}
-                      className="p-1.5 text-gray-400 hover:text-white hover:bg-gray-700 rounded mr-1"
+                      className="p-1.5 text-gray-400 hover:text-gray-100 hover:bg-gray-700 rounded mr-1"
                       title="Edit"
                     >
                       <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
@@ -184,7 +220,7 @@ export function PersonasTab() {
           <div className="bg-gray-800 border border-gray-700 rounded-lg w-full max-w-lg max-h-[90vh] overflow-y-auto">
             <form onSubmit={handleSubmit}>
               <div className="p-4 border-b border-gray-700">
-                <h2 className="text-lg font-medium text-white">
+                <h2 className="text-lg font-medium text-gray-100">
                   {editingPersona ? 'Edit System Persona' : 'Create System Persona'}
                 </h2>
               </div>
@@ -216,13 +252,35 @@ export function PersonasTab() {
                 </div>
 
                 <div>
-                  <label className="block text-sm font-medium text-gray-300 mb-1">
-                    System Prompt
-                  </label>
+                  <div className="flex items-center justify-between mb-1">
+                    <label className="block text-sm font-medium text-gray-300">
+                      System Prompt
+                    </label>
+                    <label className="text-xs text-blue-400 hover:text-blue-300 cursor-pointer">
+                      Upload prompt file
+                      <input
+                        ref={fileInputRef}
+                        type="file"
+                        accept=".md,.txt,text/markdown,text/plain"
+                        aria-label="Upload prompt file"
+                        className="sr-only"
+                        onChange={handlePromptFile}
+                      />
+                    </label>
+                  </div>
+                  <p className="text-xs text-gray-500 mb-2">
+                    Load an AGENT.md or other .md/.txt file. You can edit the prompt before saving.
+                  </p>
+                  {fileError && (
+                    <p className="mb-2 text-sm text-red-400" role="alert">
+                      {fileError}
+                    </p>
+                  )}
                   <textarea
                     value={formData.system_prompt}
                     onChange={(e) => setFormData({ ...formData, system_prompt: e.target.value })}
                     rows={6}
+                    maxLength={SYSTEM_PROMPT_MAX_LENGTH}
                     className="w-full px-3 py-2 bg-gray-900 border border-gray-700 rounded-lg text-gray-200 placeholder-gray-500 focus:outline-none focus:ring-2 focus:ring-blue-500 resize-none"
                     placeholder="You are a helpful assistant..."
                     required

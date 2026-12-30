@@ -1,5 +1,16 @@
 # Core
-fastapi>=0.109.0
+# Pin to the last set that passed GitHub Actions on develop (766271b, 2026-11-27).
+# Unpinned CI later resolved FastAPI 0.165.1 and OpenTelemetry 1.46.0 and failed
+# with TypeError: get_logger() takes 1 positional argument but 3.
+fastapi==0.165.0
+starlette==1.10.0
+opentelemetry-api==1.45.2
+opentelemetry-sdk==1.45.2
+opentelemetry-exporter-otlp-proto-grpc==1.45.2
+opentelemetry-exporter-otlp-proto-common==1.45.2
+opentelemetry-proto==1.45.2
+opentelemetry-semantic-conventions==0.66b2
+opentelemetry-exporter-otlp-common==0.66b2
 uvicorn[standard]>=0.27.0
 python-multipart>=0.0.6
 email-validator>=2.0.0
@@ -17,7 +28,10 @@ chromadb>=0.4.0
 networkx>=3.2
 
 # Docker
-docker>=7.0.0
+# Upper bound: from 7.2 docker-py can fall back to the Docker CLI context when no
+# host is set. Gantry always passes an explicit base_url, and the bound stops an
+# unreviewed major release from changing client behavior.
+docker>=7.0.0,<8
 
 # Export
 fpdf2>=2.7.0
@@ -26,6 +40,10 @@ openpyxl>=3.1.0
 # Document processing
 pypdf>=4.0.0
 python-docx>=1.0.0
+python-pptx>=1.0.0
+pypdfium2>=4.30.0
+Pillow>=10.0.0
+defusedxml>=0.7.1
 
 # Overlord (lightweight deps for nebulus-atom integration)
 pyyaml>=6.0

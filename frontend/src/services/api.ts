@@ -8,6 +8,7 @@ import type {
   UpdateUserRequest,
   Service,
   Model,
+  ChatToolsSettings,
   SearchResponse,
   Collection,
   Document,
@@ -18,6 +19,8 @@ import type {
   Persona,
   CreatePersonaRequest,
   UpdatePersonaRequest,
+  UserPreferences,
+  UserPreferencesUpdate,
   OverlordDashboard,
   OverlordProjectStatus,
   OverlordGraph,
@@ -32,11 +35,30 @@ import type {
   DispatchRequest,
   DispatchEvent,
   MessageMeta,
+  Citation,
+  DocumentChunk,
+  AuditListResponse,
+  AuditFilters,
+  UIConfig,
+  MessageAuditEntry,
 } from '../types/api';
+import type { RunnerPreview, RunnerTask } from '../types/tasks';
 
 export type ChatStreamEvent =
   | { type: 'content'; content: string }
+  | { type: 'sources'; sources: Citation[] }
+  | { type: 'replace'; content: string }
   | { type: 'done'; meta: MessageMeta };
+
+function auditQuery(filters: AuditFilters = {}): string {
+  const params = new URLSearchParams();
+  if (filters.action) params.set('action', filters.action);
+  if (filters.user_id != null) params.set('user_id', String(filters.user_id));
+  if (filters.limit != null) params.set('limit', String(filters.limit));
+  if (filters.offset != null) params.set('offset', String(filters.offset));
+  const qs = params.toString();
+  return qs ? `?${qs}` : '';
+}
 
 function getApiUrl(): string {
   return import.meta.env.VITE_API_URL ?? '';
@@ -62,6 +84,11 @@ async function fetchApi<T>(
 
   return response.json();
 }
+
+export const configApi = {
+  /** Public runtime UI switches (CPA demo mode, firm name). */
+  get: () => fetchApi<UIConfig>('/api/config'),
+};
 
 export const authApi = {
   login: (data: LoginRequest) =>
@@ -107,6 +134,16 @@ export const chatApi = {
 
   search: (query: string) =>
     fetchApi<SearchResponse>(`/api/chat/search?q=${encodeURIComponent(query)}`),
+
+  /** CPA demo mode: the audit row for one of your own assistant answers. */
+  getMessageAudit: (messageId: number) =>
+    fetchApi<MessageAuditEntry>(`/api/chat/messages/${messageId}/audit`),
+
+  /** CPA demo mode fallback: your own chat.query rows for one thread (older rows lack a message id). */
+  getConversationAudit: (conversationId: number) =>
+    fetchApi<{ conversation_id: number; entries: MessageAuditEntry[] }>(
+      `/api/chat/conversations/${conversationId}/audit`
+    ),
 
   pinConversation: (id: number) =>
     fetchApi<Conversation>(`/api/chat/conversations/${id}/pin`, { method: 'PATCH' }),
@@ -170,6 +207,21 @@ export const chatApi = {
               } catch {
                 // Ignore malformed done payload
               }
+            } else if (eventName === 'sources') {
+              try {
+                const sources = JSON.parse(eventData) as Citation[];
+                yield { type: 'sources', sources };
+              } catch {
+                // Ignore malformed sources payload
+              }
+            } else if (eventName === 'replace') {
+              // Server removed leaked model reasoning; replace streamed text.
+              try {
+                const { content } = JSON.parse(eventData) as { content: string };
+                yield { type: 'replace', content };
+              } catch {
+                // Ignore malformed replace payload
+              }
             }
             continue;
           }
@@ -206,6 +258,10 @@ export const modelsApi = {
 // ─── Documents / Knowledge Vault ─────────────────────────────────────────────
 
 export const documentApi = {
+  // Source viewer
+  getChunk: (documentId: number, chunkIndex: number) =>
+    fetchApi<DocumentChunk>(`/api/documents/${documentId}/chunks/${chunkIndex}`),
+
   // Collections
   listCollections: () => fetchApi<Collection[]>('/api/documents/collections'),
 
@@ -314,9 +370,28 @@ export const personaApi = {
     }),
 };
 
+// ─── User preferences ────────────────────────────────────────────────────────
+
+export const preferencesApi = {
+  get: () => fetchApi<UserPreferences>('/api/preferences'),
+
+  update: (data: UserPreferencesUpdate) =>
+    fetchApi<UserPreferences>('/api/preferences', {
+      method: 'PATCH',
+      body: JSON.stringify(data),
+    }),
+};
+
 // ─── Admin ───────────────────────────────────────────────────────────────────
 
 export const adminApi = {
+  // Audit log
+  listAuditEvents: (filters: AuditFilters = {}) =>
+    fetchApi<AuditListResponse>(`/api/admin/audit${auditQuery(filters)}`),
+
+  auditCsvUrl: (filters: AuditFilters = {}) =>
+    `${getApiUrl()}/api/admin/audit/export.csv${auditQuery({ action: filters.action, user_id: filters.user_id })}`,
+
   // Users
   listUsers: () =>
     fetchApi<{ users: AdminUser[] }>('/api/admin/users'),
@@ -403,6 +478,20 @@ export const adminApi = {
     fetchApi<{ message: string }>(`/api/admin/personas/${id}`, {
       method: 'DELETE',
     }),
+
+  getChatTools: () => fetchApi<ChatToolsSettings>('/api/admin/chat-tools'),
+
+  updateChatTools: (data: { enabled?: boolean; instance_allowlist?: string[] }) =>
+    fetchApi<ChatToolsSettings>('/api/admin/chat-tools', {
+      method: 'PUT',
+      body: JSON.stringify(data),
+    }),
+
+  updatePersonaChatTools: (personaId: number, allowlist: string[]) =>
+    fetchApi<ChatToolsSettings>(`/api/admin/chat-tools/personas/${personaId}`, {
+      method: 'PUT',
+      body: JSON.stringify({ allowlist }),
+    }),
 };
 
 // ─── Overlord ─────────────────────────────────────────────────────────────
@@ -445,10 +534,67 @@ export const overlordApi = {
       body: JSON.stringify({ task }),
     }),
 
-  executeTask: (task: string, autoApprove = false) =>
+  createDispatchPreview: (task: string) =>
+    fetchApi<{
+      preview_id: string;
+      content_hash: string;
+      action_type: string;
+      payload: Record<string, unknown>;
+      expires_at: string;
+      state?: string;
+      created_by?: number | null;
+      plan?: OverlordPlan;
+    }>('/api/overlord/dispatch/preview', {
+      method: 'POST',
+      body: JSON.stringify({ task }),
+    }),
+
+  /** Overlord approve requires an explicit ``confirm: true`` (R2-3); never default it. */
+  approvePreview: (previewId: string, contentHash: string | undefined, confirm: true) =>
+    fetchApi<{
+      preview_id: string;
+      content_hash: string;
+      state: string;
+      action_type: string;
+      payload: Record<string, unknown>;
+      expires_at: string;
+    }>(`/api/overlord/previews/${encodeURIComponent(previewId)}/approve`, {
+      method: 'POST',
+      body: JSON.stringify({
+        ...(contentHash ? { content_hash: contentHash } : {}),
+        confirm,
+      }),
+    }),
+
+  createHaltPreview: (reason = 'halt') =>
+    fetchApi<{
+      preview_id: string;
+      content_hash: string;
+      action_type: string;
+      payload: Record<string, unknown>;
+      expires_at: string;
+      state?: string;
+    }>('/api/overlord/halt/preview', {
+      method: 'POST',
+      body: JSON.stringify({ reason }),
+    }),
+
+  haltWithPreview: (previewId: string, contentHash?: string) =>
+    fetchApi<Record<string, unknown>>('/api/overlord/halt', {
+      method: 'POST',
+      body: JSON.stringify({
+        preview_id: previewId,
+        ...(contentHash ? { content_hash: contentHash } : {}),
+      }),
+    }),
+
+  executeTask: (previewId: string, contentHash?: string) =>
     fetchApi<OverlordDispatchResult>('/api/overlord/dispatch/execute', {
       method: 'POST',
-      body: JSON.stringify({ task, auto_approve: autoApprove }),
+      body: JSON.stringify({
+        preview_id: previewId,
+        ...(contentHash ? { content_hash: contentHash } : {}),
+      }),
     }),
 
   listProposals: (state?: string) => {
@@ -456,10 +602,27 @@ export const overlordApi = {
     return fetchApi<{ proposals: OverlordProposal[] }>(`/api/overlord/proposals${qs}`);
   },
 
-  approveProposal: (id: string) =>
+  createProposalPreview: (id: string) =>
+    fetchApi<{
+      preview_id: string;
+      content_hash: string;
+      action_type: string;
+      payload: Record<string, unknown>;
+      expires_at: string;
+    }>(`/api/overlord/proposals/${encodeURIComponent(id)}/preview`, {
+      method: 'POST',
+    }),
+
+  approveProposal: (id: string, previewId: string, contentHash?: string) =>
     fetchApi<{ message: string; result?: OverlordDispatchResult }>(
       `/api/overlord/proposals/${encodeURIComponent(id)}/approve`,
-      { method: 'POST' }
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          preview_id: previewId,
+          ...(contentHash ? { content_hash: contentHash } : {}),
+        }),
+      }
     ),
 
   denyProposal: (id: string, reason = '') =>
@@ -490,11 +653,29 @@ export const overlordApi = {
   getBudget: () =>
     fetchApi<BudgetStatus>('/api/overlord/budget'),
 
-  haltAll: () =>
-    fetchApi<{ message: string; tasks_cancelled: number; daemon_stopped: boolean }>(
-      '/api/overlord/halt',
-      { method: 'POST' }
-    ),
+  /**
+   * Emergency halt: create halt preview → explicit approve → execute.
+   * Requires ``confirm: true`` from a separate UI confirm step (R2-3).
+   */
+  haltAll: async (confirm: true) => {
+    if (confirm !== true) {
+      throw new Error('Halt requires an explicit confirm step');
+    }
+    const preview = await overlordApi.createHaltPreview('halt');
+    const approved = await overlordApi.approvePreview(
+      preview.preview_id,
+      preview.content_hash,
+      true,
+    );
+    return overlordApi.haltWithPreview(
+      approved.preview_id,
+      approved.content_hash,
+    ) as Promise<{
+      message: string;
+      tasks_cancelled: number;
+      daemon_stopped: boolean;
+    }>;
+  },
 };
 
 // ─── Dispatch ─────────────────────────────────────────────────────────────
@@ -549,5 +730,122 @@ export const dispatchApi = {
     } finally {
       reader.releaseLock();
     }
+  },
+};
+
+// ─── Phase 1A runner tasks ────────────────────────────────────────────────
+
+function normalizeTask(raw: Record<string, unknown>): RunnerTask {
+  const plan = (raw.plan as Record<string, unknown> | undefined) || {};
+  const steps = (plan.steps || raw.plan_steps || []) as RunnerTask['plan_steps'];
+  return {
+    task_id: String(raw.task_id || raw.id || ''),
+    prompt: String(raw.prompt || ''),
+    status: (raw.status as RunnerTask['status']) || 'created',
+    preview_id: (raw.preview_id as string | null | undefined) ?? null,
+    content_hash: (raw.content_hash as string | null | undefined) ?? null,
+    plan_summary:
+      (plan.summary as string | undefined) ||
+      (raw.plan_summary as string | undefined) ||
+      null,
+    plan_steps: Array.isArray(steps)
+      ? steps.map((s, i) =>
+          typeof s === 'string'
+            ? { id: String(i + 1), action: s }
+            : {
+                id: String((s as { id?: string }).id || i + 1),
+                action: String((s as { action?: string }).action || s),
+                summary: (s as { summary?: string }).summary,
+              },
+        )
+      : [],
+    diff: (raw.diff as string | null | undefined) ?? null,
+    worktree_path: (raw.worktree_path as string | null | undefined) ?? null,
+    error: (raw.error as string | null | undefined) ?? null,
+    created_at: raw.created_at as string | undefined,
+    updated_at: raw.updated_at as string | undefined,
+  };
+}
+
+export const tasksApi = {
+  create: async (prompt: string) => {
+    const raw = await fetchApi<Record<string, unknown>>('/api/tasks', {
+      method: 'POST',
+      body: JSON.stringify({ prompt }),
+    });
+    return normalizeTask(raw);
+  },
+
+  get: async (taskId: string) => {
+    const raw = await fetchApi<Record<string, unknown>>(
+      `/api/tasks/${encodeURIComponent(taskId)}`,
+    );
+    return normalizeTask(raw);
+  },
+
+  list: async () => {
+    const data = await fetchApi<{ tasks: Record<string, unknown>[] }>(
+      '/api/tasks',
+    );
+    return { tasks: (data.tasks || []).map((t) => normalizeTask(t)) };
+  },
+
+  runPlan: async (taskId: string) => {
+    const data = await fetchApi<{
+      task: Record<string, unknown>;
+      preview: RunnerPreview;
+    }>(`/api/tasks/${encodeURIComponent(taskId)}/plan`, {
+      method: 'POST',
+      body: JSON.stringify({}),
+    });
+    const task = normalizeTask(data.task);
+    task.preview_id = data.preview?.preview_id ?? task.preview_id;
+    task.content_hash = data.preview?.content_hash ?? task.content_hash;
+    task.diff =
+      (data.preview?.payload?.diff as string | undefined) || task.diff;
+    if (data.preview?.payload?.plan_summary) {
+      task.plan_summary = String(data.preview.payload.plan_summary);
+    }
+    return task;
+  },
+
+  getPreview: (previewId: string) =>
+    fetchApi<RunnerPreview>(
+      `/api/tasks/previews/${encodeURIComponent(previewId)}`,
+    ),
+
+  denyPreview: (previewId: string, contentHash?: string) =>
+    fetchApi<RunnerPreview>(
+      `/api/tasks/previews/${encodeURIComponent(previewId)}/deny`,
+      {
+        method: 'POST',
+        body: JSON.stringify(
+          contentHash ? { content_hash: contentHash } : {},
+        ),
+      },
+    ),
+
+  /** Approve requires an explicit confirm step (R3-4); never auto-approve. */
+  approvePreview: async (
+    previewId: string,
+    contentHash: string,
+    confirm: true,
+  ) => {
+    const data = await fetchApi<{
+      task: Record<string, unknown>;
+      preview: RunnerPreview;
+      result: Record<string, unknown>;
+      audit_incomplete?: boolean;
+    }>(`/api/tasks/previews/${encodeURIComponent(previewId)}/approve`, {
+      method: 'POST',
+      body: JSON.stringify({
+        content_hash: contentHash,
+        confirm,
+      }),
+    });
+    return {
+      task: normalizeTask(data.task),
+      auditIncomplete: Boolean(data.audit_incomplete),
+    };
   },
 };

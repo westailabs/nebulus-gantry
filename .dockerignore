@@ -20,3 +20,24 @@ coverage.xml
 .mypy_cache
 .pytest_cache
 .hypothesize
+# Runtime data, generated keys, databases and env files never go into an image.
+data/
+**/data/
+.secret_key*
+**/.secret_key*
+*.db
+**/*.db
+.env*
+**/.env*
+
+# Web image build context is the repo root (deploy/web/Dockerfile)
+node_modules/
+**/node_modules/
+frontend/dist/
+workspaces/
+
+# Backend image also builds from the repo root so docs/help can ship with the API.
+backend/.venv/
+backend/venv/
+**/.pytest_cache/
+**/.mypy_cache/

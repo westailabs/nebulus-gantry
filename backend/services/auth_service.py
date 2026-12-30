@@ -1,4 +1,5 @@
 import secrets
+from functools import lru_cache
 import bcrypt
 from datetime import datetime, timedelta, timezone
 from sqlalchemy.orm import Session as DBSession
@@ -12,8 +13,21 @@ def hash_password(password: str) -> str:
     return bcrypt.hashpw(password.encode("utf-8"), bcrypt.gensalt()).decode("utf-8")
 
 
+BCRYPT_MAX_BYTES = 72
+"""bcrypt only uses the first 72 bytes, and bcrypt >= 5 raises on longer input."""
+
+
 def verify_password(password: str, password_hash: str) -> bool:
-    return bcrypt.checkpw(password.encode("utf-8"), password_hash.encode("utf-8"))
+    raw = password.encode("utf-8")
+    if len(raw) > BCRYPT_MAX_BYTES:
+        return False  # too long to be a valid password: a normal failure, never a 500
+    return bcrypt.checkpw(raw, password_hash.encode("utf-8"))
+
+
+@lru_cache(maxsize=1)
+def _dummy_hash() -> str:
+    """A throwaway bcrypt hash (same cost as real ones) for unknown emails."""
+    return hash_password("dummy-" + secrets.token_hex(16))
 
 
 class AuthService:
@@ -37,6 +51,8 @@ class AuthService:
     def authenticate(self, email: str, password: str) -> User | None:
         user = self.db.query(User).filter(User.email == email).first()
         if not user:
+            # Same bcrypt work as a known email, so timing does not reveal existence.
+            verify_password(password, _dummy_hash())
             return None
         if not verify_password(password, user.password_hash):
             return None
