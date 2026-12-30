@@ -86,6 +86,8 @@ Current environment variable names (values belong in `.env`, not here):
 - `NEBULUS_LLM_URL` (legacy alias: `TABBY_HOST`), `NEBULUS_LLM_API_KEY`, `NEBULUS_DEFAULT_MODEL`
 - `CORS_ORIGINS`, `VITE_API_URL`, `BIND_HOST`, `HTTPS_ENABLED`
 - `ATOM_BASE_URL`, `OVERLORD_ROUTING_ENABLED`, `NEBULUS_NETWORK`
+- `GANTRY_RUNNER_ADAPTER` (`mock`, `grok`, or `local`)
+- Local coding agent: `GANTRY_LOCAL_AGENT_URL` (default `http://localhost:11434`; loopback, `ollama`, or private hosts only), `GANTRY_LOCAL_AGENT_MODEL` (default `qwen3.6:27b`), `GANTRY_LOCAL_AGENT_MAX_STEPS` (default 30), `GANTRY_LOCAL_AGENT_TIMEOUT_SECONDS` (default 600), `GANTRY_LOCAL_AGENT_MAX_TOKENS`, `GANTRY_LOCAL_AGENT_MAX_OUTPUT_TOKENS`, `GANTRY_LOCAL_AGENT_MAX_TOOL_CALLS_PER_TURN`, `GANTRY_LOCAL_AGENT_TOOL_OUTPUT_CAP`, `GANTRY_LOCAL_AGENT_WORKSPACE_ROOT`
 
 ## Agent boundaries
 
@@ -111,6 +113,7 @@ Current environment variable names (values belong in `.env`, not here):
 | `backend/models/` | ORM models (user, conversation, message, session, and others) |
 | `backend/schemas/` | Pydantic request/response schemas |
 | `backend/services/` | Business logic (auth, chat, LLM, memory, graph, Docker, overlord, …) |
+| `backend/services/runner/` | Task runner: plan → preview → approve; adapters `mock`, `grok`, `local` |
 | `backend/routers/` | API routes (`auth`, `chat`, `admin`, plus documents, personas, overlord, orchestrator, …) |
 | `frontend/src/stores/` | Zustand stores |
 | `frontend/src/services/api.ts` | HTTP client |

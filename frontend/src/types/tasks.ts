@@ -40,6 +40,11 @@ export interface RunnerPreview {
     diff?: string;
     plan_summary?: string;
     plan_steps?: RunnerPlanStep[];
+    plan?: {
+      summary?: string;
+      steps?: Array<string | RunnerPlanStep>;
+      adapter?: string;
+    };
     worktree_path?: string;
     [key: string]: unknown;
   };

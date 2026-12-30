@@ -1,4 +1,4 @@
-"""gantry-runner ASGI app (port 8001): plan-only endpoint (mock or Grok).
+"""gantry-runner ASGI app (port 8001): plan-only endpoint (mock, Grok, or local).
 
 Never applies a diff and never creates worktrees (gantry-apply is the only
 writer). Worktree mounts are read-only. ``GANTRY_RUNNER_TOKEN`` must be set.

@@ -94,3 +94,22 @@ def test_vision_url_rejects_unspecified_and_link_local_hosts():
         validate_vision_url("http://0.0.0.0:11434")
     with pytest.raises(VisionError, match="loopback, ollama, or a private host"):
         validate_vision_url("http://169.254.1.20:11434")
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "http://[::]:11434",
+        "http://169.254.169.254:11434",
+        "http://[fe80::1]:11434",
+        "http://224.0.0.1:11434",
+        "http://240.0.0.1:11434",
+        "http://[::ffff:169.254.169.254]:11434",
+        "http://[::ffff:8.8.8.8]:11434",
+    ],
+)
+def test_vision_url_rejects_mapped_multicast_and_reserved_hosts(url):
+    from backend.services.vision_service import validate_vision_url
+
+    with pytest.raises(VisionError, match="loopback, ollama, or a private host"):
+        validate_vision_url(url)

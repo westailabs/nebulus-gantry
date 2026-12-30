@@ -33,6 +33,7 @@ from backend.services.preview_store import (  # noqa: E402
 )
 from backend.services.runner.adapters import get_adapter  # noqa: E402
 from backend.services.runner.adapters.grok import GrokAdapter, parse_grok_plan  # noqa: E402
+from backend.services.runner.adapters.local import LocalAdapter  # noqa: E402
 from backend.services.runner.adapters.mock import MOCK_FILENAME, MockAdapter  # noqa: E402
 from backend.services.runner.apply_service import apply_diff  # noqa: E402
 from backend.services.runner.diffs import diff_paths, make_file_diff  # noqa: E402
@@ -568,6 +569,7 @@ class TestMockAdapter:
     def test_registry(self):
         assert isinstance(get_adapter("mock"), MockAdapter)
         assert isinstance(get_adapter("grok"), GrokAdapter)
+        assert isinstance(get_adapter("local"), LocalAdapter)
         with pytest.raises(RunnerError):
             get_adapter("nope")
 
