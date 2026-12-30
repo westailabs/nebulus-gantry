@@ -502,9 +502,17 @@ def apply_diff(
             if result.diff_sha256 != digest:
                 raise ApplyError("Preview was already applied with a different diff")
             return result
-        with tempfile.NamedTemporaryFile("w", suffix=".patch", delete=False, encoding="utf-8") as fh:
-            fh.write(diff)
-            patch_file = Path(fh.name)
+        from backend.services.runner.plan_patch import plan_root
+
+        root = plan_root()
+        root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        fd, raw_name = tempfile.mkstemp(prefix="apply-", suffix=".patch", dir=str(root))
+        try:
+            os.write(fd, diff.encode("utf-8"))
+        finally:
+            os.close(fd)
+        os.chmod(raw_name, 0o600)
+        patch_file = Path(raw_name)
         intent = _intent_path(worktree, preview_id)
         base_sha = _base_sha(worktree)
         try:

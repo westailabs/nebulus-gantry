@@ -9,7 +9,6 @@ from __future__ import annotations
 import ctypes
 import ctypes.util
 import os
-import pwd
 import resource
 import signal
 import subprocess
@@ -96,10 +95,6 @@ def _write_proc(path: str, value: str) -> None:
         os.write(fd, value.encode())
     finally:
         os.close(fd)
-
-
-def _force_rw_prefix() -> bool:
-    return (os.environ.get("GANTRY_SANDBOX_TEST_RW_PREFIX") or "").strip() == "1"
 
 
 def _bind_ro(source: str, target: str, *, readonly: bool = True) -> None:
@@ -214,16 +209,9 @@ def _under_system_root(path: str) -> bool:
     return any(path == root or path.startswith(root + "/") for root in _SYSTEM_ROOTS if root != "/")
 
 
-def _host_home() -> str:
-    try:
-        return os.path.realpath(pwd.getpwuid(os.getuid()).pw_dir)
-    except (KeyError, OSError):
-        return os.path.realpath(os.path.expanduser("~"))
-
-
-def _forbidden_home_bind(path: str, home: str) -> bool:
+def _forbidden_home_bind(path: str, home: str, ancestors: list[str]) -> bool:
     real = os.path.realpath(path) if os.path.lexists(path) else os.path.normpath(path)
-    if real == home:
+    if real == home or real in ancestors:
         return True
     return home.startswith(real.rstrip("/") + "/")
 
@@ -274,9 +262,15 @@ def _recreate_symlink(jail: str, link_path: str, target: str) -> None:
     os.symlink(target, dest)
 
 
-def _bind_python_paths(jail: str, command: list[str]) -> None:
+def _bind_python_paths(
+    jail: str,
+    command: list[str],
+    home: str,
+    ancestors: list[str],
+    *,
+    readonly: bool = True,
+) -> None:
     command_python = command[0] if command else ""
-    home = _host_home()
     candidates = [
         sys.executable,
         sys.prefix,
@@ -295,7 +289,6 @@ def _bind_python_paths(jail: str, command: list[str]) -> None:
         prefixes.append(resolved)
         prefixes.extend(_interpreter_prefixes(resolved))
     bound: set[str] = set()
-    readonly = not _force_rw_prefix()
     for raw in prefixes:
         if not raw:
             continue
@@ -304,7 +297,7 @@ def _bind_python_paths(jail: str, command: list[str]) -> None:
             continue
         if not os.path.exists(real):
             continue
-        if _forbidden_home_bind(real, home):
+        if _forbidden_home_bind(real, home, ancestors):
             _die("sandbox refused to bind a home directory")
         bound.add(real)
         _bind_ro(real, os.path.join(jail, real.lstrip("/")), readonly=readonly)
@@ -336,7 +329,14 @@ def _pivot_into(jail: str) -> None:
         pass
 
 
-def _setup_jail(workspace: str, jail: str, command: list[str]) -> None:
+def _setup_jail(
+    workspace: str,
+    jail: str,
+    command: list[str],
+    home: str,
+    ancestors: list[str],
+    readonly_prefix: bool,
+) -> None:
     host_uid = os.getuid()
     host_gid = os.getgid()
     _unshare(CLONE_NEWUSER)
@@ -370,17 +370,22 @@ def _setup_jail(workspace: str, jail: str, command: list[str]) -> None:
         MS_NOSUID | MS_NODEV,
         "mode=1777,size=16m",
     )
-    _bind_python_paths(jail, command)
+    _bind_python_paths(
+        jail, command, home, ancestors, readonly=readonly_prefix
+    )
     _mount("proc", os.path.join(jail, "proc"), "proc", 0)
     _pivot_into(jail)
     os.chdir("/workspace")
 
 
-def _parse_args(args: list[str]) -> tuple[str, str, float, int, int, int, int, int, list[str]]:
-    if len(args) < 16 or args[0] != "--workspace" or args[2] != "--jail":
+def _parse_args(
+    args: list[str],
+) -> tuple[str, str, float, int, int, int, int, int, str, list[str], bool, list[str]]:
+    if len(args) < 22 or args[0] != "--workspace" or args[2] != "--jail":
         _die(
             "sandbox_child requires --workspace PATH --jail PATH --timeout N "
-            "--cpu N --memory N --pids N --nproc N --output N -- argv"
+            "--cpu N --memory N --pids N --nproc N --output N --home PATH "
+            "--ancestors LIST --readonly-prefix 0|1 -- argv"
         )
     try:
         timeout = float(args[5])
@@ -398,25 +403,57 @@ def _parse_args(args: list[str]) -> tuple[str, str, float, int, int, int, int, i
         (10, "--pids"),
         (12, "--nproc"),
         (14, "--output"),
-        (16, "--"),
+        (16, "--home"),
+        (18, "--ancestors"),
+        (20, "--readonly-prefix"),
+        (22, "--"),
     )
     for index, flag in expected:
         if args[index] != flag:
             _die("sandbox_child flags are invalid")
-    command = args[17:]
-    if not command:
+    home = args[17]
+    ancestors = [item for item in args[19].split("|") if item]
+    readonly = args[21] != "0"
+    command = args[23:]
+    if not command or not home:
         _die("sandbox_child requires a command")
-    return args[1], args[3], timeout, cpu, memory, pids, nproc, output, command
+    return (
+        args[1],
+        args[3],
+        timeout,
+        cpu,
+        memory,
+        pids,
+        nproc,
+        output,
+        home,
+        ancestors,
+        readonly,
+        command,
+    )
 
 
 def main(argv: list[str] | None = None) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
-    workspace, jail, timeout, cpu, memory, pids, nproc, output, command = _parse_args(args)
+    (
+        workspace,
+        jail,
+        timeout,
+        cpu,
+        memory,
+        pids,
+        nproc,
+        output,
+        home,
+        ancestors,
+        readonly,
+        command,
+    ) = _parse_args(args)
     if not os.path.isdir(workspace):
         _die("sandbox workspace is missing")
     if not os.path.isdir(jail):
         _die("sandbox jail is missing")
-    _setup_jail(workspace, jail, command)
+    _setup_jail(workspace, jail, command, home, ancestors, readonly)
     _drop_caps()
     if _LIBC.prctl(PR_SET_DUMPABLE, 0, 0, 0, 0) != 0:
         _die("could not set dumpable=0")

@@ -193,13 +193,13 @@ class RunnerService:
         preview = self.previews.get(preview_id)
         if preview.action_type != ACTION_TYPE:
             raise PreviewNotFound(f"Preview not found: {preview_id}")
-        if preview.is_expired():
+        if preview.is_expired() and self._current_task(preview) is not None:
             delete_plan_diff(str(preview.payload.get("task_id") or ""))
         return preview
 
     def discard_expired_plan(self, preview_id: str) -> None:
         preview = self.get_preview(preview_id)
-        if preview.is_expired():
+        if preview.is_expired() and self._current_task(preview) is not None:
             delete_plan_diff(str(preview.payload.get("task_id") or ""))
 
     def deny_preview(
@@ -217,7 +217,8 @@ class RunnerService:
             audit("runner.deny", {"preview_id": preview_id, "content_hash": preview.content_hash})
         denied = self.previews.deny(preview_id, actor_id=actor_id, actor_role=actor_role)
         task = self._current_task(denied)
-        delete_plan_diff(str(denied.payload.get("task_id") or ""))
+        if task is not None:
+            delete_plan_diff(task.id)
         if task is not None:
             self.tasks.update(task.id, status=ts.STATUS_DENIED)
         return denied

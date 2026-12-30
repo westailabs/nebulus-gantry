@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import logging
 import os
+import pwd
 import selectors
 import shutil
 import signal
@@ -73,9 +74,20 @@ def _child_env() -> dict[str, str]:
     }
     if pythonpath:
         env["PYTHONPATH"] = pythonpath
-    if (os.environ.get("GANTRY_SANDBOX_TEST_RW_PREFIX") or "").strip() == "1":
-        env["GANTRY_SANDBOX_TEST_RW_PREFIX"] = "1"
     return env
+
+
+def parent_home_dir() -> str:
+    """Return the host home directory before any user-namespace uid map."""
+    try:
+        return os.path.realpath(pwd.getpwuid(os.getuid()).pw_dir)
+    except (KeyError, OSError):
+        return os.path.realpath(os.path.expanduser("~"))
+
+
+def parent_home_ancestors(home: str) -> list[str]:
+    path = Path(home)
+    return [str(parent) for parent in path.parents]
 
 
 def _nproc_limit(pids: int) -> int:
@@ -146,6 +158,7 @@ def run_sandboxed(
     *,
     timeout: float,
     output_cap: int,
+    readonly_prefix: bool = True,
 ) -> str:
     """Run ``argv`` inside the verified sandbox and return capped output."""
     if not argv:
@@ -156,6 +169,8 @@ def run_sandboxed(
     output_limit = max(256, min(int(output_cap), int(limits["output"])))
     jail = tempfile.mkdtemp(prefix="gantry-jail-")
     os.chmod(jail, 0o700)
+    home = parent_home_dir()
+    ancestors = parent_home_ancestors(home)
     command = [
         sys.executable,
         "-m",
@@ -176,6 +191,12 @@ def run_sandboxed(
         str(_nproc_limit(int(limits["pids"]))),
         "--output",
         str(output_limit),
+        "--home",
+        home,
+        "--ancestors",
+        "|".join(ancestors),
+        "--readonly-prefix",
+        "1" if readonly_prefix else "0",
         "--",
         *argv,
     ]
@@ -255,15 +276,16 @@ def _probe_script(parent_pid: int, sibling: str, marker: str, port: int) -> str:
         "opt = [line for line in mounts.splitlines() if ' /opt ' in line]\n"
         "opt_ro = (not opt) or all((' ro,' in line) or line.split()[3].startswith('ro') for line in opt)\n"
         "print('OPT_RO' if opt_ro else 'OPT_RW')\n"
-        "import sys\n"
+        "import os, sys\n"
         "def _mount_ro(path):\n"
+        "    path = os.path.realpath(path)\n"
         "    best = ''\n"
         "    flags = ''\n"
         "    for line in mounts.splitlines():\n"
         "        parts = line.split()\n"
         "        if len(parts) < 4:\n"
         "            continue\n"
-        "        mnt = parts[1]\n"
+        "        mnt = os.path.realpath(parts[1]) if os.path.exists(parts[1]) else parts[1]\n"
         "        if path == mnt or path.startswith(mnt.rstrip('/') + '/'):\n"
         "            if len(mnt) >= len(best):\n"
         "                best = mnt\n"

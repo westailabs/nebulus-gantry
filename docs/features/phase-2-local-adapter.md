@@ -28,8 +28,11 @@ and network tools. Command execution is phase 2.2 and stays off unless
 - [x] Tool output and summaries redacted before preview storage. Apply uses the
       raw `plan.diff` after a content-hash check. Touched paths stay scanned.
       High-confidence secrets on `+` lines refuse the plan. Weaker matches
-      warn. `-` and context lines never refuse. Stored records and the Tasks
-      display keep masked copies. Binary and non-UTF-8 files are skipped.
+      warn, including unquoted assignments, URL credentials, Bearer tokens,
+      and JSON password fields. `-` and context lines never refuse. Stored
+      records and the Tasks display keep masked copies. The raw patch lives
+      only in `plan.diff` under `GANTRY_PLAN_ROOT`. Binary and non-UTF-8
+      files are skipped.
 - [x] Tests with a fake model client (no real Ollama in CI)
 - [x] Docs for adapter limits and env vars
 

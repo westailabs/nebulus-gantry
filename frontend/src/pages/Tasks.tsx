@@ -199,6 +199,15 @@ export function Tasks() {
                       hash {preview.content_hash.slice(0, 12)}…
                     </p>
                   )}
+                  {preview?.payload?.superseded && (
+                    <p
+                      className="mt-2 rounded border border-amber-700/60 bg-amber-950/40 px-3 py-2 text-sm text-amber-100"
+                      role="status"
+                      data-testid="superseded-preview"
+                    >
+                      This preview was superseded by a later plan.
+                    </p>
+                  )}
                   {(preview?.payload?.removed_secrets?.length ?? 0) > 0 && (
                     <div
                       className="mt-2 rounded border border-amber-700/60 bg-amber-950/40 px-3 py-2 text-sm text-amber-100"

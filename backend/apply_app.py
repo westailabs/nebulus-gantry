@@ -16,7 +16,12 @@ from backend.config import settings
 from backend.services.preview_store import content_hash as hash_payload
 from backend.services.runner.apply_service import already_applied_result, apply_diff
 from backend.services.runner.errors import ApplyError, InvalidDiffError, RunnerError
-from backend.services.runner.plan_patch import delete_plan_diff, load_checked_plan_diff
+from backend.services.redact import redact_explicit_secrets
+from backend.services.runner.plan_patch import (
+    delete_plan_diff,
+    load_checked_plan_diff,
+    sweep_plan_temps,
+)
 from backend.services.runner.internal_auth import (
     apply_token,
     make_token_dependency,
@@ -32,6 +37,7 @@ app = FastAPI(title="Gantry Apply")
 @app.on_event("startup")
 def _refuse_blank_token() -> None:
     require_apply_token_at_startup()
+    sweep_plan_temps()
 
 
 class ApplyRequest(BaseModel):
@@ -84,7 +90,9 @@ def ensure_worktree(body: EnsureWorktreeRequest) -> dict:
         _assert_source_allowlisted(body.source)
         path = get_or_create_worktree(body.task_id, source=body.source)
     except RunnerError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
+        raise HTTPException(
+            status_code=400, detail=redact_explicit_secrets(str(exc))
+        ) from exc
     return {"task_id": body.task_id, "worktree_path": str(path)}
 
 
@@ -122,9 +130,13 @@ def apply(body: ApplyRequest) -> dict:
         )
     except (ApplyError, InvalidDiffError) as exc:
         delete_plan_diff(task_id)
-        raise HTTPException(status_code=422, detail=str(exc)) from exc
+        raise HTTPException(
+            status_code=422, detail=redact_explicit_secrets(str(exc))
+        ) from exc
     except RunnerError as exc:
         delete_plan_diff(task_id)
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
+        raise HTTPException(
+            status_code=400, detail=redact_explicit_secrets(str(exc))
+        ) from exc
     delete_plan_diff(task_id)
     return result.to_dict()

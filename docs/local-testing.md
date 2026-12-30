@@ -154,7 +154,8 @@ network calls. The adapter's model client is the OpenAI-compatible request to
 a unique `0700` jail that is deleted afterwards, including when the child
 fails to launch. The jail resolves every symlink component of the interpreter path, recreates
 those symlinks, and binds only the resolved venv and stdlib directories
-read-only. It never binds `$HOME` or an ancestor of `$HOME`; a bind that
+read-only. The parent records `$HOME` and its ancestors before `unshare`.
+The jail never binds `$HOME` or an ancestor of `$HOME`; a bind that
 would do so refuses to start. The self-check fails if any extra file
 descriptor remains, if `/opt` is writable, or if the interpreter or venv
 prefix is writable. Tool output and the finish summary are passed through
@@ -163,14 +164,20 @@ secret redaction. Touched paths are still scanned. Content refuse applies to
 (`ghp_`, `gho_`, `github_pat_`, and similar), PEM private-key headers, JWTs,
 AKIA/ASIA keys, Slack/GitLab/Google tokens, and
 `password|secret|token|api_key = "<literal>"`. Weaker matches only warn in
-the approval view. `-` and context lines never refuse. The approval view
-shows `+` lines raw and masks `-` and context lines. A removed secret is
+the approval view, including unquoted secret-named assignments, URL
+credentials, Bearer tokens, and JSON password fields. `-` and context lines
+never refuse. The approval view shows `+` lines raw and masks `-` and
+context lines, including a multiline PEM block. A removed secret is
 flagged with the value masked. The stored preview, logs, error text, and
 the apply record keep masked copies plus the content hash. The raw patch
-lives only in `plan.diff` (mode `0600`) inside a `0700` task directory.
-Apply checks that hash, writes the raw patch byte-identical, and deletes
-`plan.diff` after apply, reject, expiry, or failure. Path errors name only
-the header type and line, and line errors do not include the secret. Binary and non-UTF-8 files stay out of the snapshot
+lives only in `plan.diff` (mode `0600`) inside a `0700` task directory
+under `GANTRY_PLAN_ROOT`. Writes use a temp file and rename so a planted
+symlink is not followed. Reads and writes keep CRLF bytes. Apply checks
+that hash, writes the raw patch byte-identical, and deletes `plan.diff`
+after apply, reject, expiry, or failure. A startup sweep and a periodic
+timer also remove expired `plan.diff` files and orphaned temp patches.
+Path errors name only the header type and line, and line errors do not
+include the secret. Binary and non-UTF-8 files stay out of the snapshot
 and diff, are listed as skipped, and apply refuses any change to them. A plan
 that turns an existing text file into a binary or a symlink is refused. The approval UI flags
 `conftest.py`, CI workflow files, git hooks, and other files that can change

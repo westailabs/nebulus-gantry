@@ -886,11 +886,88 @@ def test_sandbox_self_check_fails_when_prefix_mount_is_writable(sandbox_on, tmp_
         [python, "-c", script], env=env, capture_output=True, text=True, timeout=30,
     )
     assert ok.returncode == 0, ok.stdout + ok.stderr
-    env["GANTRY_SANDBOX_TEST_RW_PREFIX"] = "1"
+    forced = (
+        "from backend.services.runner import sandbox as s\n"
+        "orig = s.run_sandboxed\n"
+        "def wrapped(*args, **kwargs):\n"
+        "    kwargs['readonly_prefix'] = False\n"
+        "    return orig(*args, **kwargs)\n"
+        "s.run_sandboxed = wrapped\n"
+        "raise SystemExit(0 if s.verify_sandbox(force=True) else 2)\n"
+    )
     proc = subprocess.run(
-        [python, "-c", script], env=env, capture_output=True, text=True, timeout=30,
+        [python, "-c", forced], env=env, capture_output=True, text=True, timeout=30,
     )
     assert proc.returncode == 2
+    env["GANTRY_SANDBOX_TEST_RW_PREFIX"] = "1"
+    still_ro = subprocess.run(
+        [python, "-c", script], env=env, capture_output=True, text=True, timeout=30,
+    )
+    assert still_ro.returncode == 0, still_ro.stdout + still_ro.stderr
+
+
+def test_sandbox_refuses_when_interpreter_prefix_is_home(
+    sandbox_on, tmp_path, monkeypatch
+):
+    import shutil
+    import subprocess
+
+    uv = shutil.which("uv")
+    if uv is None:
+        pytest.skip("uv is required to place a venv prefix at home")
+    home = tmp_path / "fake-home"
+    subprocess.run(
+        [uv, "venv", str(home), "--python", "3.12"],
+        check=True,
+        capture_output=True,
+    )
+    monkeypatch.setattr(
+        "backend.services.runner.sandbox.parent_home_dir",
+        lambda: str(home.resolve()),
+    )
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    (workspace / "hello.py").write_text("print('home-prefix')\n", encoding="utf-8")
+    output = run_sandboxed(
+        [str(home / "bin" / "python"), "hello.py"],
+        workspace,
+        timeout=8,
+        output_cap=4000,
+    )
+    assert "refused to bind" in output
+    assert "home-prefix" not in output
+
+
+def test_self_check_accepts_symlinked_venv_prefix(sandbox_on, tmp_path):
+    import shutil
+    import subprocess
+
+    uv = shutil.which("uv")
+    if uv is None:
+        pytest.skip("uv is required for the symlinked venv self-check")
+    real = tmp_path / "real-venv"
+    subprocess.run(
+        [uv, "venv", str(real), "--python", "3.12"],
+        check=True,
+        capture_output=True,
+    )
+    link = tmp_path / "link-venv"
+    link.symlink_to(real)
+    env = os.environ.copy()
+    env["GANTRY_LOCAL_AGENT_SANDBOX"] = "1"
+    env["PYTHONPATH"] = str(Path(__file__).resolve().parents[2])
+    script = (
+        "from backend.services.runner.sandbox import verify_sandbox\n"
+        "raise SystemExit(0 if verify_sandbox(force=True) else 2)\n"
+    )
+    proc = subprocess.run(
+        [str(link / "bin" / "python"), "-c", script],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
 
 
 def test_sandbox_runs_through_symlinked_python(sandbox_on, tmp_path):

@@ -328,12 +328,29 @@ def refuse_added_secrets(diff: str) -> None:
             current = found
 
 
+_PEM_BEGIN = re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")
+_PEM_END = re.compile(r"-----END [A-Z0-9 ]*PRIVATE KEY-----")
+_PEM_BODY_LINE = re.compile(r"^[A-Za-z0-9+/=]{16,}$")
+
+
 def _mask_line(line: str) -> str:
     if not line:
         return line
     prefix = line[0] if line[0] in "+- " else ""
     body = line[1:] if prefix else line
     return prefix + redact_explicit_secrets(body)
+
+
+def _safe_header_path(line: str) -> str | None:
+    """Return a header path without raising or echoing a secret path."""
+    match = _PATH_HEADER.match(line)
+    if not match:
+        return None
+    raw = match.group("git_b") or match.group("header") or ""
+    path = _header_path(raw)
+    if path and added_line_secret(path):
+        return ""
+    return path
 
 
 def _walk_hunk_lines(diff: str):
@@ -361,7 +378,7 @@ def _walk_hunk_lines(diff: str):
         if _HUNK.match(line):
             old_left, new_left, old_line, new_line = _hunk_starts(line)
             continue
-        found = _scan_path_headers(line)
+        found = _safe_header_path(line)
         if found:
             current = found
 
@@ -374,6 +391,8 @@ def diff_secret_warnings(diff: str) -> list[str]:
             continue
         if weak_secret_warning(line[1:]):
             where = f"{path}:{line_no}" if path else str(line_no)
+            if added_line_secret(where):
+                where = str(line_no)
             warnings.append(f"Possible secret on added line {where}")
     return warnings
 
@@ -388,7 +407,11 @@ def removed_secret_notices(diff: str) -> list[str]:
         if not (high_confidence_secret(body) or added_line_secret(body)):
             continue
         where = f"{path}:{line_no}" if path else str(line_no)
+        if path and added_line_secret(path):
+            where = str(line_no)
         masked = redact_explicit_secrets(body)
+        if _PEM_BEGIN.search(body) or _PEM_BODY_LINE.search(body):
+            masked = "[PRIVATE_KEY_REDACTED]"
         notices.append(
             "This change removes a secret at "
             f"{where}. It stays in git history, so rotate it. {masked}"
@@ -396,9 +419,23 @@ def removed_secret_notices(diff: str) -> list[str]:
     return notices
 
 
+def _mask_approval_line(raw: str, in_pem: bool) -> tuple[str, bool]:
+    prefix = raw[0] if raw[:1] in "- " else ""
+    body = raw[1:] if prefix else raw
+    if _PEM_BEGIN.search(body):
+        in_pem = True
+    if in_pem:
+        masked = prefix + "[PRIVATE_KEY_REDACTED]"
+        if _PEM_END.search(body):
+            in_pem = False
+        return masked, in_pem
+    return _mask_line(raw), in_pem
+
+
 def approval_diff_view(diff: str) -> str:
-    """Show ``+`` lines raw. Mask ``-`` and context lines."""
+    """Show ``+`` lines raw. Mask ``-`` and context lines, including PEM blocks."""
     old_left = new_left = 0
+    in_pem = False
     out: list[str] = []
     for line in diff.splitlines(keepends=True):
         raw = line[:-1] if line.endswith("\n") else line
@@ -409,11 +446,13 @@ def approval_diff_view(diff: str) -> str:
                 out.append(line)
             elif raw.startswith("-"):
                 old_left -= 1
-                out.append(_mask_line(raw) + ending)
+                masked, in_pem = _mask_approval_line(raw, in_pem)
+                out.append(masked + ending)
             elif raw.startswith(" ") or raw == "":
                 old_left -= 1
                 new_left -= 1
-                out.append(_mask_line(raw) + ending)
+                masked, in_pem = _mask_approval_line(raw, in_pem)
+                out.append(masked + ending)
             else:
                 out.append(line)
             continue
@@ -421,6 +460,7 @@ def approval_diff_view(diff: str) -> str:
         if hunk:
             old_left = int(hunk.group("old") if hunk.group("old") is not None else 1)
             new_left = int(hunk.group("new") if hunk.group("new") is not None else 1)
+            in_pem = False
         out.append(line)
     return "".join(out)
 

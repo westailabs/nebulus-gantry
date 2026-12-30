@@ -862,11 +862,12 @@ runs list/read/write/finish tools, and offers sandboxed `run_command` only when
 the diff and step log. Worktrees stay read-only until `gantry-apply` applies an
 approved preview. The approval UI flags `conftest.py`, CI workflows, git hooks,
 and other files that can change test or install behavior. Apply reads the raw
-`plan.diff`, checks its content hash, and writes it byte-identical. Touched
-paths stay scanned. High-confidence secrets on `+` lines refuse the plan.
-Weaker matches warn. The approval view shows `+` lines raw and masks `-` and
-context lines. Stored records keep masked copies. Binary and non-UTF-8 files
-are skipped. User
+`plan.diff` under `GANTRY_PLAN_ROOT`, checks its content hash, and writes it
+byte-identical. Touched paths stay scanned. High-confidence secrets on `+`
+lines refuse the plan. Weaker matches warn. The approval view shows `+`
+lines raw and masks `-` and context lines, including multiline PEM blocks.
+Stored records keep masked copies. A startup sweep removes expired plan
+files. Binary and non-UTF-8 files are skipped. User
 namespaces inside Docker `gantry-runner` are unverified until a Nebulus smoke
 test.
 See `docs/local-testing.md` for adapter env vars and limits.

@@ -13,7 +13,8 @@ child fails to launch. The child `pivot_root`s into that jail, mounts a
 private tmpfs at `/tmp`, remounts system paths read-only, resolves every
 interpreter symlink component, recreates those symlinks, binds only the
 resolved interpreter directories, refuses to bind `$HOME` or an ancestor of
-`$HOME`, and drops every capability set. The runner image
+`$HOME` using the home path computed in the parent before `unshare`, and
+drops every capability set. The runner image
 has no Docker socket, so this chunk uses process namespaces rather than a
 nested container.
 
@@ -44,9 +45,13 @@ there until that smoke test passes.
 - [x] Apply diffs stay byte-identical to the approved patch. Touched paths stay
       scanned. Content refuse applies to `+` lines only, and only for
       high-confidence secret shapes. Weaker matches warn in the approval view.
-      `-` and context lines never refuse. The approval view shows `+` lines
-      raw and masks `-` and context lines. Stored records keep masked copies
-      plus the content hash. The raw patch lives only in `plan.diff`.
+      `-` and context lines never refuse. Weaker matches include unquoted
+      secret-named assignments, URL credentials, Bearer tokens, and JSON
+      password fields. The approval view shows `+` lines raw and masks `-`
+      and context lines, including multiline PEM blocks. Stored records keep
+      masked copies plus the content hash. The raw patch lives only in
+      `plan.diff`, written without following symlinks. A startup and periodic
+      sweep removes expired or orphaned plan files.
       Secret-like filenames are not copied into the workspace. Binary and
       non-UTF-8 files are skipped in the snapshot and refused at apply. A
       text file turned into a binary or symlink is refused

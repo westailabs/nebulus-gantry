@@ -223,6 +223,38 @@ describe('Tasks page', () => {
     expect(screen.getByText(/\+password = "literal"/)).toBeInTheDocument();
   });
 
+  it('says when a preview was superseded by a later plan', async () => {
+    useTaskStore.setState({
+      tasks: [],
+      selected: {
+        task_id: 't1',
+        prompt: 'x',
+        status: 'planned',
+        preview_id: 'p1',
+      },
+      preview: {
+        preview_id: 'p1',
+        content_hash: 'h',
+        state: 'created',
+        action_type: 'runner.plan_apply',
+        expires_at: new Date().toISOString(),
+        payload: {
+          diff: '+first-plan\n',
+          superseded: true,
+        },
+      },
+      loading: false,
+      error: null,
+      confirmApprove: false,
+      auditIncomplete: false,
+      loadTasks: async () => undefined,
+    });
+    render(<Tasks />);
+    expect(screen.getByTestId('superseded-preview')).toHaveTextContent(
+      /superseded by a later plan/i,
+    );
+  });
+
   it('shows audit incomplete warning on apply result', async () => {
     useTaskStore.setState({
       tasks: [],

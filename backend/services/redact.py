@@ -83,6 +83,17 @@ _WEAK_ASSIGN = re.compile(
     r"""(?i)\b([A-Za-z0-9_.-]*(?:password|passwd|pwd|secret|token|api[_-]?key))"""
     r"""\s*[=:]\s*(['"])([^'"]+)\2"""
 )
+_WEAK_JSON = re.compile(
+    r"""(?i)["']([A-Za-z0-9_.-]*(?:password|passwd|pwd|secret|token|api[_-]?key))["']"""
+    r"""\s*:\s*(['"])([^'"]+)\2"""
+)
+_WEAK_UNQUOTED = re.compile(
+    r"""(?i)\b([A-Za-z0-9_.-]*(?:password|passwd|pwd|secret|token|api[_-]?key))"""
+    r"""\s*=\s*([^\s'"$][^\s]*)"""
+)
+_WEAK_BEARER = re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=\-]{8,}")
+_WEAK_URL = re.compile(r"(?i)[a-z][a-z0-9+.-]*://[^/\s:@]+:[^/\s@]+@")
+_UNQUOTED_SKIP = re.compile(r"[(\[]|request\.|os\.|getenv|environ")
 
 
 def _high_entropy(token: str) -> bool:
@@ -142,11 +153,22 @@ def high_confidence_secret(text: str) -> bool:
     return any(pattern.search(text) for pattern in _HIGH_CONFIDENCE)
 
 
+def _unquoted_literal(value: str) -> bool:
+    if not value or value.startswith("$") or _UNQUOTED_SKIP.search(value):
+        return False
+    return True
+
+
 def weak_secret_warning(text: str) -> bool:
     """True for weaker secret-like text that should warn, not refuse."""
     if high_confidence_secret(text):
         return False
-    if _WEAK_ASSIGN.search(text):
+    if _WEAK_ASSIGN.search(text) or _WEAK_JSON.search(text):
+        return True
+    unquoted = _WEAK_UNQUOTED.search(text)
+    if unquoted and _unquoted_literal(unquoted.group(2)):
+        return True
+    if _WEAK_BEARER.search(text) or _WEAK_URL.search(text):
         return True
     for match in _HIGH_ENTROPY.finditer(text):
         if _high_entropy(match.group(1)):

@@ -49,6 +49,7 @@ export interface RunnerPreview {
     sensitive_paths?: string[];
     secret_warnings?: string[];
     removed_secrets?: string[];
+    superseded?: boolean;
     [key: string]: unknown;
   };
 }
