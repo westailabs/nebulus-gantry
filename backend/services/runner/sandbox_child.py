@@ -11,6 +11,7 @@ import ctypes.util
 import os
 import resource
 import signal
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -216,24 +217,55 @@ def _symlink_hops(path: str) -> list[str]:
     return hops
 
 
+_SYSTEM_ROOTS = ("/", "/usr", "/opt", "/bin", "/lib", "/lib64", "/sbin")
+
+
+def _under_system_root(path: str) -> bool:
+    return any(path == root or path.startswith(root + "/") for root in _SYSTEM_ROOTS if root != "/")
+
+
+def _interpreter_prefixes(python: str) -> list[str]:
+    """Return prefix and base_prefix for ``python``, if it can start on the host."""
+    if not python or not os.path.exists(python):
+        return []
+    try:
+        output = subprocess.check_output(
+            [python, "-c", "import sys; print(sys.prefix); print(sys.base_prefix)"],
+            stderr=subprocess.DEVNULL,
+            timeout=5,
+            text=True,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return []
+    return [line.strip() for line in output.splitlines() if line.strip()]
+
+
 def _bind_python_paths(jail: str, command: list[str]) -> None:
-    candidates = [sys.executable, sys.prefix, sys.base_prefix, *command[:1]]
-    seen: set[str] = set()
+    command_python = command[0] if command else ""
+    candidates = [
+        sys.executable,
+        sys.prefix,
+        sys.base_prefix,
+        command_python,
+        *_interpreter_prefixes(command_python),
+    ]
+    visited: set[str] = set()
+    bound: set[str] = set()
     for raw in candidates:
         if not raw:
             continue
         for path in _symlink_hops(raw):
-            if path in seen or path in {"/", "/usr", "/opt", "/bin"}:
+            if path in visited or path in _SYSTEM_ROOTS or _under_system_root(path):
                 continue
-            seen.add(path)
+            visited.add(path)
             if not os.path.lexists(path):
                 continue
-            bind_src = path if os.path.isdir(path) and not os.path.islink(path) else str(Path(path).parent)
-            if bind_src in {"/", "/usr", "/opt", "/bin"}:
+            # Bind a symlink's directory so the link stays a link. Binding the
+            # symlink itself follows the target and breaks venv pyvenv.cfg lookup.
+            bind_src = str(Path(path).parent) if os.path.islink(path) else path
+            if bind_src in bound or bind_src in _SYSTEM_ROOTS or _under_system_root(bind_src):
                 continue
-            if bind_src in seen:
-                continue
-            seen.add(bind_src)
+            bound.add(bind_src)
             target = os.path.join(jail, bind_src.lstrip("/"))
             _bind_ro(bind_src, target)
 

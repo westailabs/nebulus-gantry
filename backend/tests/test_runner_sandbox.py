@@ -646,6 +646,155 @@ def test_sandbox_removes_jail_if_child_fails_to_launch(tmp_path, monkeypatch):
     assert after == before
 
 
+def _secret_path_diff(kind: str, token: str) -> str:
+    secret_name = f"{token}.txt"
+    if kind == "new":
+        return (
+            f"diff --git a/{secret_name} b/{secret_name}\n"
+            "new file mode 100644\n"
+            "--- /dev/null\n"
+            f"+++ b/{secret_name}\n"
+            "@@ -0,0 +1 @@\n"
+            "+ok\n"
+        )
+    if kind == "rename":
+        return (
+            f"diff --git a/old.txt b/{secret_name}\n"
+            "similarity index 100%\n"
+            "rename from old.txt\n"
+            f"rename to {secret_name}\n"
+            "--- a/old.txt\n"
+            f"+++ b/{secret_name}\n"
+        )
+    return (
+        f"diff --git a/old.txt b/{secret_name}\n"
+        "similarity index 100%\n"
+        "copy from old.txt\n"
+        f"copy to {secret_name}\n"
+        "--- a/old.txt\n"
+        f"+++ b/{secret_name}\n"
+    )
+
+
+@pytest.mark.parametrize("kind", ["new", "rename", "copy"])
+def test_diff_refuses_secret_in_touched_path(kind):
+    from backend.services.runner.diffs import refuse_added_secrets
+
+    token = "ghp_" + ("A" * 24)
+    with pytest.raises(RunnerError, match="secret path") as caught:
+        refuse_added_secrets(_secret_path_diff(kind, token))
+    assert token not in str(caught.value)
+    assert f"{token}.txt" not in str(caught.value)
+
+
+def test_diff_refuses_secret_on_deleted_line():
+    from backend.services.runner.diffs import make_file_diff, refuse_added_secrets
+
+    token = "ghp_" + ("B" * 24)
+    diff = make_file_diff("notes.txt", f"token {token}\nkeep\n", "keep\n")
+    with pytest.raises(RunnerError, match=r"notes\.txt:") as caught:
+        refuse_added_secrets(diff)
+    assert token not in str(caught.value)
+
+
+def test_diff_refuses_secret_on_context_line():
+    from backend.services.runner.diffs import make_file_diff, refuse_added_secrets
+
+    token = "ghp_" + ("C" * 24)
+    diff = make_file_diff(
+        "notes.txt",
+        f"token {token}\nkeep\n",
+        f"token {token}\nchanged\n",
+    )
+    with pytest.raises(RunnerError, match=r"notes\.txt:") as caught:
+        refuse_added_secrets(diff)
+    assert token not in str(caught.value)
+
+
+def test_plan_refuses_text_file_turned_binary(sandbox_on, tmp_path):
+    from backend.services.runner.adapters.local import ModelTurn
+
+    worktree = tmp_path / "tree"
+    worktree.mkdir()
+    (worktree / "notes.txt").write_text("plain text\n", encoding="utf-8")
+    (worktree / "convert.py").write_text(
+        "from pathlib import Path\n"
+        "Path('notes.txt').write_bytes(b'\\xff\\xfe\\x00binary')\n",
+        encoding="utf-8",
+    )
+    turns = [
+        ModelTurn(
+            tool_calls=[
+                {
+                    "id": "c1",
+                    "name": "run_command",
+                    "arguments": {"command": "python convert.py"},
+                }
+            ]
+        ),
+        ModelTurn(tool_calls=[{"id": "c2", "name": "finish", "arguments": {"summary": "done"}}]),
+    ]
+    with pytest.raises(RunnerError, match="binary|symlink|notes.txt"):
+        _scripted_adapter(turns).run_plan("task-local", "convert", str(worktree))
+    assert (worktree / "notes.txt").read_text(encoding="utf-8") == "plain text\n"
+
+
+def test_plan_refuses_text_file_turned_symlink(sandbox_on, tmp_path):
+    from backend.services.runner.adapters.local import ModelTurn
+
+    worktree = tmp_path / "tree"
+    worktree.mkdir()
+    (worktree / "notes.txt").write_text("plain text\n", encoding="utf-8")
+    (worktree / "other.txt").write_text("other\n", encoding="utf-8")
+    (worktree / "relink.py").write_text(
+        "import os\n"
+        "os.remove('notes.txt')\n"
+        "os.symlink('other.txt', 'notes.txt')\n",
+        encoding="utf-8",
+    )
+    turns = [
+        ModelTurn(
+            tool_calls=[
+                {
+                    "id": "c1",
+                    "name": "run_command",
+                    "arguments": {"command": "python relink.py"},
+                }
+            ]
+        ),
+        ModelTurn(tool_calls=[{"id": "c2", "name": "finish", "arguments": {"summary": "done"}}]),
+    ]
+    with pytest.raises(RunnerError, match="binary|symlink|notes.txt"):
+        _scripted_adapter(turns).run_plan("task-local", "relink", str(worktree))
+    assert (worktree / "notes.txt").read_text(encoding="utf-8") == "plain text\n"
+
+
+def test_sandbox_imports_encodings_from_uv_managed_python(sandbox_on, tmp_path):
+    import shutil
+    import subprocess
+
+    uv = shutil.which("uv")
+    if uv is None:
+        pytest.skip("uv is required for the managed-interpreter sandbox test")
+    subprocess.run([uv, "python", "install", "3.12.16"], check=True, capture_output=True)
+    venv = tmp_path / "uv-managed"
+    subprocess.run(
+        [uv, "venv", str(venv), "--python", "3.12.16"],
+        check=True,
+        capture_output=True,
+    )
+    python = venv / "bin" / "python"
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    (workspace / "enc.py").write_text(
+        "import encodings, sys\nprint('encodings-ok', sys.prefix)\n",
+        encoding="utf-8",
+    )
+    output = run_sandboxed([str(python), "enc.py"], workspace, timeout=8, output_cap=4000)
+    assert "encodings-ok" in output
+    assert "No module named 'encodings'" not in output
+
+
 def test_sandbox_runs_through_symlinked_python(sandbox_on, tmp_path):
     workspace = tmp_path / "ws"
     workspace.mkdir()

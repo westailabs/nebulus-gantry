@@ -26,8 +26,9 @@ and network tools. Command execution is phase 2.2 and stays off unless
       hosts; unwrap IPv4-mapped IPv6; reject unspecified, link-local, multicast,
       and reserved addresses; `trust_env=False`
 - [x] Tool output and summaries redacted before preview storage. Apply diffs
-      stay unmodified; added-line secrets refuse the plan; the Tasks UI shows a
-      redacted display copy. Binary and non-UTF-8 files are skipped.
+      stay unmodified; secrets in touched paths or hunk lines refuse the plan;
+      the Tasks UI shows a redacted display copy. Binary and non-UTF-8 files
+      are skipped.
 - [x] Tests with a fake model client (no real Ollama in CI)
 - [x] Docs for adapter limits and env vars
 

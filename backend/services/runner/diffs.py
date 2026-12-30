@@ -197,47 +197,125 @@ def diff_paths(diff: str) -> list[str]:  # noqa: C901
     return sorted(paths)
 
 
-def refuse_added_secrets(diff: str) -> None:
-    """Refuse a plan when an added line contains an explicit secret.
+_PATH_HEADER = re.compile(
+    r"^(?:diff --git a/(?P<git_a>\S+) b/(?P<git_b>\S+)"
+    r"|(?:---|\+\+\+) (?P<header>[^\t\n]+)"
+    r"|(?:rename|copy) (?:from|to) (?P<moved>.+))$"
+)
 
-    Only ``+`` lines are scanned. The error names the file and new-file line
-    and never includes the secret text.
+
+def _header_path(raw: str) -> str | None:
+    path = raw.strip()
+    if path in {"", "/dev/null"}:
+        return None
+    if path.startswith(("a/", "b/")):
+        path = path[2:]
+    return path or None
+
+
+def _refuse_secret_path(path: str | None, location: str) -> None:
+    if path and added_line_secret(path):
+        raise RunnerError(f"Diff touches a secret path in a {location} header")
+
+
+def _scan_path_headers(line: str) -> str | None:
+    match = _PATH_HEADER.match(line)
+    if not match:
+        return None
+    if match.group("git_a") is not None:
+        _refuse_secret_path(match.group("git_a"), "diff --git")
+        _refuse_secret_path(match.group("git_b"), "diff --git")
+        return match.group("git_b")
+    if match.group("moved") is not None:
+        location = "rename" if line.startswith("rename ") else "copy"
+        _refuse_secret_path(match.group("moved").strip(), location)
+        return None
+    path = _header_path(match.group("header") or "")
+    location = "---" if line.startswith("--- ") else "+++"
+    _refuse_secret_path(path, location)
+    return path
+
+
+def _secret_line_error(path: str, line_no: int) -> RunnerError:
+    if path and added_line_secret(path):
+        return RunnerError("Diff contains a secret")
+    if path:
+        return RunnerError(f"Diff contains a secret in {path}:{line_no}")
+    return RunnerError("Diff contains a secret")
+
+
+def _hunk_starts(line: str) -> tuple[int, int, int, int]:
+    hunk = _HUNK.match(line)
+    if hunk is None:
+        raise InvalidDiffError("Malformed hunk header")
+    old_left = int(hunk.group("old") if hunk.group("old") is not None else 1)
+    new_left = int(hunk.group("new") if hunk.group("new") is not None else 1)
+    minus = line.split("-", 1)[1]
+    old_start = minus.split(",", 1)[0].split(" ", 1)[0]
+    plus = line.split("+", 1)[1]
+    new_start = plus.split(",", 1)[0].split(" ", 1)[0]
+    try:
+        old_line = max(0, int(old_start) - 1)
+    except ValueError:
+        old_line = 0
+    try:
+        new_line = max(0, int(new_start) - 1)
+    except ValueError:
+        new_line = 0
+    return old_left, new_left, old_line, new_line
+
+
+def _scan_hunk_line(
+    line: str,
+    current: str,
+    old_line: int,
+    new_line: int,
+    old_left: int,
+    new_left: int,
+) -> tuple[int, int, int, int]:
+    if line.startswith("+"):
+        new_line += 1
+        new_left -= 1
+        if added_line_secret(line[1:]):
+            raise _secret_line_error(current, new_line)
+    elif line.startswith("-"):
+        old_line += 1
+        old_left -= 1
+        if added_line_secret(line[1:]):
+            raise _secret_line_error(current, old_line)
+    elif line.startswith(" ") or line == "":
+        old_left -= 1
+        new_left -= 1
+        old_line += 1
+        new_line += 1
+        payload = line[1:] if line.startswith(" ") else line
+        if added_line_secret(payload):
+            raise _secret_line_error(current, new_line)
+    elif not line.startswith("\\"):
+        raise InvalidDiffError("Malformed hunk body")
+    return old_line, new_line, old_left, new_left
+
+
+def refuse_added_secrets(diff: str) -> None:
+    """Refuse a plan when a touched path or hunk line contains an explicit secret.
+
+    Paths from ``diff --git``, ``---`` / ``+++``, and rename/copy headers are
+    scanned, as are ``+``, ``-``, and context lines. Path errors name only the
+    header location. Line errors never include the secret text.
     """
     current = ""
     new_line = 0
+    old_line = 0
     old_left = new_left = 0
     for line in diff.splitlines():
         if old_left > 0 or new_left > 0:
-            if line.startswith("+"):
-                new_line += 1
-                new_left -= 1
-                if added_line_secret(line[1:]):
-                    raise RunnerError(
-                        f"Diff adds a secret in {current}:{new_line}"
-                    )
-            elif line.startswith("-"):
-                old_left -= 1
-            elif line.startswith(" ") or line == "":
-                old_left -= 1
-                new_left -= 1
-                new_line += 1
-            elif not line.startswith("\\"):
-                raise InvalidDiffError("Malformed hunk body")
+            old_line, new_line, old_left, new_left = _scan_hunk_line(
+                line, current, old_line, new_line, old_left, new_left,
+            )
             continue
-        hunk = _HUNK.match(line)
-        if hunk:
-            old_left = int(hunk.group("old") if hunk.group("old") is not None else 1)
-            new_left = int(hunk.group("new") if hunk.group("new") is not None else 1)
-            # @@ -old,n +new,m @@ — new start is parsed loosely from the header.
-            plus = line.split("+", 1)[1]
-            start = plus.split(",", 1)[0].split(" ", 1)[0]
-            try:
-                new_line = max(0, int(start) - 1)
-            except ValueError:
-                new_line = 0
+        if _HUNK.match(line):
+            old_left, new_left, old_line, new_line = _hunk_starts(line)
             continue
-        if line.startswith("+++ "):
-            raw = line[4:].strip()
-            if raw.startswith("b/"):
-                raw = raw[2:]
-            current = raw if raw != "/dev/null" else current
+        found = _scan_path_headers(line)
+        if found:
+            current = found

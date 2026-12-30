@@ -12,6 +12,7 @@ import logging
 import os
 import time
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Protocol
 
 import httpx
@@ -138,6 +139,26 @@ def local_agent_settings() -> dict[str, Any]:
         "command_timeout": sandbox_limits()["timeout"],
         "sandbox": sandbox_requested(),
     }
+
+
+def _refuse_converted_text_files(
+    workspace: Path,
+    before: dict[str, str],
+    after: dict[str, str],
+) -> None:
+    """Refuse a plan that turns an existing text file into a binary or symlink."""
+    for path in before:
+        if path in after:
+            continue
+        target = workspace / path
+        if target.is_symlink():
+            raise LocalAgentError(
+                "Plan would replace an existing text file with a symlink"
+            )
+        if target.exists():
+            raise LocalAgentError(
+                "Plan would replace an existing text file with a binary file"
+            )
 
 
 def workspace_diff(before: dict[str, str], after: dict[str, str]) -> str:
@@ -351,6 +372,7 @@ class LocalAdapter:
             )
             steps, summary = self._run_loop(prompt, runtime, config)
             after, skipped_after = snapshot_workspace_entries(workspace)
+            _refuse_converted_text_files(workspace, before, after)
             skipped = sorted(set(skipped_before) | set(skipped_after))
             if skipped:
                 steps.append("skipped non-text files: " + ", ".join(skipped))

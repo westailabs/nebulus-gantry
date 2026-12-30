@@ -38,11 +38,12 @@ there until that smoke test passes.
 - [x] Lookout N3: flag `conftest.py`, CI workflows, git hooks, `sitecustomize.py`,
       `.pth`, `pytest.ini`, `.envrc`, `pyproject.toml`, `setup.py`,
       `.pre-commit-config.yaml`, and `Makefile` in the approval UI
-- [x] Apply diffs stay byte-identical to the approved patch. Added lines are
-      scanned for explicit secrets and a match refuses the plan. Display and
-      log copies may redact those patterns. High-entropy matching is not used
-      on diffs. Secret-like filenames are not copied into the workspace.
-      Binary and non-UTF-8 files are skipped in the snapshot and refused at apply
+- [x] Apply diffs stay byte-identical to the approved patch. Touched paths and
+      every hunk line are scanned for explicit secrets and a match refuses the
+      plan. The Tasks UI may show a redacted display copy. High-entropy
+      matching is not used on diffs. Secret-like filenames are not copied into
+      the workspace. Binary and non-UTF-8 files are skipped in the snapshot
+      and refused at apply. A text file turned into a binary or symlink is refused
 
 ## 3. Technical Implementation
 
