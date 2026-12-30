@@ -200,21 +200,40 @@ def _supervise(argv: list[str], timeout: float, pids: int) -> int:
         time.sleep(0.05)
 
 
+def _symlink_hops(path: str) -> list[str]:
+    hops: list[str] = []
+    current = path
+    seen: set[str] = set()
+    while current and current not in seen:
+        seen.add(current)
+        hops.append(current)
+        if not os.path.islink(current):
+            break
+        target = os.readlink(current)
+        if not os.path.isabs(target):
+            target = os.path.normpath(os.path.join(os.path.dirname(current), target))
+        current = target
+    return hops
+
+
 def _bind_python_paths(jail: str, command: list[str]) -> None:
     candidates = [sys.executable, sys.prefix, sys.base_prefix, *command[:1]]
     seen: set[str] = set()
     for raw in candidates:
         if not raw:
             continue
-        for path in (raw, os.path.realpath(raw)):
+        for path in _symlink_hops(raw):
             if path in seen or path in {"/", "/usr", "/opt", "/bin"}:
                 continue
             seen.add(path)
-            if not os.path.exists(path):
+            if not os.path.lexists(path):
                 continue
-            bind_src = path if os.path.isdir(path) else str(Path(path).parent)
-            if bind_src in {"/", "/usr", "/opt"}:
+            bind_src = path if os.path.isdir(path) and not os.path.islink(path) else str(Path(path).parent)
+            if bind_src in {"/", "/usr", "/opt", "/bin"}:
                 continue
+            if bind_src in seen:
+                continue
+            seen.add(bind_src)
             target = os.path.join(jail, bind_src.lstrip("/"))
             _bind_ro(bind_src, target)
 

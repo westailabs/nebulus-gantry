@@ -121,10 +121,15 @@ def _load_task(svc: RunnerService, task_id: str, user) -> Task:
 
 
 def _preview_view(preview: ActionPreview) -> dict[str, Any]:
+    from backend.services.redact import redact_diff_display
+
     data = preview.to_dict()
-    payload = preview.payload
+    payload = dict(preview.payload)
+    display_diff = redact_diff_display(str(payload.get("diff") or ""))
+    payload["diff"] = display_diff
+    data["payload"] = payload
     data["task_id"] = payload.get("task_id")
-    data["diff"] = payload.get("diff", "")
+    data["diff"] = display_diff
     data["plan"] = payload.get("plan", {})
     data["expired"] = preview.is_expired()
     return data

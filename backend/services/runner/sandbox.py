@@ -177,15 +177,19 @@ def run_sandboxed(
         "--",
         *argv,
     ]
-    proc = subprocess.Popen(
-        command,
-        cwd=str(workspace),
-        env=_child_env(),
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        start_new_session=True,
-        close_fds=True,
-    )
+    try:
+        proc = subprocess.Popen(
+            command,
+            cwd=str(workspace),
+            env=_child_env(),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+            close_fds=True,
+        )
+    except Exception:
+        shutil.rmtree(jail, ignore_errors=True)
+        raise
     try:
         raw, truncated, timed_out = _collect_output(
             proc, deadline=time.monotonic() + wall, output_limit=output_limit,
@@ -246,6 +250,9 @@ def _probe_script(parent_pid: int, sibling: str, marker: str, port: int) -> str:
         "usr = [line for line in mounts.splitlines() if ' /usr ' in line]\n"
         "ro = usr and all((' ro,' in line) or line.split()[3].startswith('ro') for line in usr)\n"
         "print('USR_RO' if ro else 'USR_RW')\n"
+        "opt = [line for line in mounts.splitlines() if ' /opt ' in line]\n"
+        "opt_ro = (not opt) or all((' ro,' in line) or line.split()[3].startswith('ro') for line in opt)\n"
+        "print('OPT_RO' if opt_ro else 'OPT_RW')\n"
         "fds = []\n"
         "sock = False\n"
         "for name in os.listdir('/proc/self/fd'):\n"
@@ -259,7 +266,7 @@ def _probe_script(parent_pid: int, sibling: str, marker: str, port: int) -> str:
         "    if target.startswith('socket:'):\n"
         "        sock = True\n"
         "print('SOCK_LEAK' if sock else 'SOCK_HIDDEN')\n"
-        "print('FDS_OK' if len(fds) <= 2 else 'FDS_LEAK')\n"
+        "print('FDS_OK' if not fds else 'FDS_LEAK')\n"
         "status = pathlib.Path('/proc/self/status').read_text()\n"
         "print('CAPS_ZERO' if 'CapEff:\\t0000000000000000' in status else 'CAPS_LIVE')\n"
     )
@@ -272,6 +279,7 @@ def _self_check_ok(output: str, parent_uid: int) -> bool:
         "PROC_HIDDEN",
         "SIBLING_HIDDEN",
         "USR_RO",
+        "OPT_RO",
         "SOCK_HIDDEN",
         "FDS_OK",
         "CAPS_ZERO",
@@ -283,6 +291,7 @@ def _self_check_ok(output: str, parent_uid: int) -> bool:
         "PROC_LEAK",
         "SIBLING_LEAK",
         "USR_RW",
+        "OPT_RW",
         "SOCK_LEAK",
         "FDS_LEAK",
         "CAPS_LIVE",

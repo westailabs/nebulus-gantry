@@ -344,38 +344,26 @@ def test_snapshot_reports_unreadable_files(tmp_path):
         snap = snapshot_workspace(workspace)
     finally:
         target.chmod(0o600)
-    assert "locked.txt" in snap
-    assert "unreadable" in snap["locked.txt"].lower()
+    assert "locked.txt" not in snap
 
 
-def test_stored_plan_diff_redacts_github_token(tmp_path):
+_LONG_IDENT = "VeryLongIdentifierNameThatLooksHighEntropyABC123xyz"
+_LONG_NAME = "VeryLongFileNameThatLooksHighEntropyABC123xyz.py"
+
+
+def _scripted_adapter(turns):
     from backend.services.runner.adapters.local import LocalAdapter, ModelTurn
-
-    worktree = tmp_path / "tree"
-    worktree.mkdir()
-    token = "ghp_" + ("A" * 24)
 
     class Scripted:
         def __init__(self):
-            self.turns = [
-                ModelTurn(
-                    tool_calls=[
-                        {
-                            "id": "c1",
-                            "name": "write_file",
-                            "arguments": {"path": "secret.txt", "content": f"token {token}\n"},
-                        }
-                    ]
-                ),
-                ModelTurn(
-                    tool_calls=[{"id": "c2", "name": "finish", "arguments": {"summary": "done"}}]
-                ),
-            ]
+            self.turns = list(turns)
 
         def complete(self, *args, **kwargs):
+            if not self.turns:
+                return ModelTurn(content="done")
             return self.turns.pop(0)
 
-    plan = LocalAdapter(
+    return LocalAdapter(
         client=Scripted(),
         settings={
             "url": "http://localhost:11434",
@@ -387,9 +375,129 @@ def test_stored_plan_diff_redacts_github_token(tmp_path):
             "tool_output_cap": 2000,
             "max_tool_calls_per_turn": 4,
         },
-    ).run_plan("task-local", "redact-diff", str(worktree))
-    assert token not in plan.diff
-    assert "ghp_[REDACTED]" in plan.diff
+    )
+
+
+def _write_finish(path: str, content: str):
+    from backend.services.runner.adapters.local import ModelTurn
+
+    return [
+        ModelTurn(
+            tool_calls=[
+                {
+                    "id": "c1",
+                    "name": "write_file",
+                    "arguments": {"path": path, "content": content},
+                }
+            ]
+        ),
+        ModelTurn(tool_calls=[{"id": "c2", "name": "finish", "arguments": {"summary": "done"}}]),
+    ]
+
+
+def test_diff_keeps_long_identifier_on_context_line(tmp_path):
+    worktree = tmp_path / "tree"
+    worktree.mkdir()
+    (worktree / "app.py").write_text(f"{_LONG_IDENT} = 1\nkeep = 2\n", encoding="utf-8")
+    plan = _scripted_adapter(
+        _write_finish("app.py", f"{_LONG_IDENT} = 1\nkeep = 3\n")
+    ).run_plan("task-local", "edit", str(worktree))
+    assert _LONG_IDENT in plan.diff
+    assert "[HIGH_ENTROPY_REDACTED]" not in plan.diff
+
+
+def test_diff_refuses_github_token_on_added_line(tmp_path):
+    worktree = tmp_path / "tree"
+    worktree.mkdir()
+    token = "ghp_" + ("A" * 24)
+    with pytest.raises(RunnerError, match=r"secret\.txt:1") as caught:
+        _scripted_adapter(_write_finish("secret.txt", f"token {token}\n")).run_plan(
+            "task-local", "secret", str(worktree),
+        )
+    assert token not in str(caught.value)
+
+
+def test_diff_refuses_pem_key_without_collapsing_it(tmp_path):
+    worktree = tmp_path / "tree"
+    worktree.mkdir()
+    pem = "-----BEGIN PRIVATE KEY-----\nMIIBVgIBADANBg\n-----END PRIVATE KEY-----\n"
+    with pytest.raises(RunnerError, match=r"notes\.txt:1") as caught:
+        _scripted_adapter(_write_finish("notes.txt", pem)).run_plan(
+            "task-local", "pem", str(worktree),
+        )
+    assert "BEGIN PRIVATE KEY" not in str(caught.value)
+    assert "[PRIVATE_KEY_REDACTED]" not in str(caught.value)
+
+
+def test_diff_keeps_long_filename_in_git_header(tmp_path):
+    worktree = tmp_path / "tree"
+    worktree.mkdir()
+    plan = _scripted_adapter(_write_finish(_LONG_NAME, "print(1)\n")).run_plan(
+        "task-local", "name", str(worktree),
+    )
+    assert f"diff --git a/{_LONG_NAME} b/{_LONG_NAME}" in plan.diff
+    assert "[HIGH_ENTROPY_REDACTED]" not in plan.diff
+
+
+def test_applied_patch_matches_approved_diff(tmp_path):
+    from backend.services.runner.apply_service import apply_diff
+
+    worktree = tmp_path / "tree"
+    worktree.mkdir()
+    (worktree / "app.py").write_text(f"{_LONG_IDENT} = 1\n", encoding="utf-8")
+    plan = _scripted_adapter(
+        _write_finish("app.py", f"{_LONG_IDENT} = 2\n")
+    ).run_plan("task-local", "edit", str(worktree))
+    approved = plan.diff
+    subprocess_init = __import__("subprocess")
+    subprocess_init.run(["git", "init"], cwd=worktree, check=True, capture_output=True)
+    subprocess_init.run(["git", "add", "app.py"], cwd=worktree, check=True, capture_output=True)
+    subprocess_init.run(
+        ["git", "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-m", "base"],
+        cwd=worktree,
+        check=True,
+        capture_output=True,
+    )
+    apply_diff("prev-ident", approved, str(worktree), root=tmp_path)
+    assert (worktree / "app.py").read_text(encoding="utf-8") == f"{_LONG_IDENT} = 2\n"
+    assert approved == plan.diff
+
+
+def test_binary_file_is_skipped_and_never_overwritten(tmp_path):
+    from backend.services.runner.apply_service import apply_diff
+    from backend.services.runner.diffs import make_file_diff
+    from backend.services.runner.errors import ApplyError
+    from backend.services.runner.local_workspace import snapshot_workspace_entries
+
+    worktree = tmp_path / "tree"
+    worktree.mkdir()
+    blob = worktree / "blob.bin"
+    blob.write_bytes(b"\xff\xfe\x00binary")
+    files, skipped = snapshot_workspace_entries(worktree)
+    assert "blob.bin" not in files
+    assert "blob.bin" in skipped
+    plan = _scripted_adapter(_write_finish("ok.txt", "ok\n")).run_plan(
+        "task-local", "text", str(worktree),
+    )
+    assert "blob.bin" not in plan.diff
+    assert "[unreadable" not in plan.diff
+    subprocess_init = __import__("subprocess")
+    subprocess_init.run(["git", "init"], cwd=worktree, check=True, capture_output=True)
+    subprocess_init.run(["git", "add", "blob.bin"], cwd=worktree, check=True, capture_output=True)
+    subprocess_init.run(
+        ["git", "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-m", "base"],
+        cwd=worktree,
+        check=True,
+        capture_output=True,
+    )
+    with pytest.raises(ApplyError, match="binary|non-UTF-8|blob.bin"):
+        apply_diff(
+            "prev-bin",
+            make_file_diff("blob.bin", None, "overwrite\n"),
+            str(worktree),
+            root=tmp_path,
+        )
+    assert blob.read_bytes() == b"\xff\xfe\x00binary"
 
 
 def test_sandbox_jail_is_unique_and_cleaned(sandbox_on, tmp_path):
@@ -505,6 +613,37 @@ def test_sandbox_applies_nproc_limit(sandbox_on, tmp_path):
     output = run_sandboxed([sys.executable, "nproc.py"], workspace, timeout=8, output_cap=2000)
     assert "NPROC" in output
     assert "(63994, 63994)" not in output
+
+
+def test_sandbox_follows_multihop_venv_symlinks(sandbox_on, tmp_path):
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    (workspace / "hello.py").write_text("print('multihop-ok')\n", encoding="utf-8")
+    hop2_dir = tmp_path / "uv-python" / "bin"
+    hop1_dir = tmp_path / "venv" / "bin"
+    hop2_dir.mkdir(parents=True)
+    hop1_dir.mkdir(parents=True)
+    hop2 = hop2_dir / "python3"
+    hop1 = hop1_dir / "python"
+    hop2.symlink_to(sys.executable)
+    hop1.symlink_to(hop2)
+    output = run_sandboxed([str(hop1), "hello.py"], workspace, timeout=8, output_cap=2000)
+    assert "multihop-ok" in output
+
+
+def test_sandbox_removes_jail_if_child_fails_to_launch(tmp_path, monkeypatch):
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    before = {name for name in os.listdir("/tmp") if name.startswith("gantry-jail-")}
+
+    def boom(*args, **kwargs):
+        raise OSError("launch failed")
+
+    monkeypatch.setattr("backend.services.runner.sandbox.subprocess.Popen", boom)
+    with pytest.raises(OSError, match="launch failed"):
+        run_sandboxed([sys.executable, "hello.py"], workspace, timeout=2, output_cap=500)
+    after = {name for name in os.listdir("/tmp") if name.startswith("gantry-jail-")}
+    assert after == before
 
 
 def test_sandbox_runs_through_symlinked_python(sandbox_on, tmp_path):

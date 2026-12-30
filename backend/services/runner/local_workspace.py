@@ -271,7 +271,7 @@ def cleanup_workspace(workspace: Path) -> None:
     shutil.rmtree(workspace, ignore_errors=True)
 
 
-def _snapshot_entry(path: Path, root: Path) -> tuple[str, str, int] | None:
+def _snapshot_entry(path: Path, root: Path) -> tuple[str, str | None, int] | None:
     try:
         rel = path.relative_to(root).as_posix()
     except ValueError:
@@ -281,27 +281,29 @@ def _snapshot_entry(path: Path, root: Path) -> tuple[str, str, int] | None:
     try:
         listed = path.lstat()
     except OSError:
-        return rel, "[unreadable]", 0
+        return rel, None, 0
     if not stat.S_ISREG(listed.st_mode) or listed.st_nlink != 1:
         return None
     info = _safe_regular_file(path, root)
     if info is None:
-        return rel, "[unreadable]", 0
+        return rel, None, 0
     if info.st_size > MAX_FILE_BYTES:
         raise RunnerError("Workspace file exceeds the snapshot size cap")
     try:
-        text = read_regular_bytes(path, MAX_FILE_BYTES).decode("utf-8")
-    except UnicodeDecodeError:
-        text = "[unreadable: not utf-8]"
-    except (RunnerError, OSError):
-        text = "[unreadable]"
+        data = read_regular_bytes(path, MAX_FILE_BYTES)
+        text = data.decode("utf-8")
+    except (UnicodeDecodeError, RunnerError, OSError):
+        return rel, None, 0
+    if "\x00" in text:
+        return rel, None, 0
     return rel, text, info.st_size
 
 
-def snapshot_workspace(workspace: Path) -> dict[str, str]:
-    """Return relative path -> UTF-8 text for regular files in the workspace."""
+def snapshot_workspace_entries(workspace: Path) -> tuple[dict[str, str], list[str]]:
+    """Return UTF-8 files and separately skipped binary/unreadable paths."""
     root = workspace.resolve()
     files: dict[str, str] = {}
+    skipped: list[str] = []
     total = 0
     for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
         current = Path(dirpath)
@@ -314,8 +316,17 @@ def snapshot_workspace(workspace: Path) -> dict[str, str]:
             if entry is None:
                 continue
             rel, text, size = entry
+            if text is None:
+                skipped.append(rel)
+                continue
             if len(files) >= MAX_SNAPSHOT_FILES or total + size > MAX_SNAPSHOT_BYTES:
                 raise RunnerError("Workspace snapshot exceeds the size cap")
             files[rel] = text
             total += size
+    return files, skipped
+
+
+def snapshot_workspace(workspace: Path) -> dict[str, str]:
+    """Return relative path -> UTF-8 text for regular files in the workspace."""
+    files, _skipped = snapshot_workspace_entries(workspace)
     return files

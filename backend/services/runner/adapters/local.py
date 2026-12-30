@@ -17,16 +17,16 @@ from typing import Any, Protocol
 import httpx
 
 from backend.services.local_model_url import LocalModelUrlError, validate_local_model_url
-from backend.services.redact import redact_secrets, redact_text
+from backend.services.redact import redact_text
 from backend.services.runner.adapters.base import PlanResult
-from backend.services.runner.diffs import make_delete_diff, make_file_diff
+from backend.services.runner.diffs import make_delete_diff, make_file_diff, refuse_added_secrets
 from backend.services.runner.errors import RunnerError
 from backend.services.runner.local_tools import LocalToolRuntime, offered_tool_schemas
 from backend.services.runner.sandbox import sandbox_limits, sandbox_ready, sandbox_requested, verify_sandbox
 from backend.services.runner.local_workspace import (
     cleanup_workspace,
     prepare_workspace,
-    snapshot_workspace,
+    snapshot_workspace_entries,
 )
 from backend.services.runner.worktree import validate_task_id
 
@@ -342,7 +342,7 @@ class LocalAdapter:
             verify_sandbox()
         workspace = prepare_workspace(task_id, worktree_path)
         try:
-            before = snapshot_workspace(workspace)
+            before, skipped_before = snapshot_workspace_entries(workspace)
             runtime = LocalToolRuntime(
                 workspace,
                 output_cap=int(config["tool_output_cap"]),
@@ -350,8 +350,12 @@ class LocalAdapter:
                 deadline=time.monotonic() + float(config["timeout"]),
             )
             steps, summary = self._run_loop(prompt, runtime, config)
-            after = snapshot_workspace(workspace)
-            diff = redact_secrets(workspace_diff(before, after))
+            after, skipped_after = snapshot_workspace_entries(workspace)
+            skipped = sorted(set(skipped_before) | set(skipped_after))
+            if skipped:
+                steps.append("skipped non-text files: " + ", ".join(skipped))
+            diff = workspace_diff(before, after)
+            refuse_added_secrets(diff)
             if not diff.strip():
                 raise LocalAgentError("Local agent produced no file changes")
             return PlanResult(

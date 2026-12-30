@@ -439,6 +439,23 @@ def _rollback_apply(worktree: Path, patch_file: Path) -> None:
     _git_apply(worktree, patch_file, "--reverse")
 
 
+def _refuse_binary_targets(worktree: Path, paths: list[str]) -> None:
+    for rel in paths:
+        target = worktree / rel
+        if not target.is_file() or target.is_symlink():
+            continue
+        try:
+            data = target.read_bytes()
+        except OSError as exc:
+            raise ApplyError(f"Could not read {rel!r} before apply") from exc
+        if b"\x00" in data:
+            raise ApplyError(f"Refusing to change binary file {rel}")
+        try:
+            data.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise ApplyError(f"Refusing to change non-UTF-8 file {rel}") from exc
+
+
 def apply_diff(
     preview_id: str,
     diff: str,
@@ -458,6 +475,7 @@ def apply_diff(
     worktree = assert_within_root(worktree_path, root)
     if not (worktree / ".git").exists():
         raise ApplyError(f"Worktree {worktree} is not initialised")
+    _refuse_binary_targets(worktree, paths)
     digest = diff_sha256(diff)
     marker = _marker_path(worktree, preview_id)
     with _apply_lock:

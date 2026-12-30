@@ -5,7 +5,8 @@ import difflib
 import re
 from pathlib import PurePosixPath
 
-from backend.services.runner.errors import InvalidDiffError
+from backend.services.redact import added_line_secret
+from backend.services.runner.errors import InvalidDiffError, RunnerError
 
 _NO_EOL = "\\ No newline at end of file\n"
 _PATH_LINE = re.compile(r"^(?:---|\+\+\+) (?P<path>[^\t\n]+)")
@@ -194,3 +195,49 @@ def diff_paths(diff: str) -> list[str]:  # noqa: C901
     if (not saw_hunk and not saw_file_mode) or not paths:
         raise InvalidDiffError("Text is not a unified diff with hunks")
     return sorted(paths)
+
+
+def refuse_added_secrets(diff: str) -> None:
+    """Refuse a plan when an added line contains an explicit secret.
+
+    Only ``+`` lines are scanned. The error names the file and new-file line
+    and never includes the secret text.
+    """
+    current = ""
+    new_line = 0
+    old_left = new_left = 0
+    for line in diff.splitlines():
+        if old_left > 0 or new_left > 0:
+            if line.startswith("+"):
+                new_line += 1
+                new_left -= 1
+                if added_line_secret(line[1:]):
+                    raise RunnerError(
+                        f"Diff adds a secret in {current}:{new_line}"
+                    )
+            elif line.startswith("-"):
+                old_left -= 1
+            elif line.startswith(" ") or line == "":
+                old_left -= 1
+                new_left -= 1
+                new_line += 1
+            elif not line.startswith("\\"):
+                raise InvalidDiffError("Malformed hunk body")
+            continue
+        hunk = _HUNK.match(line)
+        if hunk:
+            old_left = int(hunk.group("old") if hunk.group("old") is not None else 1)
+            new_left = int(hunk.group("new") if hunk.group("new") is not None else 1)
+            # @@ -old,n +new,m @@ — new start is parsed loosely from the header.
+            plus = line.split("+", 1)[1]
+            start = plus.split(",", 1)[0].split(" ", 1)[0]
+            try:
+                new_line = max(0, int(start) - 1)
+            except ValueError:
+                new_line = 0
+            continue
+        if line.startswith("+++ "):
+            raw = line[4:].strip()
+            if raw.startswith("b/"):
+                raw = raw[2:]
+            current = raw if raw != "/dev/null" else current

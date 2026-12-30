@@ -151,9 +151,18 @@ hard links, FIFOs, and other non-regular files are refused. File opens use
 `id_rsa` are not copied into the workspace. The file tools themselves make no
 network calls. The adapter's model client is the OpenAI-compatible request to
 `GANTRY_LOCAL_AGENT_URL`. Sandboxed commands have no network. Each command gets
-a unique `0700` jail that is deleted afterwards. Tool output, the finish
-summary, and the stored diff are passed through secret redaction before they
-are stored in the preview or shown in the Tasks UI. The approval UI flags
+a unique `0700` jail that is deleted afterwards, including when the child
+fails to launch. The jail follows venv interpreter symlink chains hop by hop
+and binds each intermediate target read-only. The self-check fails if any
+extra file descriptor remains or if `/opt` is writable. Tool output and the
+finish summary are passed through secret redaction. The stored apply diff is
+never rewritten: added lines are scanned for explicit secret patterns
+(`ghp_` / `gho_` / `github_pat_`, private-key headers, JWTs, Slack, GitLab,
+and Google tokens). A match refuses the plan with the file and line, and the
+error does not include the secret. High-entropy matching is not applied to
+diffs. The Tasks UI and logs receive a display copy with explicit secrets
+masked. Binary and non-UTF-8 files stay out of the snapshot and diff, are
+listed as skipped, and apply refuses any change to them. The approval UI flags
 `conftest.py`, CI workflow files, git hooks, and other files that can change
 test or install behavior (`sitecustomize.py`, `.pth`, `pytest.ini`, `.envrc`,
 `pyproject.toml`, `setup.py`, `.pre-commit-config.yaml`, `Makefile`). This

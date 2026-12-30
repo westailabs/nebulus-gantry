@@ -62,6 +62,7 @@ _REDACTIONS: tuple[tuple[re.Pattern[str], str], ...] = (
 
 DEFAULT_BYTE_CAP = 2000
 _HIGH_ENTROPY = re.compile(r"(?<![A-Za-z0-9+/=_\-])([A-Za-z0-9+/=_\-]{32,})(?![A-Za-z0-9+/=_\-])")
+_PRIVATE_KEY_HEADER = re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")
 
 
 def _high_entropy(token: str) -> bool:
@@ -74,11 +75,17 @@ def _high_entropy(token: str) -> bool:
     return sum(classes) >= 3
 
 
-def redact_secrets(text: str) -> str:
-    """Mask secrets without applying the log byte cap."""
+def redact_explicit_secrets(text: str) -> str:
+    """Mask labeled secret patterns. Never used to rewrite an apply diff."""
     out = text
     for pattern, repl in _REDACTIONS:
         out = pattern.sub(repl, out)
+    return out
+
+
+def redact_secrets(text: str) -> str:
+    """Mask secrets without applying the log byte cap."""
+    out = redact_explicit_secrets(text)
 
     def _replace(match: re.Match[str]) -> str:
         token = match.group(1)
@@ -87,6 +94,27 @@ def redact_secrets(text: str) -> str:
         return token
 
     return _HIGH_ENTROPY.sub(_replace, out)
+
+
+def redact_diff_display(diff: str) -> str:
+    """Return a display copy of a diff with explicit secrets masked.
+
+    High-entropy matching is intentionally omitted so identifiers, filenames,
+    and patch headers stay intact. The stored apply diff is never passed
+    through this helper.
+    """
+    return redact_explicit_secrets(diff)
+
+
+def added_line_secret(text: str) -> bool:
+    """True when ``text`` contains an explicit secret pattern.
+
+    Private-key headers match on their own so a PEM block split across added
+    lines is refused instead of being collapsed into a redaction marker.
+    """
+    if _PRIVATE_KEY_HEADER.search(text):
+        return True
+    return redact_explicit_secrets(text) != text
 
 
 def redact_text(text: str, *, byte_cap: int = DEFAULT_BYTE_CAP) -> str:

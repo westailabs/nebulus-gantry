@@ -8,10 +8,12 @@ but only inside a verified sandbox. The sandbox is **off by default**.
 Each command runs in a throwaway Linux namespace jail: separate user namespace
 UID, no network, no parent environment, no parent `/proc`, and only that run's
 `0700` workspace mounted read-write. The parent creates a unique `0700`
-`mkdtemp` jail per command and deletes it in `finally`. The child `pivot_root`s
-into that jail, mounts a private tmpfs at `/tmp`, remounts system paths
-read-only, and drops every capability set. The runner image has no Docker
-socket, so this chunk uses process namespaces rather than a nested container.
+`mkdtemp` jail per command and deletes it in `finally`, including when the
+child fails to launch. The child `pivot_root`s into that jail, mounts a
+private tmpfs at `/tmp`, remounts system paths read-only, follows interpreter
+symlink chains hop by hop, and drops every capability set. The runner image
+has no Docker socket, so this chunk uses process namespaces rather than a
+nested container.
 
 User namespaces inside the Docker `gantry-runner` service (`uid 10001`,
 `cap_drop: ALL`, `no-new-privileges`, read-only root) are **unverified** until
@@ -22,8 +24,8 @@ there until that smoke test passes.
 
 - [x] `GANTRY_LOCAL_AGENT_SANDBOX` off by default
 - [x] Startup self-check: network blocked, parent loopback unreachable, parent
-      env hidden, sibling workspace hidden, system mounts read-only, no extra
-      fds or sockets, capabilities cleared
+      env hidden, sibling workspace hidden, `/usr` and `/opt` read-only, no
+      extra fds or sockets, capabilities cleared
 - [x] `run_command` omitted unless the self-check passes
 - [x] Process-group kill on timeout (`start_new_session` + `killpg`)
 - [x] CPU, memory, pids, nproc, wall-clock, and output-size caps clamped to the
@@ -36,8 +38,11 @@ there until that smoke test passes.
 - [x] Lookout N3: flag `conftest.py`, CI workflows, git hooks, `sitecustomize.py`,
       `.pth`, `pytest.ini`, `.envrc`, `pyproject.toml`, `setup.py`,
       `.pre-commit-config.yaml`, and `Makefile` in the approval UI
-- [x] Stored diffs are scanned and redacted; secret-like filenames are not copied
-      into the workspace
+- [x] Apply diffs stay byte-identical to the approved patch. Added lines are
+      scanned for explicit secrets and a match refuses the plan. Display and
+      log copies may redact those patterns. High-entropy matching is not used
+      on diffs. Secret-like filenames are not copied into the workspace.
+      Binary and non-UTF-8 files are skipped in the snapshot and refused at apply
 
 ## 3. Technical Implementation
 
