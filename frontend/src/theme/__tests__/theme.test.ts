@@ -46,7 +46,8 @@ describe('theme presets', () => {
       accent: '#CC7833',
       success: '#A5C261',
       warning: '#FFC66D',
-      danger: '#DA4939',
+      hover: '#404656',
+      danger: '#FF9A8C',
       userBubble: '#3A3A3A',
     });
     expect(grokBot?.tokens).toMatchObject({
@@ -56,7 +57,7 @@ describe('theme presets', () => {
       text: '#EDEDED',
       muted: '#9A9A9A',
       accent: '#2F80ED',
-      success: '#0D9A57',
+      success: '#0EAA60',
       userBubble: '#2A2A2A',
       userBubbleFg: '#EDEDED',
     });
@@ -91,6 +92,17 @@ describe('theme presets', () => {
       expect(contrastRatio(theme.tokens.codeText, theme.tokens.codeBg)).toBeGreaterThanOrEqual(4.5);
       expect(contrastRatio(theme.tokens.accentFg, theme.tokens.accent)).toBeGreaterThanOrEqual(4.5);
     }
+  });
+
+  it('keeps Railscasts error text readable and Grok Bot success text at WCAG AA', () => {
+    const railscasts = THEMES.find((theme) => theme.id === 'railscasts');
+    const grokBot = THEMES.find((theme) => theme.id === 'grok-bot');
+    expect(contrastRatio(railscasts!.tokens.danger, railscasts!.tokens.bg)).toBeGreaterThanOrEqual(5.5);
+    expect(contrastRatio(railscasts!.tokens.danger, railscasts!.tokens.surface)).toBeGreaterThanOrEqual(5.5);
+    expect(contrastRatio(railscasts!.tokens.danger, railscasts!.tokens.surface2)).toBeGreaterThanOrEqual(5.5);
+    expect(contrastRatio(railscasts!.tokens.textSecondary, railscasts!.tokens.hover)).toBeGreaterThanOrEqual(4.5);
+    expect(contrastRatio(grokBot!.tokens.success, grokBot!.tokens.bg)).toBeGreaterThanOrEqual(4.5);
+    expect(contrastRatio(grokBot!.tokens.success, grokBot!.tokens.surface)).toBeGreaterThanOrEqual(4.5);
   });
 });
 

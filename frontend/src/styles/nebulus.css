@@ -377,7 +377,7 @@
   --n-text-secondary: #D4CFC8;
   --n-muted: #C4A46A;
   --n-border: #5A647E;
-  --n-hover: #5A647E;
+  --n-hover: #404656;
   --n-accent: #CC7833;
   --n-accent-hover: #D4894A;
   --n-accent-fg: #1A1A1A;
@@ -385,7 +385,7 @@
   --n-accent-ghost: rgb(204 120 51 / 8%);
   --n-success: #A5C261;
   --n-warning: #FFC66D;
-  --n-danger: #DA4939;
+  --n-danger: #FF9A8C;
   --n-code-bg: #232323;
   --n-code-text: #E6E1DC;
   --n-scrollbar: #5A647E;
@@ -399,7 +399,7 @@
   --n-gray-300: #D4CFC8;
   --n-gray-400: #C4A46A;
   --n-gray-500: #C4A46A;
-  --n-gray-600: #5A647E;
+  --n-gray-600: #404656;
   --n-gray-700: #3A3A3A;
   --n-gray-800: #323232;
   --n-gray-900: #2B2B2B;
@@ -415,7 +415,7 @@
   --n-cyan-400: #7AABCB;
   --n-cyan-700: #3A3A3A;
   --n-green-400: #A5C261;
-  --n-red-400: #DA4939;
+  --n-red-400: #FF9A8C;
   --n-yellow-400: #FFC66D;
   --n-yellow-500: #FFC66D;
   --n-amber-400: #FFC66D;
@@ -435,7 +435,7 @@
   --n-accent-fg: #121212;
   --n-accent-weak: rgb(47 128 237 / 14%);
   --n-accent-ghost: rgb(47 128 237 / 8%);
-  --n-success: #0D9A57;
+  --n-success: #0EAA60;
   --n-warning: #E0B040;
   --n-danger: #F08080;
   --n-code-bg: #0E0E0E;
@@ -466,7 +466,7 @@
   --n-cyan-300: #4C97F0;
   --n-cyan-400: #4C97F0;
   --n-cyan-700: #2A2A2A;
-  --n-green-400: #0D9A57;
+  --n-green-400: #0EAA60;
   --n-red-400: #F08080;
   --n-yellow-400: #E0B040;
   --n-yellow-500: #E0B040;
@@ -580,45 +580,16 @@ html[data-theme="railscasts"] .text-cyan-300 {
   color: #7AABCB;
 }
 
-html[data-theme="railscasts"] .hljs-comment,
-html[data-theme="railscasts"] .hljs-quote {
-  color: #BC9458;
-  font-style: italic;
-}
-
-html[data-theme="railscasts"] .hljs-keyword,
-html[data-theme="railscasts"] .hljs-selector-tag,
-html[data-theme="railscasts"] .hljs-built_in {
-  color: #CC7833;
-}
-
-html[data-theme="railscasts"] .hljs-string,
-html[data-theme="railscasts"] .hljs-attr,
-html[data-theme="railscasts"] .hljs-addition {
-  color: #A5C261;
-}
-
-html[data-theme="railscasts"] .hljs-number,
-html[data-theme="railscasts"] .hljs-literal,
-html[data-theme="railscasts"] .hljs-symbol,
-html[data-theme="railscasts"] .hljs-bullet {
-  color: #6D9CBE;
-}
-
-html[data-theme="railscasts"] .hljs-title,
-html[data-theme="railscasts"] .hljs-section,
-html[data-theme="railscasts"] .hljs-function,
-html[data-theme="railscasts"] .hljs-title.function_ {
-  color: #FFC66D;
-}
-
-html[data-theme="railscasts"] .hljs-deletion,
-html[data-theme="railscasts"] .hljs-meta {
-  color: #DA4939;
-}
-
 html[data-theme="railscasts"] ::selection {
   background: #5A647E;
+  color: #E6E1DC;
+}
+
+html[data-theme="railscasts"] :is(input, select, textarea):not(:focus) {
+  border-color: #8A8A8A;
+}
+
+html[data-theme="railscasts"] .bg-blue-500\/15.text-blue-300 {
   color: #E6E1DC;
 }
 
@@ -648,7 +619,14 @@ html[data-theme="grok-bot"] .bg-cyan-700.rounded-2xl {
 html[data-theme="grok-bot"] .bg-gray-700.rounded-xl {
   background-color: #1F1F1F;
   border-radius: 9999px;
-  box-shadow: none;
+}
+
+html[data-theme="grok-bot"] :is(input, select, textarea):not(:focus) {
+  border-color: #777777;
+}
+
+html[data-theme="grok-bot"] .bg-blue-500\/15.text-blue-300 {
+  color: #EDEDED;
 }
 
 html[data-theme="grok-bot"] button[aria-label="Send message"]:not(:disabled) {
