@@ -120,7 +120,7 @@ On Settings you can:
   administrator)
 - Update your sign-in credentials
 - Choose an **Appearance** theme: Gantry Dark, Light, Cyberpunk, Dracula,
-  Nord, Monokai, or Solarized Dark
+  Nord, Monokai, Solarized Dark, Railscasts, or Grok Bot
 - Turn chat display options on or off: always show timestamps, show usage
   counts, and show generation speed
 - See the **Active Model** name

@@ -18,6 +18,8 @@ ThemeId = Literal[
     "nord",
     "monokai",
     "solarized-dark",
+    "railscasts",
+    "grok-bot",
 ]
 
 

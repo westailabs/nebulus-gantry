@@ -52,6 +52,8 @@ describe('Settings theme picker', () => {
       'Nord',
       'Monokai',
       'Solarized Dark',
+      'Railscasts',
+      'Grok Bot',
     ]) {
       expect(screen.getByRole('button', { name: label })).toBeInTheDocument();
       expect(screen.getByTestId(`theme-swatch-${label}`)).toBeInTheDocument();
@@ -74,5 +76,16 @@ describe('Settings theme picker', () => {
     renderSettings();
     const selected = await screen.findByRole('button', { name: 'Dracula' });
     expect(selected).toHaveAttribute('aria-pressed', 'true');
+  });
+
+  it('selects Grok Bot from the picker and stores it', async () => {
+    const user = userEvent.setup();
+    renderSettings();
+    await user.click(await screen.findByRole('button', { name: 'Grok Bot' }));
+    expect(document.documentElement.dataset.theme).toBe('grok-bot');
+    expect(localStorage.getItem(THEME_STORAGE_KEY)).toBe('grok-bot');
+    await waitFor(() => {
+      expect(preferencesApi.update).toHaveBeenCalledWith({ theme: 'grok-bot' });
+    });
   });
 });

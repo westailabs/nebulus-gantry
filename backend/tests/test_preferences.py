@@ -269,6 +269,17 @@ class TestPreferenceRoutes:
         assert saved.json()["default_persona_id"] == persona.id
         assert user.id is not None
 
+    def test_patch_accepts_railscasts_and_grok_bot_themes(self, client, db):
+        _, token = _make_user(db)
+        for theme in ("railscasts", "grok-bot"):
+            saved = client.patch(
+                "/api/preferences",
+                json={"theme": theme},
+                cookies={"session_token": token},
+            )
+            assert saved.status_code == 200
+            assert saved.json()["theme"] == theme
+
     def test_patch_rejects_unknown_theme(self, client, db):
         _, token = _make_user(db)
         response = client.patch(

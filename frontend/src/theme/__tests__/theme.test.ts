@@ -9,7 +9,7 @@ import {
 import { contrastRatio } from '../contrast';
 
 describe('theme presets', () => {
-  it('exposes the seven named presets with Gantry Dark first', () => {
+  it('exposes the named presets with Gantry Dark first', () => {
     expect(THEMES.map((theme) => theme.id)).toEqual([
       'gantry-dark',
       'light',
@@ -18,6 +18,8 @@ describe('theme presets', () => {
       'nord',
       'monokai',
       'solarized-dark',
+      'railscasts',
+      'grok-bot',
     ]);
     expect(THEMES.map((theme) => theme.label)).toEqual([
       'Gantry Dark',
@@ -27,7 +29,37 @@ describe('theme presets', () => {
       'Nord',
       'Monokai',
       'Solarized Dark',
+      'Railscasts',
+      'Grok Bot',
     ]);
+  });
+
+  it('maps Railscasts and Grok Bot onto the shared token set', () => {
+    const railscasts = THEMES.find((theme) => theme.id === 'railscasts');
+    const grokBot = THEMES.find((theme) => theme.id === 'grok-bot');
+    expect(railscasts?.tokens).toMatchObject({
+      bg: '#2B2B2B',
+      surface: '#323232',
+      surface2: '#3A3A3A',
+      border: '#5A647E',
+      text: '#E6E1DC',
+      accent: '#CC7833',
+      success: '#A5C261',
+      warning: '#FFC66D',
+      danger: '#DA4939',
+      userBubble: '#3A3A3A',
+    });
+    expect(grokBot?.tokens).toMatchObject({
+      bg: '#121212',
+      surface: '#212121',
+      border: '#2A2A2A',
+      text: '#EDEDED',
+      muted: '#9A9A9A',
+      accent: '#2F80ED',
+      success: '#0D9A57',
+      userBubble: '#2A2A2A',
+      userBubbleFg: '#EDEDED',
+    });
   });
 
   it('defines each theme as a complete token object', () => {
@@ -95,5 +127,19 @@ describe('theme persistence and application', () => {
     applyTheme('light');
     expect(document.documentElement.dataset.theme).toBe('light');
     expect(document.documentElement.classList.contains('dark')).toBe(false);
+  });
+
+  it('applies and persists Railscasts and Grok Bot', () => {
+    applyTheme('railscasts');
+    expect(document.documentElement.dataset.theme).toBe('railscasts');
+    expect(localStorage.getItem(THEME_STORAGE_KEY)).toBe('railscasts');
+    expect(document.documentElement.style.getPropertyValue('--n-bg')).toBe('#2B2B2B');
+    expect(document.documentElement.style.getPropertyValue('--n-accent')).toBe('#CC7833');
+
+    applyTheme('grok-bot');
+    expect(document.documentElement.dataset.theme).toBe('grok-bot');
+    expect(localStorage.getItem(THEME_STORAGE_KEY)).toBe('grok-bot');
+    expect(document.documentElement.style.getPropertyValue('--n-bg')).toBe('#121212');
+    expect(document.documentElement.style.getPropertyValue('--n-user-bubble')).toBe('#2A2A2A');
   });
 });
