@@ -50,8 +50,11 @@ there until that smoke test passes.
       password fields. The approval view shows `+` lines raw and masks `-`
       and context lines, including multiline PEM blocks. Stored records keep
       masked copies plus the content hash. The raw patch lives only in
-      `plan.diff`, written without following symlinks. A startup and periodic
-      sweep removes expired or orphaned plan files.
+      `plan.diff`, written without following symlinks. The owner deletes the
+      plan on success, reject, or failure. A startup and periodic sweep is
+      only a crash backstop: it is age-based (`max(2 * TTL, TTL + 10 minutes)`),
+      skips tasks that hold `applying.lock`, never touches
+      `.apply-patches`, and never follows symlinks.
       Secret-like filenames are not copied into the workspace. Binary and
       non-UTF-8 files are skipped in the snapshot and refused at apply. A
       text file turned into a binary or symlink is refused

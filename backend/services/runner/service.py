@@ -39,6 +39,7 @@ from backend.services.runner.diffs import (
 from backend.services.runner.errors import ApplyError, RemoteServiceError, RunnerError, TaskNotFound
 from backend.services.runner.plan_patch import (
     delete_plan_diff,
+    hold_apply_lock,
     load_checked_plan_diff,
     raw_diff_sha256,
     write_plan_diff,
@@ -243,19 +244,20 @@ class RunnerService:
         try:
             from backend.services.runner.plan_patch import plan_diff_path
 
-            if not plan_diff_path(task_id).is_file():
-                prior = already_applied_result(
-                    preview.preview_id, str(payload.get("worktree_path") or "")
+            with hold_apply_lock(task_id):
+                if not plan_diff_path(task_id).is_file():
+                    prior = already_applied_result(
+                        preview.preview_id, str(payload.get("worktree_path") or "")
+                    )
+                    if prior is not None:
+                        return prior
+                raw = load_checked_plan_diff(task_id, expected)
+                return apply_diff(
+                    preview.preview_id,
+                    raw,
+                    payload["worktree_path"],
+                    pending_id=pending_id,
                 )
-                if prior is not None:
-                    return prior
-            raw = load_checked_plan_diff(task_id, expected)
-            return apply_diff(
-                preview.preview_id,
-                raw,
-                payload["worktree_path"],
-                pending_id=pending_id,
-            )
         finally:
             delete_plan_diff(task_id)
 

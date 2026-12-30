@@ -3,14 +3,13 @@ from __future__ import annotations
 
 import os
 import stat
-from datetime import timedelta
 from pathlib import Path
 
 os.environ.setdefault("DATABASE_URL", "sqlite:///:memory:")
 
 import pytest  # noqa: E402
 
-from backend.services.preview_store import reset_preview_store, utcnow  # noqa: E402
+from backend.services.preview_store import reset_preview_store  # noqa: E402
 from backend.services.redact import (  # noqa: E402
     high_confidence_secret,
     weak_secret_warning,
@@ -223,23 +222,32 @@ def test_plan_diff_preserves_crlf_and_hash(plan_env):
 
 
 def test_sweep_removes_expired_plan_and_orphan_temp_patch(plan_env, monkeypatch):
-    from backend.services.runner.plan_patch import sweep_plan_root
+    import time
+
+    from backend.services.runner.plan_patch import (
+        apply_patch_dir,
+        sweep_age_seconds,
+        sweep_plan_root,
+    )
 
     get_or_create_worktree("task-sweep")
     raw = make_file_diff("notes.txt", None, "x\n")
     svc = _service_with_diff(monkeypatch, raw)
     task = _align_task(svc, "task-sweep")
-    _, preview = svc.run_plan(task.id, actor_id=1, actor_role="admin")
-    stored = svc.previews.get(preview.preview_id)
-    stored.expires_at = utcnow() - timedelta(seconds=1)
-    orphan = plan_root() / "orphan-apply.patch"
-    plan_root().mkdir(parents=True, exist_ok=True)
+    svc.run_plan(task.id, actor_id=1, actor_role="admin")
+    plan = plan_diff_path(task.id)
+    stamp = time.time() - (sweep_age_seconds() + 30)
+    os.utime(plan, (stamp, stamp), follow_symlinks=False)
+    os.utime(plan.parent, (stamp, stamp), follow_symlinks=False)
+    patch_dir = apply_patch_dir()
+    patch_dir.mkdir(parents=True, exist_ok=True)
+    orphan = patch_dir / "orphan-apply.patch"
     orphan.write_text(raw, encoding="utf-8")
-    leftover = plan_diff_path(task.id).parent / "raw-temp.patch"
+    leftover = plan.parent / ".plan.deadbeef.tmp"
     leftover.write_text(raw, encoding="utf-8")
     sweep_plan_root(svc)
-    assert not plan_diff_path(task.id).exists()
-    assert not orphan.exists()
+    assert not plan.exists()
+    assert orphan.exists()
     assert not leftover.exists()
 
 

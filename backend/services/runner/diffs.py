@@ -331,6 +331,7 @@ def refuse_added_secrets(diff: str) -> None:
 _PEM_BEGIN = re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")
 _PEM_END = re.compile(r"-----END [A-Z0-9 ]*PRIVATE KEY-----")
 _PEM_BODY_LINE = re.compile(r"^[A-Za-z0-9+/=]{16,}$")
+_B64_RUN_LINE = re.compile(r"^[A-Za-z0-9+/=]{40,}$")
 
 
 def _mask_line(line: str) -> str:
@@ -419,52 +420,144 @@ def removed_secret_notices(diff: str) -> list[str]:
     return notices
 
 
-def _mask_approval_line(raw: str, in_pem: bool) -> tuple[str, bool]:
-    prefix = raw[0] if raw[:1] in "- " else ""
-    body = raw[1:] if prefix else raw
-    if _PEM_BEGIN.search(body):
-        in_pem = True
-    if in_pem:
-        masked = prefix + "[PRIVATE_KEY_REDACTED]"
-        if _PEM_END.search(body):
-            in_pem = False
-        return masked, in_pem
-    return _mask_line(raw), in_pem
+def _hunk_body(raw: str) -> str:
+    return raw[1:] if raw[:1] in "+- " else raw
 
 
-def approval_diff_view(diff: str) -> str:
-    """Show ``+`` lines raw. Mask ``-`` and context lines, including PEM blocks."""
+def _parse_diff_lines(diff: str) -> list[tuple[str, str, str]]:
+    parsed: list[tuple[str, str, str]] = []
     old_left = new_left = 0
-    in_pem = False
-    out: list[str] = []
     for line in diff.splitlines(keepends=True):
         raw = line[:-1] if line.endswith("\n") else line
         ending = "\n" if line.endswith("\n") else ""
         if old_left > 0 or new_left > 0:
-            if raw.startswith("+"):
+            kind = _hunk_line_kind(raw)
+            if kind == "+":
                 new_left -= 1
-                out.append(line)
-            elif raw.startswith("-"):
+            elif kind == "-":
                 old_left -= 1
-                masked, in_pem = _mask_approval_line(raw, in_pem)
-                out.append(masked + ending)
-            elif raw.startswith(" ") or raw == "":
+            elif kind == " ":
                 old_left -= 1
                 new_left -= 1
-                masked, in_pem = _mask_approval_line(raw, in_pem)
-                out.append(masked + ending)
-            else:
-                out.append(line)
+            parsed.append((kind, raw, ending))
             continue
         hunk = _HUNK.match(raw)
         if hunk:
             old_left = int(hunk.group("old") if hunk.group("old") is not None else 1)
             new_left = int(hunk.group("new") if hunk.group("new") is not None else 1)
-            in_pem = False
-        out.append(line)
+            parsed.append(("hunk", raw, ending))
+            continue
+        found = _safe_header_path(raw)
+        if found is not None:
+            parsed.append(("file", found, raw + ending))
+            continue
+        parsed.append(("meta", raw, ending))
+    return parsed
+
+
+def _hunk_line_kind(raw: str) -> str:
+    if raw.startswith("+"):
+        return "+"
+    if raw.startswith("-"):
+        return "-"
+    if raw.startswith(" ") or raw == "":
+        return " "
+    return "other"
+
+
+def _mark_secret_lines(
+    parsed: list[tuple[str, str, str]], maskable: set[str]
+) -> set[int]:
+    in_pem: dict[str, bool] = {}
+    run: dict[str, list[int]] = {}
+    force: set[int] = set()
+    file_id = ""
+
+    def _flush(fid: str) -> None:
+        indexes = run.get(fid) or []
+        if len(indexes) >= 3:
+            force.update(indexes)
+        run[fid] = []
+
+    for index, (kind, raw, _ending) in enumerate(parsed):
+        if kind == "file":
+            _flush(file_id)
+            file_id = raw
+            in_pem.setdefault(file_id, False)
+            continue
+        if kind not in {"+", "-", " "}:
+            continue
+        body = _hunk_body(raw)
+        if _PEM_BEGIN.search(body):
+            in_pem[file_id] = True
+        _note_maskable(index, kind, body, file_id, maskable, in_pem, run, force, _flush)
+        if _PEM_END.search(body):
+            in_pem[file_id] = False
+    for fid in list(run):
+        _flush(fid)
+    return force
+
+
+def _note_maskable(
+    index: int,
+    kind: str,
+    body: str,
+    file_id: str,
+    maskable: set[str],
+    in_pem: dict[str, bool],
+    run: dict[str, list[int]],
+    force: set[int],
+    flush,
+) -> None:
+    if kind not in maskable:
+        return
+    if in_pem.get(file_id):
+        force.add(index)
+        run[file_id] = []
+        return
+    if _B64_RUN_LINE.match(body):
+        run.setdefault(file_id, []).append(index)
+        return
+    flush(file_id)
+
+
+def _emit_masked_diff(
+    parsed: list[tuple[str, str, str]], force: set[int], *, mask_plus: bool
+) -> str:
+    out: list[str] = []
+    for index, (kind, raw, ending) in enumerate(parsed):
+        if kind == "file":
+            out.append(ending)
+            continue
+        if index in force:
+            prefix = raw[0] if raw[:1] in "+- " else ""
+            out.append(prefix + "[PRIVATE_KEY_REDACTED]" + ending)
+            continue
+        if kind in {"-", " "} or (mask_plus and kind == "+"):
+            out.append(_mask_line(raw) + ending)
+            continue
+        if mask_plus and kind in {"meta", "hunk", "other"}:
+            out.append(redact_explicit_secrets(raw) + ending)
+            continue
+        out.append(raw + ending)
     return "".join(out)
+
+
+def _mask_diff(diff: str, *, mask_plus: bool) -> str:
+    """Mask secrets across hunks. PEM state is tracked per file."""
+    parsed = _parse_diff_lines(diff)
+    maskable = {"-", " "}
+    if mask_plus:
+        maskable.add("+")
+    force = _mark_secret_lines(parsed, maskable)
+    return _emit_masked_diff(parsed, force, mask_plus=mask_plus)
+
+
+def approval_diff_view(diff: str) -> str:
+    """Show ``+`` lines raw. Mask ``-`` and context lines, including PEM blocks."""
+    return _mask_diff(diff, mask_plus=False)
 
 
 def mask_diff_record(diff: str) -> str:
     """Mask explicit secrets in every stored or logged copy of a diff."""
-    return redact_explicit_secrets(diff)
+    return _mask_diff(diff, mask_plus=True)

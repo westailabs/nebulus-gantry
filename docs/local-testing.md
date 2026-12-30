@@ -174,8 +174,18 @@ lives only in `plan.diff` (mode `0600`) inside a `0700` task directory
 under `GANTRY_PLAN_ROOT`. Writes use a temp file and rename so a planted
 symlink is not followed. Reads and writes keep CRLF bytes. Apply checks
 that hash, writes the raw patch byte-identical, and deletes `plan.diff`
-after apply, reject, expiry, or failure. A startup sweep and a periodic
-timer also remove expired `plan.diff` files and orphaned temp patches.
+after apply, reject, expiry, or failure. The owner deletes its own plan.
+A startup sweep and a periodic timer are only a crash backstop. The sweep
+never reads the in-memory preview store. It deletes an unlocked task
+directory only when `plan.diff` (or the directory) is older than
+`max(2 * preview TTL, preview TTL + 10 minutes)`. While apply runs it
+holds an exclusive `fcntl.flock` on `applying.lock` in the task directory,
+and the sweep skips any locked task whatever its age. Apply patches are
+written under `GANTRY_PLAN_ROOT/.apply-patches`, which the sweep never
+touches, and are removed in a `finally` block after each apply. Failed
+`.plan.*.tmp` writes are removed the same way. The sweep `lstat`s every
+entry, skips symlinked task directories and files, and never deletes
+outside the plan root.
 Path errors name only the header type and line, and line errors do not
 include the secret. Binary and non-UTF-8 files stay out of the snapshot
 and diff, are listed as skipped, and apply refuses any change to them. A plan

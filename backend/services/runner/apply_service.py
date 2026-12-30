@@ -457,6 +457,36 @@ def _rollback_apply(worktree: Path, patch_file: Path) -> None:
     _git_apply(worktree, patch_file, "--reverse")
 
 
+def _snapshot_paths(worktree: Path, paths: list[str]) -> dict[str, bytes | None]:
+    snap: dict[str, bytes | None] = {}
+    for rel in paths:
+        target = worktree / rel
+        if target.is_file() and not target.is_symlink():
+            snap[rel] = target.read_bytes()
+        else:
+            snap[rel] = None
+    return snap
+
+
+def _restore_snapshot(worktree: Path, snap: dict[str, bytes | None]) -> None:
+    for rel, data in snap.items():
+        target = worktree / rel
+        if data is None:
+            if target.exists() or target.is_symlink():
+                target.unlink()
+            continue
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(data)
+
+
+def _restore_worktree(
+    worktree: Path, patch_file: Path, snap: dict[str, bytes | None]
+) -> None:
+    """Undo a partial apply so the worktree has no leftover changes."""
+    _rollback_apply(worktree, patch_file)
+    _restore_snapshot(worktree, snap)
+
+
 def _refuse_binary_targets(worktree: Path, paths: list[str]) -> None:
     for rel in paths:
         target = worktree / rel
@@ -502,11 +532,14 @@ def apply_diff(
             if result.diff_sha256 != digest:
                 raise ApplyError("Preview was already applied with a different diff")
             return result
-        from backend.services.runner.plan_patch import plan_root
+        from backend.services.runner.plan_patch import apply_patch_dir
 
-        root = plan_root()
-        root.mkdir(mode=0o700, parents=True, exist_ok=True)
-        fd, raw_name = tempfile.mkstemp(prefix="apply-", suffix=".patch", dir=str(root))
+        patch_dir = apply_patch_dir()
+        patch_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        os.chmod(patch_dir, 0o700)
+        fd, raw_name = tempfile.mkstemp(
+            prefix="apply-", suffix=".patch", dir=str(patch_dir)
+        )
         try:
             os.write(fd, diff.encode("utf-8"))
         finally:
@@ -515,6 +548,7 @@ def apply_diff(
         patch_file = Path(raw_name)
         intent = _intent_path(worktree, preview_id)
         base_sha = _base_sha(worktree)
+        snap = _snapshot_paths(worktree, paths)
         try:
             check = _git_apply(worktree, patch_file, "--check")
             if check.returncode != 0:
@@ -524,6 +558,7 @@ def apply_diff(
                 )
             applied = _git_apply(worktree, patch_file)
             if applied.returncode != 0:
+                _restore_worktree(worktree, patch_file, snap)
                 raise ApplyError(
                     "git apply failed: "
                     + redact_explicit_secrets(applied.stderr.strip()[:500])
@@ -536,7 +571,7 @@ def apply_diff(
                         "Post-apply verification failed: worktree does not match the previewed diff"
                     )
             except ApplyError:
-                _rollback_apply(worktree, patch_file)
+                _restore_worktree(worktree, patch_file, snap)
                 raise
             now = datetime.now(timezone.utc).isoformat()
             post_hash = _tree_hash(worktree, paths)
@@ -560,7 +595,7 @@ def apply_diff(
             try:
                 commit_sha = _commit_apply(worktree, preview_id)
             except Exception:
-                _rollback_apply(worktree, patch_file)
+                _restore_worktree(worktree, patch_file, snap)
                 subprocess.run(
                     ["git", "reset", "--hard", "HEAD"],
                     cwd=worktree,
@@ -577,6 +612,7 @@ def apply_diff(
                     timeout=_GIT_TIMEOUT,
                     check=False,
                 )
+                _restore_snapshot(worktree, snap)
                 intent.unlink(missing_ok=True)
                 raise
             marker.parent.mkdir(parents=True, exist_ok=True)

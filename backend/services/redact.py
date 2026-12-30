@@ -89,8 +89,14 @@ _WEAK_JSON = re.compile(
 )
 _WEAK_UNQUOTED = re.compile(
     r"""(?i)\b([A-Za-z0-9_.-]*(?:password|passwd|pwd|secret|token|api[_-]?key))"""
-    r"""\s*=\s*([^\s'"$][^\s]*)"""
+    r"""\s*(?<![=!<>])=(?!=)\s*([^\s'"$][^\s]*)"""
 )
+_WEAK_YAML = re.compile(
+    r"""(?i)\b([A-Za-z0-9_.-]*(?:password|passwd|pwd|secret|token|api[_-]?key))"""
+    r"""\s*:\s*([^\s'"$#][^\s#]*)"""
+)
+_NON_SECRET_LITERALS = frozenset({"none", "null", "nil", "true", "false", "undefined"})
+_IDENT_REF = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _WEAK_BEARER = re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=\-]{8,}")
 _WEAK_URL = re.compile(r"(?i)[a-z][a-z0-9+.-]*://[^/\s:@]+:[^/\s@]+@")
 _UNQUOTED_SKIP = re.compile(r"[(\[]|request\.|os\.|getenv|environ")
@@ -156,6 +162,11 @@ def high_confidence_secret(text: str) -> bool:
 def _unquoted_literal(value: str) -> bool:
     if not value or value.startswith("$") or _UNQUOTED_SKIP.search(value):
         return False
+    lowered = value.lower().rstrip(";,")
+    if lowered in _NON_SECRET_LITERALS:
+        return False
+    if _IDENT_REF.match(value.rstrip(";,")) and not any(ch.isdigit() for ch in value):
+        return False
     return True
 
 
@@ -167,6 +178,9 @@ def weak_secret_warning(text: str) -> bool:
         return True
     unquoted = _WEAK_UNQUOTED.search(text)
     if unquoted and _unquoted_literal(unquoted.group(2)):
+        return True
+    yaml_value = _WEAK_YAML.search(text)
+    if yaml_value and _unquoted_literal(yaml_value.group(2)):
         return True
     if _WEAK_BEARER.search(text) or _WEAK_URL.search(text):
         return True

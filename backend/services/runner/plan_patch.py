@@ -2,24 +2,33 @@
 
 The raw unified diff lives only in ``plan.diff`` (mode 0600) inside a 0700
 task directory. Stored previews, logs, and apply records keep masked copies.
+The owner deletes its own plan on success, reject, or failure. The sweep is
+only a crash backstop and is purely age-based.
 """
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import logging
 import os
 import secrets
-import shutil
+import stat
 import threading
+import time
+from contextlib import contextmanager
 from pathlib import Path
+from typing import Iterator
 
 from backend.config import DATA_DIR
+from backend.services.preview_store import get_preview_ttl_seconds
 from backend.services.runner.errors import ApplyError, RunnerError
 from backend.services.runner.worktree import validate_task_id
 
 logger = logging.getLogger(__name__)
 
 SWEEP_INTERVAL_SECONDS = 60
+APPLY_PATCH_DIRNAME = ".apply-patches"
+LOCK_NAME = "applying.lock"
 _SWEEP_STOP = threading.Event()
 _SWEEP_THREAD: threading.Thread | None = None
 
@@ -29,6 +38,15 @@ def plan_root() -> Path:
     if raw:
         return Path(raw)
     return Path(DATA_DIR) / "runner-plans"
+
+
+def apply_patch_dir() -> Path:
+    return plan_root() / APPLY_PATCH_DIRNAME
+
+
+def sweep_age_seconds() -> int:
+    ttl = get_preview_ttl_seconds()
+    return max(2 * ttl, ttl + 600)
 
 
 def plan_task_dir(task_id: str) -> Path:
@@ -43,32 +61,71 @@ def raw_diff_sha256(diff: str) -> str:
     return hashlib.sha256(diff.encode("utf-8")).hexdigest()
 
 
+def _root_real() -> Path:
+    root = plan_root()
+    _ensure_private_dir(root)
+    return Path(os.path.realpath(root))
+
+
+def _inside_root(path: Path) -> bool:
+    try:
+        real = Path(os.path.realpath(path))
+        real.relative_to(_root_real())
+    except (OSError, ValueError):
+        return False
+    return True
+
+
 def _ensure_private_dir(path: Path) -> None:
     path.mkdir(mode=0o700, parents=True, exist_ok=True)
     os.chmod(path, 0o700)
+
+
+def _lstat(path: Path) -> os.stat_result | None:
+    try:
+        return os.lstat(path)
+    except OSError:
+        return None
 
 
 def write_plan_diff(task_id: str, diff: str) -> Path:
     root = plan_root()
     _ensure_private_dir(root)
     task_dir = plan_task_dir(task_id)
+    existing = _lstat(task_dir)
+    if existing is not None and stat.S_ISLNK(existing.st_mode):
+        raise ApplyError("Plan directory must not be a symlink")
     _ensure_private_dir(task_dir)
+    if not _inside_root(task_dir):
+        raise ApplyError("Plan directory escaped the plan root")
     path = plan_diff_path(task_id)
     tmp = task_dir / f".plan.{secrets.token_hex(8)}.tmp"
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
     fd = os.open(tmp, flags, 0o600)
     try:
         os.write(fd, diff.encode("utf-8"))
-    finally:
+        os.fchmod(fd, 0o600)
         os.close(fd)
-    os.chmod(tmp, 0o600)
-    os.replace(tmp, path)
-    os.chmod(path, 0o600)
-    return path
+        fd = -1
+        os.replace(tmp, path)
+        os.chmod(path, 0o600)
+        return path
+    except Exception:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
 
 def read_plan_diff(task_id: str) -> str:
     path = plan_diff_path(task_id)
+    if not _inside_root(path.parent):
+        raise ApplyError("Raw plan patch is missing")
     flags = os.O_RDONLY | os.O_NOFOLLOW
     try:
         fd = os.open(path, flags)
@@ -81,19 +138,39 @@ def read_plan_diff(task_id: str) -> str:
     return data.decode("utf-8")
 
 
+def _unlink_nofollow(path: Path) -> None:
+    info = _lstat(path)
+    if info is None:
+        return
+    if stat.S_ISLNK(info.st_mode) or stat.S_ISREG(info.st_mode):
+        try:
+            os.unlink(path)
+        except OSError:
+            return
+
+
 def delete_plan_diff(task_id: str | None) -> None:
     if not task_id:
         return
     try:
-        path = plan_diff_path(str(task_id))
+        task_dir = plan_task_dir(str(task_id))
     except RunnerError:
         return
+    info = _lstat(task_dir)
+    if info is None or stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+        return
+    if not _inside_root(task_dir):
+        return
+    _unlink_nofollow(task_dir / "plan.diff")
+    _unlink_nofollow(task_dir / LOCK_NAME)
     try:
-        path.unlink(missing_ok=True)
+        for leftover in os.listdir(task_dir):
+            if leftover.startswith(".plan.") and leftover.endswith(".tmp"):
+                _unlink_nofollow(task_dir / leftover)
     except OSError:
         return
     try:
-        path.parent.rmdir()
+        os.rmdir(task_dir)
     except OSError:
         return
 
@@ -106,59 +183,123 @@ def load_checked_plan_diff(task_id: str, expected_sha256: str) -> str:
     return raw
 
 
-def _unlink_quietly(path: Path) -> None:
+def _task_locked(task_dir: Path) -> bool:
+    lock_path = task_dir / LOCK_NAME
+    info = _lstat(lock_path)
+    if info is None:
+        return False
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
+        return True
     try:
-        if path.is_symlink() or path.is_file():
-            path.unlink(missing_ok=True)
+        fd = os.open(lock_path, os.O_RDONLY | os.O_NOFOLLOW)
     except OSError:
-        return
+        return True
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        os.close(fd)
+        return True
+    try:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        os.close(fd)
+    return False
+
+
+@contextmanager
+def hold_apply_lock(task_id: str) -> Iterator[None]:
+    """Hold an exclusive apply lock for ``task_id`` until the caller finishes."""
+    task_dir = plan_task_dir(task_id)
+    info = _lstat(task_dir)
+    if info is None:
+        _ensure_private_dir(task_dir)
+    elif stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+        raise ApplyError("Plan directory must not be a symlink")
+    if not _inside_root(task_dir):
+        raise ApplyError("Plan directory escaped the plan root")
+    lock_path = task_dir / LOCK_NAME
+    fd = os.open(lock_path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+
+
+def _entry_mtime(path: Path) -> float:
+    info = _lstat(path)
+    if info is None:
+        return 0.0
+    return float(info.st_mtime)
 
 
 def sweep_plan_temps() -> None:
-    """Remove orphaned raw temp patches left after a crash or SIGKILL."""
+    """Remove leftover ``.plan.*.tmp`` files. Apply patches live elsewhere."""
     root = plan_root()
-    if not root.is_dir():
+    if _lstat(root) is None:
         return
-    for entry in list(root.iterdir()):
-        if entry.is_file() and (
-            entry.suffix == ".patch" or entry.name.startswith(".plan.")
-        ):
-            _unlink_quietly(entry)
+    try:
+        names = os.listdir(root)
+    except OSError:
+        return
+    for name in names:
+        if name == APPLY_PATCH_DIRNAME:
             continue
-        if not entry.is_dir():
+        task_dir = root / name
+        info = _lstat(task_dir)
+        if info is None or stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
             continue
-        for leftover in list(entry.iterdir()):
-            if leftover.name == "plan.diff":
-                continue
-            if leftover.suffix == ".patch" or leftover.name.startswith(".plan."):
-                _unlink_quietly(leftover)
+        if not _inside_root(task_dir):
+            continue
+        try:
+            leftovers = os.listdir(task_dir)
+        except OSError:
+            continue
+        for leftover in leftovers:
+            if leftover.startswith(".plan.") and leftover.endswith(".tmp"):
+                _unlink_nofollow(task_dir / leftover)
 
 
 def sweep_plan_root(svc=None) -> None:
-    """Expire previews, delete leftover plan.diff files, and drop temp patches."""
-    from backend.services.runner.service import ACTION_TYPE, get_runner_service
+    """Delete unlocked plan files older than the TTL safety margin.
 
-    service = svc or get_runner_service()
-    live: set[str] = set()
-    for preview in service.previews.list():
-        if preview.action_type != ACTION_TYPE:
-            continue
-        task_id = str(preview.payload.get("task_id") or "")
-        if preview.is_expired():
-            service.discard_expired_plan(preview.preview_id)
-            continue
-        if preview.state in {"created", "approved"} and task_id:
-            live.add(task_id)
+    ``svc`` is ignored. Liveness is never taken from the in-memory preview
+    store, which is per process.
+    """
+    del svc
     sweep_plan_temps()
     root = plan_root()
-    if not root.is_dir():
+    if _lstat(root) is None:
         return
-    for entry in list(root.iterdir()):
-        if not entry.is_dir():
+    cutoff = sweep_age_seconds()
+    now = time.time()
+    try:
+        names = os.listdir(root)
+    except OSError:
+        return
+    for name in names:
+        if name == APPLY_PATCH_DIRNAME:
             continue
-        if entry.name in live:
+        task_dir = root / name
+        info = _lstat(task_dir)
+        if info is None or stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
             continue
-        shutil.rmtree(entry, ignore_errors=True)
+        if not _inside_root(task_dir):
+            continue
+        if _task_locked(task_dir):
+            continue
+        plan = task_dir / "plan.diff"
+        stamp = _entry_mtime(plan) if _lstat(plan) is not None else float(info.st_mtime)
+        if now - stamp < cutoff:
+            continue
+        try:
+            validate_task_id(name)
+        except RunnerError:
+            continue
+        delete_plan_diff(name)
 
 
 def _sweep_loop() -> None:

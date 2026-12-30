@@ -19,6 +19,7 @@ from backend.services.runner.errors import ApplyError, InvalidDiffError, RunnerE
 from backend.services.redact import redact_explicit_secrets
 from backend.services.runner.plan_patch import (
     delete_plan_diff,
+    hold_apply_lock,
     load_checked_plan_diff,
     sweep_plan_temps,
 )
@@ -124,10 +125,11 @@ def apply(body: ApplyRequest) -> dict:
             prior = already_applied_result(body.preview_id, worktree_path)
             if prior is not None:
                 return prior.to_dict()
-        raw = load_checked_plan_diff(task_id, expected)
-        result = apply_diff(
-            body.preview_id, raw, worktree_path, pending_id=body.pending_id
-        )
+        with hold_apply_lock(task_id):
+            raw = load_checked_plan_diff(task_id, expected)
+            result = apply_diff(
+                body.preview_id, raw, worktree_path, pending_id=body.pending_id
+            )
     except (ApplyError, InvalidDiffError) as exc:
         delete_plan_diff(task_id)
         raise HTTPException(

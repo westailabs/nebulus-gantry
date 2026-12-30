@@ -31,7 +31,10 @@ and network tools. Command execution is phase 2.2 and stays off unless
       warn, including unquoted assignments, URL credentials, Bearer tokens,
       and JSON password fields. `-` and context lines never refuse. Stored
       records and the Tasks display keep masked copies. The raw patch lives
-      only in `plan.diff` under `GANTRY_PLAN_ROOT`. Binary and non-UTF-8
+      only in `plan.diff` under `GANTRY_PLAN_ROOT`. The owner deletes that
+      file after apply, reject, or failure. A crash-backstop sweep removes
+      unlocked plans older than `max(2 * TTL, TTL + 10 minutes)` and skips
+      locked tasks and `.apply-patches`. Binary and non-UTF-8
       files are skipped.
 - [x] Tests with a fake model client (no real Ollama in CI)
 - [x] Docs for adapter limits and env vars

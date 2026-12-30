@@ -866,8 +866,11 @@ and other files that can change test or install behavior. Apply reads the raw
 byte-identical. Touched paths stay scanned. High-confidence secrets on `+`
 lines refuse the plan. Weaker matches warn. The approval view shows `+`
 lines raw and masks `-` and context lines, including multiline PEM blocks.
-Stored records keep masked copies. A startup sweep removes expired plan
-files. Binary and non-UTF-8 files are skipped. User
+Stored records keep masked copies. The owner deletes `plan.diff` after
+apply, reject, or failure. A startup sweep is only a crash backstop: it
+deletes unlocked plans older than `max(2 * preview TTL, preview TTL + 10
+minutes)`, skips a task that holds `applying.lock`, and never touches
+`.apply-patches` or follows a symlink. Binary and non-UTF-8 files are skipped. User
 namespaces inside Docker `gantry-runner` are unverified until a Nebulus smoke
 test.
 See `docs/local-testing.md` for adapter env vars and limits.
