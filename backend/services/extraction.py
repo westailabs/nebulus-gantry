@@ -10,7 +10,9 @@ import csv
 import io
 import logging
 import math
+import time
 import zipfile
+from contextvars import ContextVar
 
 from backend.services.vision_service import VisionError, describe_image, vision_settings
 
@@ -29,6 +31,9 @@ MAX_RENDER_PIXELS = 40_000_000
 MAX_PPTX_GROUP_DEPTH = 8
 PDF_RENDER_SCALE = 2
 ZIP_READ_CHUNK = 64 * 1024
+_upload_deadline: ContextVar[float | None] = ContextVar(
+    "upload_deadline", default=None
+)
 
 _PIL_FORMATS = {
     "png": "PNG",
@@ -41,6 +46,25 @@ _PIL_FORMATS = {
 
 class ExtractionError(ValueError):
     """Document text could not be extracted; message is safe to show users."""
+
+
+def begin_upload_deadline(seconds: float):
+    """Start a best-effort processing deadline for the current worker thread."""
+    return _upload_deadline.set(time.monotonic() + max(0.0, float(seconds)))
+
+
+def end_upload_deadline(token) -> None:
+    """Clear the processing deadline started by ``begin_upload_deadline``."""
+    _upload_deadline.reset(token)
+
+
+def check_upload_deadline() -> None:
+    """Stop between pages or vision calls once the upload budget is spent."""
+    deadline = _upload_deadline.get()
+    if deadline is not None and time.monotonic() >= deadline:
+        raise ExtractionError(
+            "Document processing timed out. Try a smaller file."
+        )
 
 
 def extract_document(content: bytes, content_type: str, filename: str = "") -> str:
@@ -312,6 +336,7 @@ def _extract_pdf(content: bytes) -> str:
     page_texts: list[str] = []
     vision_pages: list[int] = []
     for index, page in enumerate(reader.pages):
+        check_upload_deadline()
         text = (page.extract_text() or "").strip()
         page_texts.append(text)
         if len(text) < LOW_TEXT_CHARS:
@@ -326,6 +351,7 @@ def _extract_pdf(content: bytes) -> str:
 
     parts: list[str] = []
     for index, text in enumerate(page_texts):
+        check_upload_deadline()
         if index in vision_pages:
             png_bytes = _render_pdf_page(content, index, reader.pages[index])
             vision_text = _vision_or_raise(png_bytes)
@@ -357,7 +383,9 @@ def _pdf_page_points(pdfium_page, pypdf_page) -> tuple[float, float]:
     size_w, size_h = pdfium_page.get_size()
     width = max(width, float(size_w))
     height = max(height, float(size_h))
-    unit = _pdf_user_unit(pypdf_page)
+    # pdfium ignores UserUnit when rendering, so a value below 1 must not
+    # shrink the pixel estimate. Values above 1 still enlarge it.
+    unit = max(_pdf_user_unit(pypdf_page), 1.0)
     return width * unit, height * unit
 
 
@@ -411,22 +439,25 @@ def _image_to_png(content: bytes, kind: str) -> bytes:
     if image.format not in {"PNG", "JPEG", "WEBP", "GIF"} or image.format != expected:
         raise ExtractionError("Only PNG, JPEG, WEBP, and GIF images are supported.")
     width, height = image.size
-    if width * height > MAX_RENDER_PIXELS:
+    n_frames = int(getattr(image, "n_frames", 1) or 1)
+    if n_frames < 1:
+        n_frames = 1
+    # n_frames can be understated, so the budget uses the reported count and
+    # decoding still keeps only the first frame.
+    if width * height > MAX_RENDER_PIXELS or n_frames * width * height > MAX_RENDER_PIXELS:
         raise ExtractionError("This image is too large to read safely.")
     try:
-        image.load()
+        image.seek(0)
+        frame = image.convert("RGB")
     except Image.DecompressionBombError as exc:
         raise ExtractionError("This image is too large to read safely.") from exc
-    if kind == "gif":
-        image.seek(0)
-    if image.mode != "RGB":
-        image = image.convert("RGB")
     buf = io.BytesIO()
-    image.save(buf, format="PNG")
+    frame.save(buf, format="PNG")
     return buf.getvalue()
 
 
 def _vision_or_raise(png_bytes: bytes) -> str:
+    check_upload_deadline()
     try:
         text = describe_image(png_bytes)
     except VisionError as exc:

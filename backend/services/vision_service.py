@@ -51,6 +51,8 @@ def _allowed_vision_host(hostname: str) -> bool:
         address = ipaddress.ip_address(host)
     except ValueError:
         return False
+    if address.is_unspecified or address.is_link_local:
+        return False
     return bool(address.is_loopback or address.is_private)
 
 
