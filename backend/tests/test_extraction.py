@@ -108,6 +108,64 @@ def _xlsx_with_formulas() -> bytes:
     return out.getvalue()
 
 
+def _replace_sheet_xml(data: bytes, xml: str) -> bytes:
+    out = io.BytesIO()
+    with zipfile.ZipFile(io.BytesIO(data)) as source, zipfile.ZipFile(out, "w") as dest:
+        for item in source.infolist():
+            payload = source.read(item.filename)
+            if item.filename == "xl/worksheets/sheet1.xml":
+                payload = xml.encode()
+            dest.writestr(item, payload)
+    return out.getvalue()
+
+
+def _xlsx_sparse() -> bytes:
+    """Blank cells, a table starting at column C, shared formulas, and a data table."""
+    from openpyxl.styles import Font
+
+    wb = Workbook()
+    sheet = wb.active
+    sheet.title = "Sparse"
+    sheet["A1"].font = Font(bold=True)
+    sheet["C1"] = "Total"
+    sheet["E1"] = "=C1*2"
+    sheet["B3"] = "=A3+1"
+    sheet["B4"] = "=A4+1"
+    sheet["D6"] = "=1+1"
+    sheet["D8"] = "=C8*2"
+    sheet["D9"] = "=C9*2"
+    buf = io.BytesIO()
+    wb.save(buf)
+    xml = zipfile.ZipFile(io.BytesIO(buf.getvalue())).read("xl/worksheets/sheet1.xml").decode()
+    replacements = {
+        '<c r="B3"><f>A3+1</f><v /></c>':
+            '<c r="B3"><f t="shared" ref="B3:B4" si="0">A3+1</f></c>',
+        '<c r="B3"><f>A3+1</f><v></v></c>':
+            '<c r="B3"><f t="shared" ref="B3:B4" si="0">A3+1</f></c>',
+        '<c r="B4"><f>A4+1</f><v /></c>':
+            '<c r="B4"><f t="shared" si="0"/></c>',
+        '<c r="B4"><f>A4+1</f><v></v></c>':
+            '<c r="B4"><f t="shared" si="0"/></c>',
+        '<c r="D6"><f>1+1</f><v /></c>':
+            '<c r="D6"><f t="dataTable" ref="D6:D7" dt2D="1" dtr="1" r1="A1" r2="B1"/></c>',
+        '<c r="D6"><f>1+1</f><v></v></c>':
+            '<c r="D6"><f t="dataTable" ref="D6:D7" dt2D="1" dtr="1" r1="A1" r2="B1"/></c>',
+        '<c r="D8"><f>C8*2</f><v /></c>':
+            '<c r="D8"><f t="shared" si="1"/></c>',
+        '<c r="D8"><f>C8*2</f><v></v></c>':
+            '<c r="D8"><f t="shared" si="1"/></c>',
+        '<c r="D9"><f>C9*2</f><v /></c>':
+            '<c r="D9"><f t="shared" ref="D9:D9" si="1">C9*2</f></c>',
+        '<c r="D9"><f>C9*2</f><v></v></c>':
+            '<c r="D9"><f t="shared" ref="D9:D9" si="1">C9*2</f></c>',
+    }
+    for old, new in replacements.items():
+        xml = xml.replace(old, new)
+    xml = xml.replace("<f>C1*2</f><v />", "<f>C1*2</f>")
+    xml = xml.replace("<f>C1*2</f><v></v>", "<f>C1*2</f>")
+    return _replace_sheet_xml(buf.getvalue(), xml)
+
+
 def _pptx_bytes() -> bytes:
     prs = Presentation()
     layout = prs.slide_layouts[1]
@@ -177,6 +235,7 @@ class TestExtractTextDocuments:
         def tracking_load(*args, **kwargs):
             flags.append(kwargs.get("data_only"))
             assert kwargs.get("read_only") is True
+            assert kwargs.get("keep_links") is False
             book = real_load(*args, **kwargs)
             original = book.close
 
@@ -192,16 +251,44 @@ class TestExtractTextDocuments:
 
         def boom():
             calls["n"] += 1
-            if calls["n"] > 1:
+            # Allow the initial check and the check before the formula load.
+            if calls["n"] > 2:
                 raise ExtractionError("timed out")
 
         monkeypatch.setattr(
             "backend.services.extraction.check_upload_deadline", boom
         )
         with pytest.raises(ExtractionError, match="timed out"):
-            extract_document(_xlsx_bytes(), "xlsx")
+            extract_document(_xlsx_with_formulas(), "xlsx")
         assert flags == [True, False]
         assert closed == [False, True]
+
+    def test_xlsx_without_formulas_does_not_load_formula_workbook(self, monkeypatch):
+        from openpyxl import load_workbook as real_load
+
+        flags = []
+
+        def tracking_load(*args, **kwargs):
+            flags.append(kwargs.get("data_only"))
+            assert kwargs.get("keep_links") is False
+            return real_load(*args, **kwargs)
+
+        monkeypatch.setattr("openpyxl.load_workbook", tracking_load)
+        text = extract_document(_xlsx_bytes(), "xlsx")
+        assert "West" in text
+        assert flags == [True]
+
+    def test_xlsx_pairs_sparse_cells_and_translates_shared_formulas(self):
+        text = extract_document(_xlsx_sparse(), "xlsx")
+        assert "\t\tTotal\t\t=C1*2" in text
+        assert "\t=A3+1" in text
+        assert "\t=A4+1" in text
+        assert "\t\t\t[data table]" in text
+        assert "DataTableFormula" not in text
+        assert "\t\t\t[formula]" in text
+        assert "=C9*2" in text
+        assert "=C8*2" not in text
+        assert "Total\t=C1*2" not in text
 
     def test_pptx_includes_slide_text_and_notes(self):
         text = extract_document(_pptx_bytes(), "pptx")

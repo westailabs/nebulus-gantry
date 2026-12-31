@@ -224,6 +224,82 @@ class TestDeleteConversation:
         assert response.status_code == 404
 
 
+class TestDeleteConversationIfEmpty:
+    """DELETE /conversations/{id}/if-empty checks and deletes in one request."""
+
+    def test_deletes_empty_owned_conversation(self, client, test_user):
+        _, token = test_user
+        created = client.post(
+            "/api/chat/conversations",
+            cookies={"session_token": token},
+        ).json()
+        response = client.request(
+            "DELETE",
+            f"/api/chat/conversations/{created['id']}/if-empty",
+            cookies={"session_token": token},
+            json={
+                "title": created["title"],
+                "pinned": created["pinned"],
+                "persona_id": created["persona_id"],
+                "document_scope": created["document_scope"],
+                "updated_at": created["updated_at"],
+            },
+        )
+        assert response.status_code == 200
+        assert response.json() == {"deleted": True}
+        missing = client.get(
+            f"/api/chat/conversations/{created['id']}",
+            cookies={"session_token": token},
+        )
+        assert missing.status_code == 404
+
+    def test_keeps_conversation_when_scope_changes(self, client, test_user):
+        _, token = test_user
+        created = client.post(
+            "/api/chat/conversations",
+            cookies={"session_token": token},
+        ).json()
+        scope = client.patch(
+            f"/api/chat/conversations/{created['id']}/document-scope",
+            cookies={"session_token": token},
+            json={"document_scope": [{"type": "document", "id": 1}]},
+        )
+        assert scope.status_code == 200
+        response = client.request(
+            "DELETE",
+            f"/api/chat/conversations/{created['id']}/if-empty",
+            cookies={"session_token": token},
+            json={
+                "title": created["title"],
+                "pinned": created["pinned"],
+                "persona_id": created["persona_id"],
+                "document_scope": created["document_scope"],
+                "updated_at": created["updated_at"],
+            },
+        )
+        assert response.status_code == 200
+        assert response.json() == {"deleted": False}
+        still_there = client.get(
+            f"/api/chat/conversations/{created['id']}",
+            cookies={"session_token": token},
+        )
+        assert still_there.status_code == 200
+
+    def test_requires_authentication(self, client):
+        response = client.request(
+            "DELETE",
+            "/api/chat/conversations/1/if-empty",
+            json={
+                "title": "New Thread",
+                "pinned": False,
+                "persona_id": None,
+                "document_scope": None,
+                "updated_at": "2026-01-01T00:00:00Z",
+            },
+        )
+        assert response.status_code == 401
+
+
 # ── Send Message tests ───────────────────────────────────────────────────────
 
 

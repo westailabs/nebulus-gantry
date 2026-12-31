@@ -39,6 +39,7 @@ from backend.services.system_prompt import chat_system_prompt
 from backend.schemas.chat import (
     ConversationResponse,
     ConversationDetailResponse,
+    DeleteEmptyConversationRequest,
     SendMessageRequest,
     SearchResult,
     SearchResponse,
@@ -269,6 +270,26 @@ def delete_conversation(
     if not chat.delete_conversation(conversation_id, user.id):
         raise HTTPException(status_code=404, detail="Conversation not found")
     return {"message": "Conversation deleted"}
+
+
+@router.delete("/conversations/{conversation_id}/if-empty")
+def delete_conversation_if_empty(
+    conversation_id: int,
+    request: DeleteEmptyConversationRequest,
+    user=Depends(get_current_user),
+    chat: ChatService = Depends(get_chat_service),
+):
+    """Delete a conversation only when the owner still has an empty, untouched thread."""
+    deleted = chat.delete_conversation_if_empty(
+        conversation_id,
+        user.id,
+        title=request.title,
+        pinned=request.pinned,
+        persona_id=request.persona_id,
+        document_scope=request.document_scope,
+        updated_at=request.updated_at,
+    )
+    return {"deleted": deleted}
 
 
 @router.patch("/conversations/{conversation_id}/pin", response_model=ConversationResponse)

@@ -231,6 +231,80 @@ class TestDeleteConversation:
 # -- TestAddMessage -----------------------------------------------------------
 
 
+class TestDeleteConversationIfEmpty:
+    """Empty-thread cleanup is one owner-filtered delete."""
+
+    def _snapshot(self, conv):
+        return {
+            "title": conv.title,
+            "pinned": bool(conv.pinned),
+            "persona_id": conv.persona_id,
+            "document_scope": conv.document_scope,
+            "updated_at": conv.updated_at,
+        }
+
+    def test_deletes_empty_untouched_conversation_for_owner(self, db):
+        user = _make_user(db)
+        chat = ChatService(db)
+        conv = chat.create_conversation(user.id)
+        conv_id = conv.id
+        assert chat.delete_conversation_if_empty(conv_id, user.id, **self._snapshot(conv))
+        assert chat.get_conversation(conv_id, user.id) is None
+
+    def test_does_not_delete_when_messages_exist(self, db):
+        user = _make_user(db)
+        chat = ChatService(db)
+        conv = chat.create_conversation(user.id)
+        snapshot = self._snapshot(conv)
+        chat.add_message(conv.id, "user", "already here")
+        assert not chat.delete_conversation_if_empty(conv.id, user.id, **snapshot)
+        assert chat.get_conversation(conv.id, user.id) is not None
+
+    def test_does_not_delete_another_users_conversation(self, db):
+        owner = _make_user(db, email="owner@example.com")
+        other = _make_user(db, email="other@example.com")
+        chat = ChatService(db)
+        conv = chat.create_conversation(owner.id)
+        assert not chat.delete_conversation_if_empty(
+            conv.id, other.id, **self._snapshot(conv)
+        )
+        assert chat.get_conversation(conv.id, owner.id) is not None
+
+    def test_does_not_delete_when_title_pin_persona_scope_or_updated_at_changed(self, db):
+        user = _make_user(db)
+        chat = ChatService(db)
+        conv = chat.create_conversation(user.id)
+        snapshot = self._snapshot(conv)
+
+        conv.title = "Renamed"
+        db.commit()
+        assert not chat.delete_conversation_if_empty(conv.id, user.id, **snapshot)
+        conv.title = snapshot["title"]
+
+        conv.pinned = True
+        db.commit()
+        assert not chat.delete_conversation_if_empty(conv.id, user.id, **snapshot)
+        conv.pinned = False
+
+        conv.document_scope = '[{"type":"document","id":1}]'
+        db.commit()
+        assert not chat.delete_conversation_if_empty(conv.id, user.id, **snapshot)
+        conv.document_scope = None
+
+        persona = PersonaService(db).create_persona(user.id, "Local", "Prompt")
+        conv.persona_id = persona.id
+        db.commit()
+        assert not chat.delete_conversation_if_empty(conv.id, user.id, **snapshot)
+        conv.persona_id = snapshot["persona_id"]
+
+        from datetime import datetime, timedelta, timezone
+
+        conv.updated_at = datetime.now(timezone.utc).replace(tzinfo=None) + timedelta(seconds=5)
+        db.commit()
+        assert not chat.delete_conversation_if_empty(conv.id, user.id, **snapshot)
+        assert chat.get_conversation(conv.id, user.id) is not None
+
+
 class TestAddMessage:
     """Test ChatService.add_message."""
 

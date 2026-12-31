@@ -132,6 +132,21 @@ export const chatApi = {
       method: 'DELETE',
     }),
 
+  deleteConversationIfEmpty: (
+    id: number,
+    snapshot: {
+      title: string;
+      pinned: boolean;
+      persona_id: number | null;
+      document_scope: string | null;
+      updated_at: string;
+    },
+  ) =>
+    fetchApi<{ deleted: boolean }>(`/api/chat/conversations/${id}/if-empty`, {
+      method: 'DELETE',
+      body: JSON.stringify(snapshot),
+    }),
+
   search: (query: string) =>
     fetchApi<SearchResponse>(`/api/chat/search?q=${encodeURIComponent(query)}`),
 

@@ -9,7 +9,7 @@ import { NotificationBlock } from '../components/NotificationBlock';
 import { ExportActions } from '../components/ExportActions';
 import { useChatStore } from '../stores/chatStore';
 import { useAuthStore } from '../stores/authStore';
-import { isUploadTooLarge, UPLOAD_TOO_LARGE_MESSAGE } from '../utils/uploadLimit';
+import { isUploadTooLarge, uploadTooLargeMessage } from '../utils/uploadLimit';
 import { useDispatchStore } from '../stores/dispatchStore';
 import { useConfigStore, useHideDevChrome } from '../stores/configStore';
 import { quickPromptsFor } from '../demo/quickPrompts';
@@ -19,19 +19,24 @@ import type { Citation, Message, MessageMeta, Conversation, Persona, DocumentSco
 const OVERLORD_ROUTING_ENABLED = false; // Direct LLM mode for appliance
 
 
-async function removeEmptyOwnedConversation(id: number): Promise<void> {
+async function removeUntouchedEmptyConversation(snapshot: Conversation): Promise<void> {
   if (!useAuthStore.getState().user) {
     return;
   }
-  const detail = await chatApi.getConversation(id);
-  if (detail.messages.length > 0) {
+  const result = await chatApi.deleteConversationIfEmpty(snapshot.id, {
+    title: snapshot.title,
+    pinned: snapshot.pinned,
+    persona_id: snapshot.persona_id,
+    document_scope: snapshot.document_scope,
+    updated_at: snapshot.updated_at,
+  });
+  if (!result.deleted) {
     return;
   }
-  await chatApi.deleteConversation(id);
   useChatStore.setState((state) => ({
-    conversations: state.conversations.filter((conversation) => conversation.id !== id),
+    conversations: state.conversations.filter((conversation) => conversation.id !== snapshot.id),
     currentConversationId:
-      state.currentConversationId === id ? null : state.currentConversationId,
+      state.currentConversationId === snapshot.id ? null : state.currentConversationId,
   }));
 }
 
@@ -65,8 +70,9 @@ export function Chat() {
     const previousId = previousConversationIdRef.current;
     previousConversationIdRef.current = currentConversationId;
     // Keep chips when a welcome-screen attach creates the first conversation.
-    // Keep the upload error when that attempt is removed and the welcome screen returns.
-    if (previousId && previousId !== currentConversationId) {
+    // Keep the upload error only for the cleanup that returns to the welcome screen.
+    // Any later return to the welcome screen clears a stale attach error.
+    if (previousId !== currentConversationId) {
       setAttachedNames([]);
       if (!keepAttachErrorRef.current) {
         setAttachError(null);
@@ -306,46 +312,56 @@ export function Chat() {
   };
 
   const handleAttach = useCallback(
-    async (file: File) => {
-      if (isUploadTooLarge(file.size)) {
-        setAttachError(UPLOAD_TOO_LARGE_MESSAGE);
+    async (files: File[]) => {
+      const oversized = files.filter((file) => isUploadTooLarge(file.size));
+      const accepted = files.filter((file) => !isUploadTooLarge(file.size));
+      const sizeError = oversized.map((file) => uploadTooLargeMessage(file.name)).join('\n');
+      if (accepted.length === 0) {
+        setAttachError(sizeError || null);
         return;
       }
-      setAttachError(null);
+      setAttachError(sizeError || null);
       setAttaching(true);
       const createdForAttempt = currentConversationId == null;
-      let createdId: number | null = null;
+      let createdSnapshot: Conversation | null = null;
       try {
         let conversationId = currentConversationId;
         if (!conversationId) {
           conversationId = await createConversation();
-          createdId = conversationId;
+          createdSnapshot = useChatStore.getState().conversations.find(
+            (conversation) => conversation.id === conversationId
+          ) ?? null;
         }
-        const uploaded = await documentApi.uploadDocument(file);
-        const latest = await chatApi.getConversation(conversationId);
-        const scope = parseScope(latest.conversation.document_scope);
-        if (!scope.some((item) => item.type === 'document' && item.id === uploaded.id)) {
-          scope.push({ type: 'document', id: uploaded.id });
+        for (const file of accepted) {
+          const uploaded = await documentApi.uploadDocument(file);
+          const latest = await chatApi.getConversation(conversationId);
+          const scope = parseScope(latest.conversation.document_scope);
+          if (!scope.some((item) => item.type === 'document' && item.id === uploaded.id)) {
+            scope.push({ type: 'document', id: uploaded.id });
+          }
+          const updated = await documentApi.setDocumentScope(conversationId, scope);
+          setCurrentConversation(updated);
+          setAttachedNames((prev) =>
+            prev.includes(uploaded.filename) ? prev : [...prev, uploaded.filename]
+          );
         }
-        const updated = await documentApi.setDocumentScope(conversationId, scope);
-        setCurrentConversation(updated);
-        setAttachedNames((prev) =>
-          prev.includes(uploaded.filename) ? prev : [...prev, uploaded.filename]
-        );
+        if (sizeError) {
+          setAttachError(sizeError);
+        }
       } catch (err) {
         const message = (err as Error).message || 'Could not attach the file.';
-        if (createdForAttempt && createdId != null) {
+        if (createdForAttempt && createdSnapshot != null) {
           keepAttachErrorRef.current = true;
           try {
-            await removeEmptyOwnedConversation(createdId);
+            await removeUntouchedEmptyConversation(createdSnapshot);
           } catch {
             // Keep the original upload error if cleanup fails.
           }
-          if (useChatStore.getState().currentConversationId === createdId) {
+          if (useChatStore.getState().currentConversationId === createdSnapshot.id) {
             keepAttachErrorRef.current = false;
           }
         }
-        setAttachError(message);
+        setAttachError(sizeError ? `${sizeError}\n${message}` : message);
       } finally {
         setAttaching(false);
       }
@@ -488,7 +504,7 @@ export function WelcomeScreen({
   isSending,
 }: {
   onSend: (content: string, model?: string) => void;
-  onAttach?: (file: File) => Promise<void> | void;
+  onAttach?: (files: File[]) => Promise<void> | void;
   attaching?: boolean;
   attachError?: string | null;
   attachedNames?: string[];

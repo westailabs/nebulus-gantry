@@ -82,16 +82,19 @@ Limits that keep reading safe:
 
 You can also attach a file from the chat box, paste an image, or drop a file
 onto the message field. A file larger than 25 MB is rejected before anything
-is uploaded. Attached files are saved to the Knowledge Vault and remain there
+is uploaded. If a drop or paste includes several files, every oversized file
+is named. Attached files are saved to the Knowledge Vault and remain there
 if the conversation is deleted. The upload is added to the current thread so
 the next answer can use it. If that first attachment is started from the
 welcome screen and fails, only the empty thread created for the attempt is
-removed. The saved file is not deleted.
+removed, and only when that thread is still untouched. The saved file is not
+deleted.
 
 Assistant replies show an image's description instead of loading the image.
 Spreadsheet cells keep a stored result when one exists, including 0, false,
 and blank text. If a formula has no stored result, the formula text is kept
-and is not calculated.
+and is not calculated. A shared formula is adjusted to its cell when that is
+possible; otherwise a placeholder is kept. Data tables are not expanded.
 
 Uploading from the vault does not put a file in the current chat by itself.
 Open the thread, click **Docs** in the chat header, and select the collections

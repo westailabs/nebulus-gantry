@@ -6,7 +6,7 @@ import { useChatStore } from '../../stores/chatStore';
 import { useConfigStore } from '../../stores/configStore';
 import { useDispatchStore } from '../../stores/dispatchStore';
 import { chatApi, documentApi } from '../../services/api';
-import { MAX_UPLOAD_BYTES, UPLOAD_TOO_LARGE_MESSAGE } from '../../utils/uploadLimit';
+import { MAX_UPLOAD_BYTES, uploadTooLargeMessage, UPLOAD_TOO_LARGE_MESSAGE } from '../../utils/uploadLimit';
 
 vi.mock('../../components/Sidebar', () => ({ Sidebar: () => <div data-testid="sidebar" /> }));
 vi.mock('../../components/MessageList', () => ({ MessageList: () => <div data-testid="message-list" /> }));
@@ -19,6 +19,7 @@ vi.mock('../../services/api', () => ({
     createConversation: vi.fn(),
     getConversation: vi.fn(),
     deleteConversation: vi.fn(),
+    deleteConversationIfEmpty: vi.fn(),
   },
   documentApi: {
     uploadDocument: vi.fn(),
@@ -70,6 +71,7 @@ describe('Chat attachments', () => {
     vi.mocked(chatApi.createConversation).mockResolvedValue(created);
     vi.mocked(chatApi.getConversation).mockResolvedValue(emptyConversation());
     vi.mocked(chatApi.deleteConversation).mockResolvedValue({ message: 'deleted' });
+    vi.mocked(chatApi.deleteConversationIfEmpty).mockResolvedValue({ deleted: true });
     vi.mocked(documentApi.uploadDocument).mockResolvedValue({
       id: 9,
       filename: 'notes.txt',
@@ -106,6 +108,27 @@ describe('Chat attachments', () => {
     expect(chatApi.createConversation).not.toHaveBeenCalled();
     expect(documentApi.uploadDocument).not.toHaveBeenCalled();
     expect(chatApi.deleteConversation).not.toHaveBeenCalled();
+    expect(chatApi.deleteConversationIfEmpty).not.toHaveBeenCalled();
+  });
+
+  it('names every oversized file in a drop and still uploads the files that fit', async () => {
+    render(<Chat />);
+    const textarea = screen.getByRole('textbox');
+    fireEvent.drop(textarea.parentElement as HTMLElement, {
+      dataTransfer: {
+        files: [
+          fileOfSize('too-big.pdf', MAX_UPLOAD_BYTES + 1),
+          fileOfSize('notes.txt', 12),
+          fileOfSize('also-big.png', MAX_UPLOAD_BYTES + 8, 'image/png'),
+        ],
+      },
+    });
+    const alert = await screen.findByRole('alert');
+    expect(alert).toHaveTextContent(uploadTooLargeMessage('too-big.pdf'));
+    expect(alert).toHaveTextContent(uploadTooLargeMessage('also-big.png'));
+    await waitFor(() => expect(documentApi.uploadDocument).toHaveBeenCalledTimes(1));
+    expect(chatApi.createConversation).toHaveBeenCalledTimes(1);
+    expect(chatApi.deleteConversationIfEmpty).not.toHaveBeenCalled();
   });
 
   it('allows a file of exactly 25 MiB', async () => {
@@ -126,7 +149,14 @@ describe('Chat attachments', () => {
     fireEvent.change(input, { target: { files: [fileOfSize('notes.txt', 12)] } });
 
     expect(await screen.findByRole('alert')).toHaveTextContent('upload failed');
-    await waitFor(() => expect(chatApi.deleteConversation).toHaveBeenCalledWith(15));
+    await waitFor(() => expect(chatApi.deleteConversationIfEmpty).toHaveBeenCalledWith(15, {
+      title: 'New Thread',
+      pinned: false,
+      persona_id: null,
+      document_scope: null,
+      updated_at: '2026-01-01T00:00:00Z',
+    }));
+    expect(chatApi.deleteConversation).not.toHaveBeenCalled();
     expect(documentApi.deleteDocument).not.toHaveBeenCalled();
     expect(useChatStore.getState().currentConversationId).toBeNull();
     expect(screen.getByRole('alert')).toHaveTextContent('upload failed');
@@ -139,30 +169,51 @@ describe('Chat attachments', () => {
       target: { files: [fileOfSize('kept.txt', 12)] },
     });
     expect(await screen.findByRole('alert')).toHaveTextContent('scope failed');
-    await waitFor(() => expect(chatApi.deleteConversation).toHaveBeenCalledWith(15));
+    await waitFor(() => expect(chatApi.deleteConversationIfEmpty).toHaveBeenCalledWith(15, {
+      title: 'New Thread',
+      pinned: false,
+      persona_id: null,
+      document_scope: null,
+      updated_at: '2026-01-01T00:00:00Z',
+    }));
+    expect(chatApi.deleteConversation).not.toHaveBeenCalled();
     expect(documentApi.deleteDocument).not.toHaveBeenCalled();
     expect(screen.getByRole('alert')).toHaveTextContent('scope failed');
   });
 
-  it('does not delete a new conversation that already has messages', async () => {
+  it('keeps the conversation when the server refuses the empty delete', async () => {
     vi.mocked(documentApi.uploadDocument).mockRejectedValue(new Error('upload failed'));
-    vi.mocked(chatApi.getConversation).mockResolvedValue({
-      conversation: created,
-      messages: [{
-        id: 1,
-        conversation_id: 15,
-        role: 'user',
-        content: 'already here',
-        created_at: '2026-01-01T00:00:00Z',
-      }],
-    });
+    vi.mocked(chatApi.deleteConversationIfEmpty).mockResolvedValue({ deleted: false });
     render(<Chat />);
     fireEvent.change(document.querySelector('input[type="file"]') as HTMLInputElement, {
       target: { files: [fileOfSize('notes.txt', 12)] },
     });
     expect(await screen.findByRole('alert')).toHaveTextContent('upload failed');
-    await waitFor(() => expect(chatApi.createConversation).toHaveBeenCalled());
+    await waitFor(() => expect(chatApi.deleteConversationIfEmpty).toHaveBeenCalled());
     expect(chatApi.deleteConversation).not.toHaveBeenCalled();
+    expect(useChatStore.getState().currentConversationId).toBe(15);
+  });
+
+  it('sends the creation snapshot even if the thread changes before cleanup', async () => {
+    vi.mocked(documentApi.uploadDocument).mockImplementation(async () => {
+      useChatStore.setState((state) => ({
+        conversations: state.conversations.map((conversation) => (
+          conversation.id === 15 ? { ...conversation, title: 'Renamed', pinned: true } : conversation
+        )),
+      }));
+      throw new Error('upload failed');
+    });
+    render(<Chat />);
+    fireEvent.change(document.querySelector('input[type="file"]') as HTMLInputElement, {
+      target: { files: [fileOfSize('notes.txt', 12)] },
+    });
+    await waitFor(() => expect(chatApi.deleteConversationIfEmpty).toHaveBeenCalledWith(15, {
+      title: 'New Thread',
+      pinned: false,
+      persona_id: null,
+      document_scope: null,
+      updated_at: '2026-01-01T00:00:00Z',
+    }));
   });
 
   it('does not delete an existing conversation or a saved document when attach fails', async () => {
@@ -187,20 +238,39 @@ describe('Chat attachments', () => {
     await waitFor(() => expect(documentApi.uploadDocument).toHaveBeenCalled());
     expect(chatApi.createConversation).not.toHaveBeenCalled();
     expect(chatApi.deleteConversation).not.toHaveBeenCalled();
+    expect(chatApi.deleteConversationIfEmpty).not.toHaveBeenCalled();
     expect(documentApi.deleteDocument).not.toHaveBeenCalled();
     expect(useChatStore.getState().currentConversationId).toBe(7);
   });
 
   it('keeps the upload error when empty-conversation cleanup fails', async () => {
     vi.mocked(documentApi.uploadDocument).mockRejectedValue(new Error('upload failed'));
-    vi.mocked(chatApi.deleteConversation).mockRejectedValue(new Error('cleanup failed'));
+    vi.mocked(chatApi.deleteConversationIfEmpty).mockRejectedValue(new Error('cleanup failed'));
     render(<Chat />);
     fireEvent.change(document.querySelector('input[type="file"]') as HTMLInputElement, {
       target: { files: [fileOfSize('notes.txt', 12)] },
     });
     expect(await screen.findByRole('alert')).toHaveTextContent('upload failed');
     expect(screen.queryByText('cleanup failed')).not.toBeInTheDocument();
-    await waitFor(() => expect(chatApi.deleteConversation).toHaveBeenCalledWith(15));
+    await waitFor(() => expect(chatApi.deleteConversationIfEmpty).toHaveBeenCalledWith(15, {
+      title: 'New Thread',
+      pinned: false,
+      persona_id: null,
+      document_scope: null,
+      updated_at: '2026-01-01T00:00:00Z',
+    }));
+  });
+
+  it('clears a stale attach error when returning to the welcome screen', async () => {
+    useChatStore.setState({ currentConversationId: 7, conversations: [{ ...created, id: 7 }] });
+    vi.mocked(documentApi.uploadDocument).mockRejectedValue(new Error('upload failed'));
+    render(<Chat />);
+    fireEvent.change(document.querySelector('input[type="file"]') as HTMLInputElement, {
+      target: { files: [fileOfSize('notes.txt', 12)] },
+    });
+    expect(await screen.findByRole('alert')).toHaveTextContent('upload failed');
+    useChatStore.getState().selectConversation(null);
+    await waitFor(() => expect(screen.queryByRole('alert')).not.toBeInTheDocument());
   });
 
   it('does not delete a welcome-screen conversation when no user is signed in', async () => {
@@ -213,5 +283,6 @@ describe('Chat attachments', () => {
     expect(await screen.findByRole('alert')).toHaveTextContent('upload failed');
     await waitFor(() => expect(chatApi.createConversation).toHaveBeenCalled());
     expect(chatApi.deleteConversation).not.toHaveBeenCalled();
+    expect(chatApi.deleteConversationIfEmpty).not.toHaveBeenCalled();
   });
 });
