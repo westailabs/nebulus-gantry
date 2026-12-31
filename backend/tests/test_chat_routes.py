@@ -1,6 +1,7 @@
 """Tests for chat routes (conversations CRUD, message streaming)."""
 import json
 import os
+from datetime import datetime, timezone
 from unittest.mock import patch, AsyncMock, MagicMock
 
 # Set test database URL before any backend imports to avoid the module-level
@@ -451,6 +452,107 @@ class TestSendMessage:
             json={"content": "Hello"},
         )
         assert response.status_code == 401
+
+    def test_send_404s_when_conversation_deleted_after_user_message(
+        self, client, test_user, db
+    ):
+        """A delete after the user row is saved must not stream history or 500."""
+        user, token = test_user
+        conv_id = _create_conversation(client, token)
+        _send_while(client, token, conv_id, _delete_before_history(user.id))
+        db.expire_all()
+        assert db.query(Message).count() == 0
+
+    def test_send_does_not_return_history_from_a_reused_conversation_id(
+        self, client, test_user, db
+    ):
+        """A reused id must not leak the new owner's messages or store a reply there."""
+        user, token = test_user
+        conv_id = _create_conversation(client, token)
+        response = _send_while(
+            client, token, conv_id, _reuse_before_history(db, user.id, conv_id)
+        )
+        assert "FOREIGN-SECRET" not in response.text
+        db.expire_all()
+        contents = [row.content for row in db.query(Message).all()]
+        assert contents == ["FOREIGN-SECRET"]
+
+
+def _create_conversation(client, token) -> int:
+    response = client.post("/api/chat/conversations", cookies={"session_token": token})
+    assert response.status_code == 200
+    return response.json()["id"]
+
+
+def _send_while(client, token, conv_id, before_history):
+    real_get = ChatService.get_owned_messages
+
+    def get_owned_messages(self, conversation_id, user_id, created_at):
+        if not getattr(get_owned_messages, "done", False):
+            get_owned_messages.done = True
+            before_history(self, conversation_id, user_id, created_at)
+        return real_get(self, conversation_id, user_id, created_at)
+
+    with patch("backend.routers.chat.LLMService") as mock_llm_cls, \
+         patch("backend.routers.chat._create_memory_service") as mem_factory, \
+         patch("backend.routers.chat._create_graph_service") as graph_factory, \
+         patch.object(ChatService, "get_owned_messages", get_owned_messages):
+        mock_mem = MagicMock()
+        mock_mem.search_similar = AsyncMock(return_value=[])
+        mem_factory.return_value = mock_mem
+        mock_graph = MagicMock()
+        mock_graph.extract_entities.return_value = []
+        mock_graph.get_related.return_value = []
+        graph_factory.return_value = mock_graph
+        mock_llm = MagicMock()
+        mock_llm.stream_chat = AsyncMock()
+        mock_llm_cls.return_value = mock_llm
+        response = client.post(
+            f"/api/chat/conversations/{conv_id}/messages",
+            json={"content": "Hi there"},
+            cookies={"session_token": token},
+        )
+    assert response.status_code == 404
+    assert response.json()["detail"] == "Conversation not found"
+    mock_llm.stream_chat.assert_not_called()
+    return response
+
+
+def _delete_before_history(owner_id):
+    def before_history(chat, conversation_id, user_id, created_at):
+        assert user_id == owner_id
+        assert chat.delete_conversation(conversation_id, user_id)
+
+    return before_history
+
+
+def _reuse_before_history(db, owner_id, conv_id):
+    def before_history(chat, conversation_id, user_id, created_at):
+        assert conversation_id == conv_id
+        assert user_id == owner_id
+        assert chat.delete_conversation(conversation_id, user_id)
+        other = AuthService(chat.db).create_user(
+            email="other-send@test.com",
+            password="correctpass",
+            display_name="Other",
+        )
+        reused = Conversation(
+            id=conversation_id,
+            user_id=other.id,
+            title="Other thread",
+            created_at=datetime.now(timezone.utc).replace(tzinfo=None),
+        )
+        chat.db.add(reused)
+        chat.db.commit()
+        chat.db.add(Message(
+            conversation_id=conversation_id,
+            role="user",
+            content="FOREIGN-SECRET",
+        ))
+        chat.db.commit()
+        db.expire_all()
+
+    return before_history
 
 
 # ── Default / CPA system prompt tests ────────────────────────────────────────

@@ -9,7 +9,9 @@ from typing import Literal
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import StreamingResponse, JSONResponse, Response
 from pydantic import BaseModel, Field, StrictInt
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session as DBSession
+from sqlalchemy.orm.exc import ObjectDeletedError
 
 from backend.config import settings
 from backend.dependencies import get_db
@@ -498,6 +500,22 @@ def get_conversation_audit_entries(
     return {"conversation_id": conversation_id, "entries": [_user_audit_entry(r, d) for r, d in rows]}
 
 
+def _conversation_for_send(
+    chat: ChatService,
+    conversation_id: int,
+    user_id: int,
+    created_at,
+):
+    """Load the send target by id, owner, and created_at, or 404."""
+    try:
+        conversation = chat.get_owned_conversation(conversation_id, user_id, created_at)
+    except ObjectDeletedError:
+        conversation = None
+    if conversation is None:
+        raise HTTPException(status_code=404, detail="Conversation not found")
+    return conversation
+
+
 @router.post("/conversations/{conversation_id}/messages")
 async def send_message(  # noqa: C901
     conversation_id: int,
@@ -525,8 +543,13 @@ async def send_message(  # noqa: C901
             user_id=owner_id,
             created_at=conversation_created_at,
         )
-    except ConversationUnavailable:
+    except (ConversationUnavailable, IntegrityError):
         raise HTTPException(status_code=404, detail="Conversation not found")
+    # Do not read the request-start ORM instance after this point. A delete
+    # and id reuse would lazy-load the other conversation.
+    conversation = _conversation_for_send(
+        chat, conversation_id, owner_id, conversation_created_at
+    )
 
     # --- LTM: Query long-term memory for context ---
     memory_service = None
@@ -605,7 +628,7 @@ async def send_message(  # noqa: C901
                         user_id=owner_id,
                         created_at=conversation_created_at,
                     ).id
-                except ConversationUnavailable:
+                except (ConversationUnavailable, IntegrityError):
                     refusal_message_id = None
                     logger.warning(
                         "Refusal was not saved because the conversation was gone"
@@ -675,8 +698,16 @@ async def send_message(  # noqa: C901
     if rag_context:
         system_content = f"{system_content}\n\n{rag_context}"
 
-    # Get conversation history for context
-    messages = chat.get_messages(conversation_id)
+    # History must match the conversation this send started, not a reused id.
+    try:
+        _conversation_for_send(chat, conversation_id, owner_id, conversation_created_at)
+        messages = chat.get_owned_messages(
+            conversation_id, owner_id, conversation_created_at
+        )
+    except ObjectDeletedError:
+        messages = None
+    if messages is None:
+        raise HTTPException(status_code=404, detail="Conversation not found")
     llm_messages = [
         {"role": "system", "content": system_content},
     ]
@@ -758,7 +789,7 @@ async def send_message(  # noqa: C901
                     user_id=owner_id,
                     created_at=conversation_created_at,
                 )
-            except ConversationUnavailable:
+            except (ConversationUnavailable, IntegrityError):
                 assistant_msg = None
                 logger.warning(
                     "Assistant reply was not saved because the conversation was gone"

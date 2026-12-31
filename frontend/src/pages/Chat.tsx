@@ -59,11 +59,39 @@ export function Chat() {
   const pendingMessageRef = useRef<{ content: string; model?: string } | null>(null);
   const previousConversationIdRef = useRef<number | null>(currentConversationId);
   const keepAttachErrorRef = useRef(false);
+  const preserveWelcomeAttachErrorRef = useRef(false);
+  const newChatNonce = useChatStore((state) => state.newChatNonce);
+  const seenNewChatNonceRef = useRef<number | null>(null);
 
   // Clear dispatch events when conversation changes
   useEffect(() => {
     clearEvents();
   }, [currentConversationId, clearEvents]);
+
+  // A failed welcome attach may not remount this screen, so drop the
+  // one-shot preserve flag once the error is actually visible. The next
+  // welcome mount then clears it.
+  useEffect(() => {
+    if (attachError && currentConversationId == null) {
+      preserveWelcomeAttachErrorRef.current = false;
+    }
+  }, [attachError, currentConversationId]);
+
+  // New Thread clears a leftover welcome-screen upload error even if the
+  // conversation id does not change.
+  useEffect(() => {
+    if (seenNewChatNonceRef.current === null) {
+      seenNewChatNonceRef.current = newChatNonce;
+      return;
+    }
+    if (seenNewChatNonceRef.current === newChatNonce) {
+      return;
+    }
+    seenNewChatNonceRef.current = newChatNonce;
+    keepAttachErrorRef.current = false;
+    preserveWelcomeAttachErrorRef.current = false;
+    setAttachError(null);
+  }, [newChatNonce]);
 
   // Fetch messages when conversation changes
   useEffect(() => {
@@ -74,8 +102,12 @@ export function Chat() {
     // Any later return to the welcome screen clears a stale attach error.
     if (previousId !== currentConversationId) {
       setAttachedNames([]);
-      if (!keepAttachErrorRef.current) {
+      // Leaving the welcome screen always drops a leftover upload error.
+      // Returning to it keeps the error only for the attempt that just failed.
+      if (currentConversationId != null || !keepAttachErrorRef.current) {
         setAttachError(null);
+        keepAttachErrorRef.current = false;
+        preserveWelcomeAttachErrorRef.current = false;
       }
     }
 
@@ -371,6 +403,7 @@ export function Chat() {
       }
       if (createdForAttempt && createdSnapshot != null && !attachedAny) {
         keepAttachErrorRef.current = true;
+        preserveWelcomeAttachErrorRef.current = true;
         try {
           await removeUntouchedEmptyConversation(createdSnapshot);
         } catch {
@@ -378,6 +411,7 @@ export function Chat() {
         }
         if (useChatStore.getState().currentConversationId === createdSnapshot.id) {
           keepAttachErrorRef.current = false;
+          preserveWelcomeAttachErrorRef.current = false;
         }
       }
       const detail = failures.join('\n');
@@ -386,6 +420,14 @@ export function Chat() {
     },
     [currentConversationId, createConversation]
   );
+
+  const acknowledgeWelcome = useCallback(() => {
+    if (preserveWelcomeAttachErrorRef.current) {
+      preserveWelcomeAttachErrorRef.current = false;
+      return;
+    }
+    setAttachError(null);
+  }, []);
 
   // Handle sending from the welcome screen — create conversation first, then send
   const handleWelcomeSend = useCallback(
@@ -493,6 +535,7 @@ export function Chat() {
             attachError={attachError}
             attachedNames={attachedNames}
             isSending={isSending}
+            onShow={acknowledgeWelcome}
           />
         )}
       </div>
@@ -520,6 +563,7 @@ export function WelcomeScreen({
   attachError = null,
   attachedNames = [],
   isSending,
+  onShow,
 }: {
   onSend: (content: string, model?: string) => void;
   onAttach?: (files: File[]) => Promise<void> | void;
@@ -527,7 +571,11 @@ export function WelcomeScreen({
   attachError?: string | null;
   attachedNames?: string[];
   isSending: boolean;
+  onShow?: () => void;
 }) {
+  useEffect(() => {
+    onShow?.();
+  }, [onShow]);
   const user = useAuthStore((state) => state.user);
   const firstName = user?.display_name?.split(' ')[0] || 'there';
   const demoMode = useConfigStore((state) => state.demoMode);

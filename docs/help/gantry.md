@@ -89,7 +89,8 @@ if the conversation is deleted. The upload is added to the current thread so
 the next answer can use it. If that first attachment is started from the
 welcome screen and fails, only the empty thread created for the attempt is
 removed, and only when that thread is still untouched. The saved file is not
-deleted.
+deleted. That upload error stays for the failed attempt, then clears when you
+leave and return to the welcome screen or start a new thread.
 
 Assistant replies show an image's description instead of loading the image.
 Spreadsheet cells keep a stored result when one exists, including 0, false,

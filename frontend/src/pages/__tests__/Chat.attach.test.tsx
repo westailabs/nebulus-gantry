@@ -67,6 +67,7 @@ describe('Chat attachments', () => {
       currentConversationId: null,
       isLoading: false,
       error: null,
+      newChatNonce: 0,
     });
     vi.mocked(chatApi.createConversation).mockResolvedValue(created);
     vi.mocked(chatApi.getConversation).mockResolvedValue(emptyConversation());
@@ -301,6 +302,34 @@ describe('Chat attachments', () => {
       document_scope: null,
       updated_at: '2026-01-01T00:00:00Z',
     }));
+  });
+
+  it('clears a welcome-screen attach error after leaving and returning', async () => {
+    vi.mocked(documentApi.uploadDocument).mockRejectedValue(new Error('upload failed'));
+    const { unmount } = render(<Chat />);
+    fireEvent.change(document.querySelector('input[type="file"]') as HTMLInputElement, {
+      target: { files: [fileOfSize('notes.txt', 12)] },
+    });
+    expect(await screen.findByRole('alert')).toHaveTextContent('upload failed');
+    useChatStore.getState().selectConversation(7);
+    expect(await screen.findByTestId('message-list')).toBeInTheDocument();
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+    useChatStore.getState().selectConversation(null);
+    await waitFor(() => expect(screen.queryByRole('alert')).not.toBeInTheDocument());
+    unmount();
+    render(<Chat />);
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+  });
+
+  it('clears a welcome-screen attach error when a new chat starts', async () => {
+    vi.mocked(documentApi.uploadDocument).mockRejectedValue(new Error('upload failed'));
+    render(<Chat />);
+    fireEvent.change(document.querySelector('input[type="file"]') as HTMLInputElement, {
+      target: { files: [fileOfSize('notes.txt', 12)] },
+    });
+    expect(await screen.findByRole('alert')).toHaveTextContent('upload failed');
+    useChatStore.getState().beginNewChat();
+    await waitFor(() => expect(screen.queryByRole('alert')).not.toBeInTheDocument());
   });
 
   it('clears a stale attach error when returning to the welcome screen', async () => {

@@ -26,6 +26,8 @@ interface ChatState {
 
   // Pin action
   pinConversation: (id: number) => Promise<void>;
+  newChatNonce: number;
+  beginNewChat: () => void;
 
   // Model switching actions
   setModelSwitching: (switching: boolean, model?: string) => void;
@@ -79,6 +81,11 @@ export const useChatStore = create<ChatState>((set, get) => ({
 
   selectConversation: (id: number | null) => {
     set({ currentConversationId: id });
+  },
+
+  newChatNonce: 0,
+  beginNewChat: () => {
+    set((state) => ({ newChatNonce: state.newChatNonce + 1 }));
   },
 
   deleteConversation: async (id: number) => {

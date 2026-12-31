@@ -1,6 +1,7 @@
 from datetime import datetime, timezone
 
 from sqlalchemy import exists, insert, literal, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session as DBSession
 
 from backend.models.conversation import Conversation
@@ -43,6 +44,44 @@ class ChatService:
             self.db.query(Conversation)
             .filter(Conversation.id == conversation_id, Conversation.user_id == user_id)
             .first()
+        )
+
+    def get_owned_conversation(
+        self,
+        conversation_id: int,
+        user_id: int,
+        created_at: datetime,
+    ) -> Conversation | None:
+        """Return the conversation only when id, owner, and created_at all match."""
+        return (
+            self.db.query(Conversation)
+            .filter(
+                Conversation.id == conversation_id,
+                Conversation.user_id == user_id,
+                Conversation.created_at == created_at,
+            )
+            .first()
+        )
+
+    def get_owned_messages(
+        self,
+        conversation_id: int,
+        user_id: int,
+        created_at: datetime,
+    ) -> list[Message] | None:
+        """History for that exact conversation, or None if it is gone or reused."""
+        if self.get_owned_conversation(conversation_id, user_id, created_at) is None:
+            return None
+        return (
+            self.db.query(Message)
+            .join(Conversation, Message.conversation_id == Conversation.id)
+            .filter(
+                Conversation.id == conversation_id,
+                Conversation.user_id == user_id,
+                Conversation.created_at == created_at,
+            )
+            .order_by(Message.created_at.asc())
+            .all()
         )
 
     def delete_conversation(self, conversation_id: int, user_id: int) -> bool:
@@ -122,41 +161,95 @@ class ChatService:
         receive the message.
         """
         message_created_at = datetime.now(timezone.utc).replace(tzinfo=None)
-        owned = _owned_conversation(conversation_id, user_id, created_at)
-        inserted = self.db.execute(
-            insert(Message)
-            .from_select(
+        try:
+            new_id = self._insert_message_row(
+                conversation_id,
+                role,
+                content,
+                user_id,
+                created_at,
+                message_created_at,
+            )
+            message = self._message_for_owner(
+                new_id, conversation_id, user_id, created_at
+            )
+            if message is None:
+                self.db.rollback()
+                raise ConversationUnavailable()
+            self._touch_owned_conversation(
+                conversation_id, user_id, created_at, role, content
+            )
+            self.db.commit()
+        except IntegrityError:
+            self.db.rollback()
+            raise ConversationUnavailable() from None
+        self.db.refresh(message)
+        return message
+
+    def _insert_message_row(
+        self,
+        conversation_id: int,
+        role: str,
+        content: str,
+        user_id: int,
+        created_at: datetime,
+        message_created_at: datetime,
+    ) -> int:
+        """Insert without RETURNING so MySQL can run the same statement."""
+        result = self.db.execute(
+            insert(Message).from_select(
                 ["conversation_id", "role", "content", "created_at"],
                 select(
                     literal(conversation_id),
                     literal(role),
                     literal(content),
                     literal(message_created_at),
-                ).where(owned),
+                ).where(_owned_conversation(conversation_id, user_id, created_at)),
             )
-            .returning(Message.id)
-        ).first()
-        if inserted is None:
+        )
+        if result.rowcount == 0:
             self.db.rollback()
             raise ConversationUnavailable()
+        new_id = _inserted_id(result)
+        if new_id is None:
+            self.db.rollback()
+            raise ConversationUnavailable()
+        return new_id
 
-        conversation = (
-            self.db.query(Conversation)
+    def _message_for_owner(
+        self,
+        message_id: int,
+        conversation_id: int,
+        user_id: int,
+        created_at: datetime,
+    ) -> Message | None:
+        return (
+            self.db.query(Message)
+            .join(Conversation, Message.conversation_id == Conversation.id)
             .filter(
+                Message.id == message_id,
                 Conversation.id == conversation_id,
                 Conversation.user_id == user_id,
                 Conversation.created_at == created_at,
             )
-            .first()
+            .one_or_none()
         )
+
+    def _touch_owned_conversation(
+        self,
+        conversation_id: int,
+        user_id: int,
+        created_at: datetime,
+        role: str,
+        content: str,
+    ) -> None:
+        conversation = self.get_owned_conversation(conversation_id, user_id, created_at)
         if conversation is None:
             self.db.rollback()
             raise ConversationUnavailable()
         conversation.updated_at = datetime.now(timezone.utc).replace(tzinfo=None)
         if role == "user" and conversation.title == "New Thread":
             conversation.title = _auto_title(content)
-        self.db.commit()
-        return self.db.query(Message).filter(Message.id == inserted[0]).one()
 
     def set_message_sources(
         self,
@@ -195,6 +288,16 @@ class ChatService:
             self.db.commit()
             self.db.refresh(conv)
         return conv
+
+
+def _inserted_id(result) -> int | None:
+    lastrowid = getattr(result, "lastrowid", None)
+    if isinstance(lastrowid, int) and lastrowid > 0:
+        return lastrowid
+    primary_key = getattr(result, "inserted_primary_key", None)
+    if primary_key and primary_key[0] is not None:
+        return int(primary_key[0])
+    return None
 
 
 def _owned_conversation(conversation_id: int, user_id: int, created_at: datetime):

@@ -485,6 +485,23 @@ class TestDeleteConversationIfEmpty:
 class TestAddMessage:
     """Test ChatService.add_message."""
 
+    def test_integrity_error_is_unavailable_not_a_stored_row(self, db, monkeypatch):
+        """A PostgreSQL FK race must not 500 or leave an orphaned message."""
+        from sqlalchemy.exc import IntegrityError
+
+        user = _make_user(db)
+        chat = ChatService(db)
+        conv = chat.create_conversation(user.id)
+
+        def boom(*args, **kwargs):
+            raise IntegrityError("INSERT", {}, Exception("fk"))
+
+        monkeypatch.setattr(chat.db, "execute", boom)
+        with pytest.raises(ConversationUnavailable):
+            _save(chat, conv, "user", "should not stick")
+        monkeypatch.undo()
+        assert db.query(Message).filter(Message.content == "should not stick").count() == 0
+
     def test_adds_message(self, db):
         """Creates message with correct content, role, and conversation_id."""
         user = _make_user(db)
