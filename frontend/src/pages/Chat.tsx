@@ -68,14 +68,19 @@ export function Chat() {
     clearEvents();
   }, [currentConversationId, clearEvents]);
 
-  // A failed welcome attach may not remount this screen, so drop the
-  // one-shot preserve flag once the error is actually visible. The next
-  // welcome mount then clears it.
+  // A restored page (browser back / bfcache) must not keep an old upload error.
   useEffect(() => {
-    if (attachError && currentConversationId == null) {
+    const onPageShow = (event: PageTransitionEvent) => {
+      if (!event.persisted) {
+        return;
+      }
+      keepAttachErrorRef.current = false;
       preserveWelcomeAttachErrorRef.current = false;
-    }
-  }, [attachError, currentConversationId]);
+      setAttachError(null);
+    };
+    window.addEventListener('pageshow', onPageShow);
+    return () => window.removeEventListener('pageshow', onPageShow);
+  }, []);
 
   // New Thread clears a leftover welcome-screen upload error even if the
   // conversation id does not change.
@@ -429,6 +434,13 @@ export function Chat() {
     setAttachError(null);
   }, []);
 
+  const clearWelcomeError = useCallback(() => {
+    if (preserveWelcomeAttachErrorRef.current || keepAttachErrorRef.current) {
+      return;
+    }
+    setAttachError(null);
+  }, []);
+
   // Handle sending from the welcome screen — create conversation first, then send
   const handleWelcomeSend = useCallback(
     async (content: string, model?: string) => {
@@ -536,6 +548,7 @@ export function Chat() {
             attachedNames={attachedNames}
             isSending={isSending}
             onShow={acknowledgeWelcome}
+            onHide={clearWelcomeError}
           />
         )}
       </div>
@@ -564,6 +577,7 @@ export function WelcomeScreen({
   attachedNames = [],
   isSending,
   onShow,
+  onHide,
 }: {
   onSend: (content: string, model?: string) => void;
   onAttach?: (files: File[]) => Promise<void> | void;
@@ -572,10 +586,12 @@ export function WelcomeScreen({
   attachedNames?: string[];
   isSending: boolean;
   onShow?: () => void;
+  onHide?: () => void;
 }) {
   useEffect(() => {
     onShow?.();
-  }, [onShow]);
+    return () => onHide?.();
+  }, [onShow, onHide]);
   const user = useAuthStore((state) => state.user);
   const firstName = user?.display_name?.split(' ')[0] || 'there';
   const demoMode = useConfigStore((state) => state.demoMode);

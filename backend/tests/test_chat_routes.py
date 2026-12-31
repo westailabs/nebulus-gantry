@@ -459,7 +459,7 @@ class TestSendMessage:
         """A delete after the user row is saved must not stream history or 500."""
         user, token = test_user
         conv_id = _create_conversation(client, token)
-        _send_while(client, token, conv_id, _delete_before_history(user.id))
+        _send_while(client, token, conv_id, db, _delete_owned(user.id))
         db.expire_all()
         assert db.query(Message).count() == 0
 
@@ -469,10 +469,30 @@ class TestSendMessage:
         """A reused id must not leak the new owner's messages or store a reply there."""
         user, token = test_user
         conv_id = _create_conversation(client, token)
-        response = _send_while(
-            client, token, conv_id, _reuse_before_history(db, user.id, conv_id)
-        )
+        response = _send_while(client, token, conv_id, db, _reuse_owned(user.id))
+        assert response.status_code == 404
         assert "FOREIGN-SECRET" not in response.text
+        db.expire_all()
+        contents = [row.content for row in db.query(Message).all()]
+        assert contents == ["FOREIGN-SECRET"]
+
+    def test_send_ends_cleanly_when_conversation_is_reused_mid_stream(
+        self, client, test_user, db
+    ):
+        """A delete after streaming starts must not yield foreign history or 500."""
+        user, token = test_user
+        conv_id = _create_conversation(client, token)
+
+        async def fake_stream(messages, model="default", temperature=None):
+            assert all(item.get("content") != "FOREIGN-SECRET" for item in messages)
+            _reuse_owned(user.id)(db, conv_id, user.id)
+            yield "should-not-leave-the-server"
+            yield "FOREIGN-SECRET"
+
+        response = _send_stream(client, token, conv_id, fake_stream)
+        assert response.status_code == 200
+        assert "FOREIGN-SECRET" not in response.text
+        assert "should-not-leave-the-server" not in response.text
         db.expire_all()
         contents = [row.content for row in db.query(Message).all()]
         assert contents == ["FOREIGN-SECRET"]
@@ -484,22 +504,17 @@ def _create_conversation(client, token) -> int:
     return response.json()["id"]
 
 
-def _send_while(client, token, conv_id, before_history):
-    real_get = ChatService.get_owned_messages
-
-    def get_owned_messages(self, conversation_id, user_id, created_at):
-        if not getattr(get_owned_messages, "done", False):
-            get_owned_messages.done = True
-            before_history(self, conversation_id, user_id, created_at)
-        return real_get(self, conversation_id, user_id, created_at)
-
-    with patch("backend.routers.chat.LLMService") as mock_llm_cls, \
-         patch("backend.routers.chat._create_memory_service") as mem_factory, \
-         patch("backend.routers.chat._create_graph_service") as graph_factory, \
-         patch.object(ChatService, "get_owned_messages", get_owned_messages):
+def _send_while(client, token, conv_id, db, before_reads):
+    def memory_factory(user_id):
+        before_reads(db, conv_id, user_id)
+        db.expire_all()
         mock_mem = MagicMock()
         mock_mem.search_similar = AsyncMock(return_value=[])
-        mem_factory.return_value = mock_mem
+        return mock_mem
+
+    with patch("backend.routers.chat.LLMService") as mock_llm_cls, \
+         patch("backend.routers.chat._create_memory_service", memory_factory), \
+         patch("backend.routers.chat._create_graph_service") as graph_factory:
         mock_graph = MagicMock()
         mock_graph.extract_entities.return_value = []
         mock_graph.get_related.return_value = []
@@ -514,45 +529,65 @@ def _send_while(client, token, conv_id, before_history):
         )
     assert response.status_code == 404
     assert response.json()["detail"] == "Conversation not found"
+    assert "FOREIGN-SECRET" not in response.text
     mock_llm.stream_chat.assert_not_called()
     return response
 
 
-def _delete_before_history(owner_id):
-    def before_history(chat, conversation_id, user_id, created_at):
+def _send_stream(client, token, conv_id, fake_stream):
+    with patch("backend.routers.chat.LLMService") as mock_llm_cls, \
+         patch("backend.routers.chat._create_memory_service") as mem_factory, \
+         patch("backend.routers.chat._create_graph_service") as graph_factory:
+        mock_mem = MagicMock()
+        mock_mem.search_similar = AsyncMock(return_value=[])
+        mem_factory.return_value = mock_mem
+        mock_graph = MagicMock()
+        mock_graph.extract_entities.return_value = []
+        mock_graph.get_related.return_value = []
+        graph_factory.return_value = mock_graph
+        mock_llm = MagicMock()
+        mock_llm.stream_chat = fake_stream
+        mock_llm_cls.return_value = mock_llm
+        return client.post(
+            f"/api/chat/conversations/{conv_id}/messages",
+            json={"content": "Hi there"},
+            cookies={"session_token": token},
+        )
+
+
+def _delete_owned(owner_id):
+    def before_reads(db, conversation_id, user_id):
         assert user_id == owner_id
-        assert chat.delete_conversation(conversation_id, user_id)
+        assert ChatService(db).delete_conversation(conversation_id, user_id)
 
-    return before_history
+    return before_reads
 
 
-def _reuse_before_history(db, owner_id, conv_id):
-    def before_history(chat, conversation_id, user_id, created_at):
-        assert conversation_id == conv_id
+def _reuse_owned(owner_id):
+    def before_reads(db, conversation_id, user_id):
         assert user_id == owner_id
+        chat = ChatService(db)
         assert chat.delete_conversation(conversation_id, user_id)
-        other = AuthService(chat.db).create_user(
-            email="other-send@test.com",
+        other = AuthService(db).create_user(
+            email=f"other-send-{conversation_id}@test.com",
             password="correctpass",
             display_name="Other",
         )
-        reused = Conversation(
+        db.add(Conversation(
             id=conversation_id,
             user_id=other.id,
             title="Other thread",
             created_at=datetime.now(timezone.utc).replace(tzinfo=None),
-        )
-        chat.db.add(reused)
-        chat.db.commit()
-        chat.db.add(Message(
+        ))
+        db.commit()
+        db.add(Message(
             conversation_id=conversation_id,
             role="user",
             content="FOREIGN-SECRET",
         ))
-        chat.db.commit()
-        db.expire_all()
+        db.commit()
 
-    return before_history
+    return before_reads
 
 
 # ── Default / CPA system prompt tests ────────────────────────────────────────

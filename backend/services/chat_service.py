@@ -13,6 +13,20 @@ class ConversationUnavailable(Exception):
     """The conversation is missing, not owned, or no longer the one this save targeted."""
 
 
+class SendView:
+    """Plain send-path fields. Not an ORM instance, so it cannot refresh by id."""
+
+    def __init__(
+        self,
+        document_scope: str | None,
+        persona_id: int | None,
+        messages: list[Message],
+    ):
+        self.document_scope = document_scope
+        self.persona_id = persona_id
+        self.messages = messages
+
+
 class ChatService:
     def __init__(self, db: DBSession):
         self.db = db
@@ -70,19 +84,38 @@ class ChatService:
         created_at: datetime,
     ) -> list[Message] | None:
         """History for that exact conversation, or None if it is gone or reused."""
-        if self.get_owned_conversation(conversation_id, user_id, created_at) is None:
+        view = self.get_send_view(conversation_id, user_id, created_at)
+        if view is None:
             return None
-        return (
-            self.db.query(Message)
-            .join(Conversation, Message.conversation_id == Conversation.id)
-            .filter(
-                Conversation.id == conversation_id,
-                Conversation.user_id == user_id,
-                Conversation.created_at == created_at,
-            )
-            .order_by(Message.created_at.asc())
-            .all()
+        return view.messages
+
+    def get_send_view(
+        self,
+        conversation_id: int,
+        user_id: int,
+        created_at: datetime,
+    ) -> SendView | None:
+        """Scope, persona, and history for that exact conversation.
+
+        Both statements filter id, owner, and created_at. They do not refresh a
+        cached conversation by primary key, so a reused id cannot leak another
+        user's row.
+        """
+        owned = _owned_filters(conversation_id, user_id, created_at)
+        row = self.db.execute(
+            select(Conversation.document_scope, Conversation.persona_id).where(*owned)
+        ).one_or_none()
+        if row is None:
+            return None
+        messages = list(
+            self.db.scalars(
+                select(Message)
+                .join(Conversation, Message.conversation_id == Conversation.id)
+                .where(*owned)
+                .order_by(Message.created_at.asc())
+            ).all()
         )
+        return SendView(row.document_scope, row.persona_id, messages)
 
     def delete_conversation(self, conversation_id: int, user_id: int) -> bool:
         conversation = self.get_conversation(conversation_id, user_id)
@@ -300,12 +333,16 @@ def _inserted_id(result) -> int | None:
     return None
 
 
-def _owned_conversation(conversation_id: int, user_id: int, created_at: datetime):
-    return exists().where(
+def _owned_filters(conversation_id: int, user_id: int, created_at: datetime):
+    return (
         Conversation.id == conversation_id,
         Conversation.user_id == user_id,
         Conversation.created_at == created_at,
     )
+
+
+def _owned_conversation(conversation_id: int, user_id: int, created_at: datetime):
+    return exists().where(*_owned_filters(conversation_id, user_id, created_at))
 
 
 def _auto_title(content: str) -> str:

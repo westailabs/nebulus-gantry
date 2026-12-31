@@ -259,7 +259,10 @@ def get_conversation(
     conversation = chat.get_conversation(conversation_id, user.id)
     if not conversation:
         raise HTTPException(status_code=404, detail="Conversation not found")
-    messages = chat.get_messages(conversation_id)
+    created_at = conversation.created_at
+    messages = chat.get_owned_messages(conversation_id, user.id, created_at)
+    if messages is None:
+        raise HTTPException(status_code=404, detail="Conversation not found")
     return {"conversation": conversation, "messages": messages}
 
 
@@ -500,20 +503,27 @@ def get_conversation_audit_entries(
     return {"conversation_id": conversation_id, "entries": [_user_audit_entry(r, d) for r, d in rows]}
 
 
-def _conversation_for_send(
-    chat: ChatService,
-    conversation_id: int,
-    user_id: int,
-    created_at,
-):
-    """Load the send target by id, owner, and created_at, or 404."""
+def _missing_conversation():
+    raise HTTPException(status_code=404, detail="Conversation not found")
+
+
+def _send_view(chat: ChatService, conversation_id: int, user_id: int, created_at):
+    """Load scope, persona, and history by id, owner, and created_at, or 404."""
     try:
-        conversation = chat.get_owned_conversation(conversation_id, user_id, created_at)
+        view = chat.get_send_view(conversation_id, user_id, created_at)
     except ObjectDeletedError:
-        conversation = None
-    if conversation is None:
-        raise HTTPException(status_code=404, detail="Conversation not found")
-    return conversation
+        view = None
+    if view is None:
+        _missing_conversation()
+    return view
+
+
+def _conversation_missing_event() -> str:
+    return (
+        "event: error\ndata: "
+        + json.dumps({"detail": "Conversation not found"})
+        + "\n\n"
+    )
 
 
 @router.post("/conversations/{conversation_id}/messages")
@@ -533,6 +543,8 @@ async def send_message(  # noqa: C901
         raise HTTPException(status_code=404, detail="Conversation not found")
     owner_id = user.id
     conversation_created_at = conversation.created_at
+    # Drop the request-start instance. Later reads must not refresh it by id.
+    db.expire(conversation)
 
     # Save user message (Phase 0: no LTM embed side effect after the reply)
     try:
@@ -543,13 +555,9 @@ async def send_message(  # noqa: C901
             user_id=owner_id,
             created_at=conversation_created_at,
         )
-    except (ConversationUnavailable, IntegrityError):
-        raise HTTPException(status_code=404, detail="Conversation not found")
-    # Do not read the request-start ORM instance after this point. A delete
-    # and id reuse would lazy-load the other conversation.
-    conversation = _conversation_for_send(
-        chat, conversation_id, owner_id, conversation_created_at
-    )
+    except (ConversationUnavailable, IntegrityError, ObjectDeletedError):
+        _missing_conversation()
+    view = _send_view(chat, conversation_id, owner_id, conversation_created_at)
 
     # --- LTM: Query long-term memory for context ---
     memory_service = None
@@ -581,13 +589,15 @@ async def send_message(  # noqa: C901
 
     # --- RAG: Query document knowledge vault ---
     rag_context = ""
-    rag_scoped = bool(conversation.document_scope)
+    document_scope_raw = view.document_scope
+    persona_id_for_send = view.persona_id
+    rag_scoped = bool(document_scope_raw)
     citations: list[dict] = []
     retrieval_error = False
     if rag_scoped:
         try:
             document_service = _create_document_service(db)
-            document_scope = json.loads(conversation.document_scope)
+            document_scope = json.loads(document_scope_raw)
             results = document_service.retrieve_sources(
                 user_id=user.id,
                 query=request.content,
@@ -652,8 +662,8 @@ async def send_message(  # noqa: C901
     persona_temperature = None
     try:
         persona_service = _create_persona_service(db)
-        if conversation.persona_id:
-            persona = persona_service.get_persona(conversation.persona_id, user.id)
+        if persona_id_for_send:
+            persona = persona_service.get_persona(persona_id_for_send, user.id)
         if persona is None:
             persona = persona_service.get_default_system_persona()
         if persona:
@@ -699,19 +709,9 @@ async def send_message(  # noqa: C901
         system_content = f"{system_content}\n\n{rag_context}"
 
     # History must match the conversation this send started, not a reused id.
-    try:
-        _conversation_for_send(chat, conversation_id, owner_id, conversation_created_at)
-        messages = chat.get_owned_messages(
-            conversation_id, owner_id, conversation_created_at
-        )
-    except ObjectDeletedError:
-        messages = None
-    if messages is None:
-        raise HTTPException(status_code=404, detail="Conversation not found")
-    llm_messages = [
-        {"role": "system", "content": system_content},
-    ]
-    for msg in messages:
+    view = _send_view(chat, conversation_id, owner_id, conversation_created_at)
+    llm_messages = [{"role": "system", "content": system_content}]
+    for msg in view.messages:
         llm_messages.append({"role": msg.role, "content": msg.content})
 
     # Stream response from LLM — use requested model or default
@@ -719,6 +719,14 @@ async def send_message(  # noqa: C901
     llm_model = requested_model or get_default_model()
     chat_tools_on = ChatToolsSettings(db).is_enabled()
     persona_id = persona.id if persona is not None else None
+
+    def _still_owned() -> bool:
+        try:
+            return chat.get_send_view(
+                conversation_id, owner_id, conversation_created_at
+            ) is not None
+        except ObjectDeletedError:
+            return False
 
     async def generate():  # noqa: C901
         full_response = ""
@@ -729,6 +737,9 @@ async def send_message(  # noqa: C901
         meta: dict = {}
         shown: list[dict] = []
         try:
+            if not _still_owned():
+                yield _conversation_missing_event()
+                return
             if chat_tools_on:
                 # Non-streaming native tool loop. The browser still gets SSE.
                 full_response = await run_tool_loop(
@@ -747,6 +758,9 @@ async def send_message(  # noqa: C901
                 async for chunk in llm.stream_chat(
                     llm_messages, model=llm_model, temperature=persona_temperature
                 ):
+                    if not _still_owned():
+                        yield _conversation_missing_event()
+                        return
                     full_response += chunk
                     yield f"data: {json.dumps({'content': chunk})}\n\n"
 
@@ -789,7 +803,7 @@ async def send_message(  # noqa: C901
                     user_id=owner_id,
                     created_at=conversation_created_at,
                 )
-            except (ConversationUnavailable, IntegrityError):
+            except (ConversationUnavailable, IntegrityError, ObjectDeletedError):
                 assistant_msg = None
                 logger.warning(
                     "Assistant reply was not saved because the conversation was gone"
@@ -815,6 +829,9 @@ async def send_message(  # noqa: C901
         except (GeneratorExit, asyncio.CancelledError):
             outcome = "client_aborted"
             raise
+        except (ObjectDeletedError, ConversationUnavailable, IntegrityError):
+            yield _conversation_missing_event()
+            return
         except Exception as e:
             outcome = "error"
             error_type = type(e).__name__

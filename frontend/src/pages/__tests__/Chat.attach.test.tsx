@@ -1,4 +1,5 @@
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { MemoryRouter, Route, Routes, useNavigate } from 'react-router-dom';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { Chat } from '../Chat';
 import { useAuthStore } from '../../stores/authStore';
@@ -318,6 +319,39 @@ describe('Chat attachments', () => {
     await waitFor(() => expect(screen.queryByRole('alert')).not.toBeInTheDocument());
     unmount();
     render(<Chat />);
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+  });
+
+  it('clears a welcome-screen attach error after navigating away and back', async () => {
+    vi.mocked(documentApi.uploadDocument).mockRejectedValue(new Error('upload failed'));
+
+    function Harness() {
+      const navigate = useNavigate();
+      return (
+        <>
+          <button type="button" onClick={() => navigate('/away')}>Leave chat</button>
+          <button type="button" onClick={() => navigate('/')}>Back to chat</button>
+          <Routes>
+            <Route path="/" element={<Chat />} />
+            <Route path="/away" element={<div>away</div>} />
+          </Routes>
+        </>
+      );
+    }
+
+    render(
+      <MemoryRouter initialEntries={['/']}>
+        <Harness />
+      </MemoryRouter>,
+    );
+    fireEvent.change(document.querySelector('input[type="file"]') as HTMLInputElement, {
+      target: { files: [fileOfSize('notes.txt', 12)] },
+    });
+    expect(await screen.findByRole('alert')).toHaveTextContent('upload failed');
+    fireEvent.click(screen.getByRole('button', { name: 'Leave chat' }));
+    expect(await screen.findByText('away')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Back to chat' }));
+    expect(await screen.findByRole('textbox')).toBeInTheDocument();
     expect(screen.queryByRole('alert')).not.toBeInTheDocument();
   });
 
