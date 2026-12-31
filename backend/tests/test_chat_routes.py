@@ -158,8 +158,16 @@ class TestGetConversation:
         conv_id = create_resp.json()["id"]
 
         # Add a message directly via ChatService
+        user, _token = test_user
         chat_svc = ChatService(db)
-        chat_svc.add_message(conv_id, "user", "Hello")
+        stored = db.query(Conversation).filter(Conversation.id == conv_id).one()
+        chat_svc.add_message(
+            stored.id,
+            "user",
+            "Hello",
+            user_id=user.id,
+            created_at=stored.created_at,
+        )
 
         response = client.get(
             f"/api/chat/conversations/{conv_id}",

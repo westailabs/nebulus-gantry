@@ -131,6 +131,48 @@ describe('Chat attachments', () => {
     expect(chatApi.deleteConversationIfEmpty).not.toHaveBeenCalled();
   });
 
+  it('continues the batch after a server failure and names the failed file', async () => {
+    vi.mocked(documentApi.uploadDocument)
+      .mockRejectedValueOnce(new Error('upload failed'))
+      .mockResolvedValueOnce({
+        id: 10,
+        filename: 'second.txt',
+        content_type: 'txt',
+        file_size: 4,
+        chunk_count: 1,
+        status: 'ready',
+        error_message: null,
+        collection_id: null,
+        created_at: '2026-01-01T00:00:00Z',
+      });
+    render(<Chat />);
+    const textarea = screen.getByRole('textbox');
+    fireEvent.drop(textarea.parentElement as HTMLElement, {
+      dataTransfer: {
+        files: [fileOfSize('notes.txt', 12), fileOfSize('second.txt', 12)],
+      },
+    });
+    const alert = await screen.findByRole('alert');
+    expect(alert).toHaveTextContent('notes.txt: upload failed');
+    await waitFor(() => expect(documentApi.uploadDocument).toHaveBeenCalledTimes(2));
+    expect(chatApi.deleteConversationIfEmpty).not.toHaveBeenCalled();
+  });
+
+  it('names every file that was not uploaded when the thread cannot be created', async () => {
+    vi.mocked(chatApi.createConversation).mockRejectedValue(new Error('could not start'));
+    render(<Chat />);
+    const textarea = screen.getByRole('textbox');
+    fireEvent.drop(textarea.parentElement as HTMLElement, {
+      dataTransfer: {
+        files: [fileOfSize('notes.txt', 12), fileOfSize('second.txt', 12)],
+      },
+    });
+    const alert = await screen.findByRole('alert');
+    expect(alert).toHaveTextContent('could not start');
+    expect(alert).toHaveTextContent('Not uploaded: notes.txt, second.txt');
+    expect(documentApi.uploadDocument).not.toHaveBeenCalled();
+  });
+
   it('allows a file of exactly 25 MiB', async () => {
     render(<Chat />);
     const input = document.querySelector('input[type="file"]') as HTMLInputElement;

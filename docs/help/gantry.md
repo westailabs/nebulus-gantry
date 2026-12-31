@@ -83,7 +83,8 @@ Limits that keep reading safe:
 You can also attach a file from the chat box, paste an image, or drop a file
 onto the message field. A file larger than 25 MB is rejected before anything
 is uploaded. If a drop or paste includes several files, every oversized file
-is named. Attached files are saved to the Knowledge Vault and remain there
+is named. A file that fails on the server does not skip the rest of that
+batch; each failure is named. Attached files are saved to the Knowledge Vault and remain there
 if the conversation is deleted. The upload is added to the current thread so
 the next answer can use it. If that first attachment is started from the
 welcome screen and fails, only the empty thread created for the attempt is

@@ -324,15 +324,27 @@ export function Chat() {
       setAttaching(true);
       const createdForAttempt = currentConversationId == null;
       let createdSnapshot: Conversation | null = null;
-      try {
-        let conversationId = currentConversationId;
-        if (!conversationId) {
+      let conversationId = currentConversationId;
+      if (!conversationId) {
+        try {
           conversationId = await createConversation();
           createdSnapshot = useChatStore.getState().conversations.find(
             (conversation) => conversation.id === conversationId
           ) ?? null;
+        } catch (err) {
+          const message = (err as Error).message || 'Could not attach the file.';
+          const skipped = accepted.map((file) => file.name).join(', ');
+          setAttachError(
+            skipped ? `${message}\nNot uploaded: ${skipped}` : message
+          );
+          setAttaching(false);
+          return;
         }
-        for (const file of accepted) {
+      }
+      const failures: string[] = [];
+      let attachedAny = false;
+      for (const file of accepted) {
+        try {
           const uploaded = await documentApi.uploadDocument(file);
           const latest = await chatApi.getConversation(conversationId);
           const scope = parseScope(latest.conversation.document_scope);
@@ -344,27 +356,33 @@ export function Chat() {
           setAttachedNames((prev) =>
             prev.includes(uploaded.filename) ? prev : [...prev, uploaded.filename]
           );
+          attachedAny = true;
+        } catch (err) {
+          const message = (err as Error).message || 'Could not attach the file.';
+          failures.push(`${file.name}: ${message}`);
         }
+      }
+      if (failures.length === 0) {
         if (sizeError) {
           setAttachError(sizeError);
         }
-      } catch (err) {
-        const message = (err as Error).message || 'Could not attach the file.';
-        if (createdForAttempt && createdSnapshot != null) {
-          keepAttachErrorRef.current = true;
-          try {
-            await removeUntouchedEmptyConversation(createdSnapshot);
-          } catch {
-            // Keep the original upload error if cleanup fails.
-          }
-          if (useChatStore.getState().currentConversationId === createdSnapshot.id) {
-            keepAttachErrorRef.current = false;
-          }
-        }
-        setAttachError(sizeError ? `${sizeError}\n${message}` : message);
-      } finally {
         setAttaching(false);
+        return;
       }
+      if (createdForAttempt && createdSnapshot != null && !attachedAny) {
+        keepAttachErrorRef.current = true;
+        try {
+          await removeUntouchedEmptyConversation(createdSnapshot);
+        } catch {
+          // Keep the original upload error if cleanup fails.
+        }
+        if (useChatStore.getState().currentConversationId === createdSnapshot.id) {
+          keepAttachErrorRef.current = false;
+        }
+      }
+      const detail = failures.join('\n');
+      setAttachError([sizeError, detail].filter(Boolean).join('\n'));
+      setAttaching(false);
     },
     [currentConversationId, createConversation]
   );

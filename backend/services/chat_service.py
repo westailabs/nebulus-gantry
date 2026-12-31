@@ -1,11 +1,15 @@
-from datetime import datetime
+from datetime import datetime, timezone
 
-from sqlalchemy import exists
+from sqlalchemy import exists, insert, literal, select
 from sqlalchemy.orm import Session as DBSession
 
 from backend.models.conversation import Conversation
 from backend.models.message import Message
 from backend.schemas.utc_datetime import serialize_utc_datetime
+
+
+class ConversationUnavailable(Exception):
+    """The conversation is missing, not owned, or no longer the one this save targeted."""
 
 
 class ChatService:
@@ -102,26 +106,78 @@ class ChatService:
             conversation.title = title
             self.db.commit()
 
-    def add_message(self, conversation_id: int, role: str, content: str) -> Message:
-        message = Message(conversation_id=conversation_id, role=role, content=content)
-        self.db.add(message)
+    def add_message(
+        self,
+        conversation_id: int,
+        role: str,
+        content: str,
+        *,
+        user_id: int,
+        created_at: datetime,
+    ) -> Message:
+        """Insert a message only if that owned conversation still exists.
 
-        # Update conversation's updated_at and auto-title on first user message
-        conversation = self.db.query(Conversation).filter(Conversation.id == conversation_id).first()
-        if conversation:
-            from datetime import datetime, timezone
-            # Use naive UTC datetime for SQLite compatibility
-            conversation.updated_at = datetime.now(timezone.utc).replace(tzinfo=None)
+        Ownership and created_at are checked in the INSERT itself, at save
+        time. A conversation deleted and recreated with the same id does not
+        receive the message.
+        """
+        message_created_at = datetime.now(timezone.utc).replace(tzinfo=None)
+        owned = _owned_conversation(conversation_id, user_id, created_at)
+        inserted = self.db.execute(
+            insert(Message)
+            .from_select(
+                ["conversation_id", "role", "content", "created_at"],
+                select(
+                    literal(conversation_id),
+                    literal(role),
+                    literal(content),
+                    literal(message_created_at),
+                ).where(owned),
+            )
+            .returning(Message.id)
+        ).first()
+        if inserted is None:
+            self.db.rollback()
+            raise ConversationUnavailable()
 
-            if role == "user" and conversation.title == "New Thread":
-                title = content.strip()[:60]
-                if len(content.strip()) > 60:
-                    title = title.rsplit(" ", 1)[0] + "..."
-                conversation.title = title
-
+        conversation = (
+            self.db.query(Conversation)
+            .filter(
+                Conversation.id == conversation_id,
+                Conversation.user_id == user_id,
+                Conversation.created_at == created_at,
+            )
+            .first()
+        )
+        if conversation is None:
+            self.db.rollback()
+            raise ConversationUnavailable()
+        conversation.updated_at = datetime.now(timezone.utc).replace(tzinfo=None)
+        if role == "user" and conversation.title == "New Thread":
+            conversation.title = _auto_title(content)
         self.db.commit()
-        self.db.refresh(message)
-        return message
+        return self.db.query(Message).filter(Message.id == inserted[0]).one()
+
+    def set_message_sources(
+        self,
+        message_id: int,
+        conversation_id: int,
+        user_id: int,
+        created_at: datetime,
+        sources: str,
+    ) -> bool:
+        """Store citations only on a message row that was written for this conversation."""
+        updated = (
+            self.db.query(Message)
+            .filter(
+                Message.id == message_id,
+                Message.conversation_id == conversation_id,
+                _owned_conversation(conversation_id, user_id, created_at),
+            )
+            .update({Message.sources: sources}, synchronize_session=False)
+        )
+        self.db.commit()
+        return updated == 1
 
     def get_messages(self, conversation_id: int) -> list[Message]:
         return (
@@ -139,6 +195,22 @@ class ChatService:
             self.db.commit()
             self.db.refresh(conv)
         return conv
+
+
+def _owned_conversation(conversation_id: int, user_id: int, created_at: datetime):
+    return exists().where(
+        Conversation.id == conversation_id,
+        Conversation.user_id == user_id,
+        Conversation.created_at == created_at,
+    )
+
+
+def _auto_title(content: str) -> str:
+    stripped = content.strip()
+    title = stripped[:60]
+    if len(stripped) > 60:
+        title = title.rsplit(" ", 1)[0] + "..."
+    return title
 
 
 def _snapshot_matches(

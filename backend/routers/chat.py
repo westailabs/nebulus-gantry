@@ -23,7 +23,7 @@ from backend.services.audit_service import (
     client_ip,
     event_to_dict,
 )
-from backend.services.chat_service import ChatService
+from backend.services.chat_service import ChatService, ConversationUnavailable
 from backend.services.document_service import (
     RetrievalError,
     cited_citations,
@@ -507,13 +507,26 @@ async def send_message(  # noqa: C901
     chat: ChatService = Depends(get_chat_service),
     db: DBSession = Depends(get_db),
 ):
-    # Verify conversation exists and belongs to user
+    # Verify conversation exists and belongs to user. The save below checks
+    # again, in the INSERT, so a delete that lands during this request cannot
+    # attach the message to a reused conversation id.
     conversation = chat.get_conversation(conversation_id, user.id)
     if not conversation:
         raise HTTPException(status_code=404, detail="Conversation not found")
+    owner_id = user.id
+    conversation_created_at = conversation.created_at
 
     # Save user message (Phase 0: no LTM embed side effect after the reply)
-    chat.add_message(conversation_id, "user", request.content)
+    try:
+        chat.add_message(
+            conversation_id,
+            "user",
+            request.content,
+            user_id=owner_id,
+            created_at=conversation_created_at,
+        )
+    except ConversationUnavailable:
+        raise HTTPException(status_code=404, detail="Conversation not found")
 
     # --- LTM: Query long-term memory for context ---
     memory_service = None
@@ -584,7 +597,19 @@ async def send_message(  # noqa: C901
                 meta = {"generation_time_ms": int((time.monotonic() - start_time) * 1000),
                         "sources": [], "refused": True, "correlation_id": correlation_id}
                 yield f"event: done\ndata: {json.dumps(meta)}\n\n"
-                refusal_message_id = chat.add_message(conversation_id, "assistant", message).id
+                try:
+                    refusal_message_id = chat.add_message(
+                        conversation_id,
+                        "assistant",
+                        message,
+                        user_id=owner_id,
+                        created_at=conversation_created_at,
+                    ).id
+                except ConversationUnavailable:
+                    refusal_message_id = None
+                    logger.warning(
+                        "Refusal was not saved because the conversation was gone"
+                    )
             except (GeneratorExit, asyncio.CancelledError):
                 outcome = "client_aborted"
                 raise
@@ -725,12 +750,33 @@ async def send_message(  # noqa: C901
             yield f"event: done\ndata: {json.dumps(meta)}\n\n"
 
             # Save assistant response after streaming completes
-            assistant_msg = chat.add_message(conversation_id, "assistant", full_response)
-            message_id = assistant_msg.id
-            if shown:
+            try:
+                assistant_msg = chat.add_message(
+                    conversation_id,
+                    "assistant",
+                    full_response,
+                    user_id=owner_id,
+                    created_at=conversation_created_at,
+                )
+            except ConversationUnavailable:
+                assistant_msg = None
+                logger.warning(
+                    "Assistant reply was not saved because the conversation was gone"
+                )
+            message_id = None if assistant_msg is None else assistant_msg.id
+            if shown and assistant_msg is not None:
                 try:
-                    assistant_msg.sources = json.dumps(shown)
-                    chat.db.commit()
+                    saved = chat.set_message_sources(
+                        assistant_msg.id,
+                        conversation_id,
+                        owner_id,
+                        conversation_created_at,
+                        json.dumps(shown),
+                    )
+                    if not saved:
+                        logger.warning(
+                            "Citations were not saved because the message row was not written"
+                        )
                 except Exception as e:
                     # Roll back so the session stays usable for the audit row in finally.
                     chat.db.rollback()
