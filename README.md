@@ -21,7 +21,7 @@ Coding agents should read [AGENTS.md](AGENTS.md).
 
 ### 🎨 Beautiful Chat Interface
 
-- **Dark-themed UI** inspired by Claude.AI - Professional, distraction-free design
+- **Selectable themes** - Gantry Dark, Light, Cyberpunk, Dracula, Nord, Monokai, Solarized Dark, Railscasts, and Grok Bot
 - **Real-time streaming** - SSE-powered responses with typewriter effect
 - **Markdown rendering** - Code blocks with syntax highlighting, tables, lists
 - **Mobile responsive** - Collapsible sidebar, adaptive layout

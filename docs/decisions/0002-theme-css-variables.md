@@ -2,8 +2,9 @@
 
 ## Context
 
-The UI provides multiple selectable theme presets. Styling needs to consume
-the same semantic colors regardless of the selected palette.
+The UI provides multiple selectable theme presets, including Railscasts and
+Grok Bot. Styling needs to consume the same semantic colors regardless of the
+selected palette.
 
 ## Decision
 

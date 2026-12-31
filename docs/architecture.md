@@ -83,7 +83,9 @@ and is no longer pending. The user-facing summary is in
 Theme presets supply semantic color tokens as CSS custom properties. The UI
 applies a theme before first paint, saves the choice in browser storage, and
 also syncs the user's preference through the preferences API. The preset list
-and storage key are defined in `frontend/src/theme/themes.ts`.
+and storage key are defined in `frontend/src/theme/themes.ts`. Settings offers
+Gantry Dark, Light, Cyberpunk, Dracula, Nord, Monokai, Solarized Dark,
+Railscasts, and Grok Bot.
 
 ## Task runner
 
