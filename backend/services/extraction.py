@@ -256,27 +256,119 @@ def _table_as_text(table) -> str:
 def _extract_xlsx(content: bytes) -> str:
     inspect_office_zip(content)
     _harden_xlsx_xml()
+    check_upload_deadline()
     from openpyxl import load_workbook
 
-    workbook = load_workbook(io.BytesIO(content), data_only=True, read_only=True)
+    # data_only keeps stored results, including 0, False, and blank text.
+    # A second read-only load supplies formula text when Excel stored no value.
+    # Formulas are never evaluated.
+    cached_book = load_workbook(io.BytesIO(content), data_only=True, read_only=True)
+    formula_book = None
+    try:
+        formula_book = load_workbook(
+            io.BytesIO(content), data_only=False, read_only=True
+        )
+        return _xlsx_text(cached_book, formula_book)
+    finally:
+        _close_workbook(formula_book)
+        _close_workbook(cached_book)
+
+
+def _close_workbook(workbook) -> None:
+    if workbook is None:
+        return
+    try:
+        workbook.close()
+    except Exception:
+        logger.exception("Failed to close spreadsheet workbook")
+
+
+def _xlsx_text(cached_book, formula_book) -> str:
     parts: list[str] = []
     chars = 0
-    try:
-        for sheet in workbook.worksheets:
-            parts.append(f"Sheet: {sheet.title}")
-            for row in sheet.iter_rows(values_only=True):
-                values = ["" if cell is None else str(cell) for cell in row]
-                if any(value.strip() for value in values):
-                    line = "\t".join(values)
-                    chars += len(line)
-                    if chars > MAX_EXTRACTED_CHARS:
-                        raise ExtractionError(
-                            "Extracted text exceeds the document size limit."
-                        )
-                    parts.append(line)
-    finally:
-        workbook.close()
+    cached_sheets = list(cached_book.worksheets)
+    formula_sheets = list(formula_book.worksheets)
+    count = max(len(cached_sheets), len(formula_sheets))
+    for index in range(count):
+        check_upload_deadline()
+        cached_sheet = cached_sheets[index] if index < len(cached_sheets) else None
+        formula_sheet = (
+            formula_sheets[index] if index < len(formula_sheets) else None
+        )
+        title = (cached_sheet or formula_sheet).title
+        parts.append(f"Sheet: {title}")
+        chars = _append_xlsx_rows(parts, chars, cached_sheet, formula_sheet)
     return "\n".join(parts)
+
+
+def _append_xlsx_rows(parts: list[str], chars: int, cached_sheet, formula_sheet) -> int:
+    cached_iter = iter(cached_sheet.iter_rows()) if cached_sheet is not None else iter(())
+    formula_iter = (
+        iter(formula_sheet.iter_rows()) if formula_sheet is not None else iter(())
+    )
+    while True:
+        check_upload_deadline()
+        cached_row = next(cached_iter, None)
+        formula_row = next(formula_iter, None)
+        if cached_row is None and formula_row is None:
+            return chars
+        cached_cells = (
+            {cell.column: cell for cell in cached_row} if cached_row else {}
+        )
+        formula_cells = (
+            {cell.column: cell for cell in formula_row} if formula_row else {}
+        )
+        columns = sorted(set(cached_cells) | set(formula_cells))
+        values = [
+            _xlsx_cell_text(cached_cells.get(column), formula_cells.get(column))
+            for column in columns
+        ]
+        if any(value.strip() for value in values):
+            line = "\t".join(values)
+            chars += len(line)
+            if chars > MAX_EXTRACTED_CHARS:
+                raise ExtractionError(
+                    "Extracted text exceeds the document size limit."
+                )
+            parts.append(line)
+
+
+def _formula_text(value: object) -> str | None:
+    if isinstance(value, str) and value.startswith("="):
+        return value
+    text = getattr(value, "text", None)
+    if isinstance(text, str) and text:
+        return text if text.startswith("=") else f"={text}"
+    return None
+
+
+def _cached_text(cell) -> str | None:
+    """Return a stored cell result, or None when no cached value exists.
+
+    ``0``, ``False``, and ``""`` are stored results. openpyxl reports a cached
+    empty string as ``data_type == "str"`` with a missing value.
+    """
+    if cell is None:
+        return None
+    value = cell.value
+    if value is None and getattr(cell, "data_type", None) == "str":
+        return ""
+    if value is None:
+        return None
+    return str(value)
+
+
+def _xlsx_cell_text(cached_cell, formula_cell) -> str:
+    cached = _cached_text(cached_cell)
+    raw = None if formula_cell is None else formula_cell.value
+    formula = _formula_text(raw)
+    if formula is not None and cached is None:
+        return formula
+    if cached is not None:
+        return cached
+    if raw is None:
+        return ""
+    return str(raw)
 
 
 def _harden_xlsx_xml() -> None:

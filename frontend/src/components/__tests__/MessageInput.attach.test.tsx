@@ -25,6 +25,15 @@ vi.mock('../../services/api', () => ({
 }));
 
 describe('MessageInput attachments', () => {
+  it('tells users attached files stay in the Knowledge Vault', () => {
+    render(<MessageInput onSend={vi.fn()} onAttach={vi.fn()} />);
+    expect(
+      screen.getByText(
+        'Attached files are saved to the Knowledge Vault and remain there if this conversation is deleted.',
+      ),
+    ).toBeInTheDocument();
+  });
+
   it('shows an attach button that opens the file picker', async () => {
     const user = userEvent.setup();
     render(<MessageInput onSend={vi.fn()} onAttach={vi.fn()} />);

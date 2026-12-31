@@ -9,6 +9,7 @@ import { NotificationBlock } from '../components/NotificationBlock';
 import { ExportActions } from '../components/ExportActions';
 import { useChatStore } from '../stores/chatStore';
 import { useAuthStore } from '../stores/authStore';
+import { isUploadTooLarge, UPLOAD_TOO_LARGE_MESSAGE } from '../utils/uploadLimit';
 import { useDispatchStore } from '../stores/dispatchStore';
 import { useConfigStore, useHideDevChrome } from '../stores/configStore';
 import { quickPromptsFor } from '../demo/quickPrompts';
@@ -16,6 +17,23 @@ import { chatApi, dispatchApi, documentApi } from '../services/api';
 import type { Citation, Message, MessageMeta, Conversation, Persona, DocumentScope } from '../types/api';
 
 const OVERLORD_ROUTING_ENABLED = false; // Direct LLM mode for appliance
+
+
+async function removeEmptyOwnedConversation(id: number): Promise<void> {
+  if (!useAuthStore.getState().user) {
+    return;
+  }
+  const detail = await chatApi.getConversation(id);
+  if (detail.messages.length > 0) {
+    return;
+  }
+  await chatApi.deleteConversation(id);
+  useChatStore.setState((state) => ({
+    conversations: state.conversations.filter((conversation) => conversation.id !== id),
+    currentConversationId:
+      state.currentConversationId === id ? null : state.currentConversationId,
+  }));
+}
 
 
 export function Chat() {
@@ -35,6 +53,7 @@ export function Chat() {
   const [attachedNames, setAttachedNames] = useState<string[]>([]);
   const pendingMessageRef = useRef<{ content: string; model?: string } | null>(null);
   const previousConversationIdRef = useRef<number | null>(currentConversationId);
+  const keepAttachErrorRef = useRef(false);
 
   // Clear dispatch events when conversation changes
   useEffect(() => {
@@ -46,16 +65,22 @@ export function Chat() {
     const previousId = previousConversationIdRef.current;
     previousConversationIdRef.current = currentConversationId;
     // Keep chips when a welcome-screen attach creates the first conversation.
+    // Keep the upload error when that attempt is removed and the welcome screen returns.
     if (previousId && previousId !== currentConversationId) {
       setAttachedNames([]);
-      setAttachError(null);
+      if (!keepAttachErrorRef.current) {
+        setAttachError(null);
+      }
     }
 
     if (!currentConversationId) {
       setMessages([]);
       setCurrentConversation(null);
       setAttachedNames([]);
-      setAttachError(null);
+      if (!keepAttachErrorRef.current) {
+        setAttachError(null);
+      }
+      keepAttachErrorRef.current = false;
       return;
     }
 
@@ -282,12 +307,19 @@ export function Chat() {
 
   const handleAttach = useCallback(
     async (file: File) => {
+      if (isUploadTooLarge(file.size)) {
+        setAttachError(UPLOAD_TOO_LARGE_MESSAGE);
+        return;
+      }
       setAttachError(null);
       setAttaching(true);
+      const createdForAttempt = currentConversationId == null;
+      let createdId: number | null = null;
       try {
         let conversationId = currentConversationId;
         if (!conversationId) {
           conversationId = await createConversation();
+          createdId = conversationId;
         }
         const uploaded = await documentApi.uploadDocument(file);
         const latest = await chatApi.getConversation(conversationId);
@@ -301,7 +333,19 @@ export function Chat() {
           prev.includes(uploaded.filename) ? prev : [...prev, uploaded.filename]
         );
       } catch (err) {
-        setAttachError((err as Error).message || 'Could not attach the file.');
+        const message = (err as Error).message || 'Could not attach the file.';
+        if (createdForAttempt && createdId != null) {
+          keepAttachErrorRef.current = true;
+          try {
+            await removeEmptyOwnedConversation(createdId);
+          } catch {
+            // Keep the original upload error if cleanup fails.
+          }
+          if (useChatStore.getState().currentConversationId === createdId) {
+            keepAttachErrorRef.current = false;
+          }
+        }
+        setAttachError(message);
       } finally {
         setAttaching(false);
       }

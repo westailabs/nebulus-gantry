@@ -262,6 +262,11 @@ export function MessageInput({
             )}
           </div>
         )}
+        {onAttach && (
+          <p className="mb-2 text-xs text-gray-400">
+            Attached files are saved to the Knowledge Vault and remain there if this conversation is deleted.
+          </p>
+        )}
         {attachedNames.length > 0 && (
           <div className="mb-2 flex flex-wrap gap-1.5">
             {attachedNames.map((name) => (

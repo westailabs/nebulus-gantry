@@ -89,6 +89,10 @@ export function MessageBubble({ message, isUnsaved = false }: MessageBubbleProps
                     </code>
                   );
                 },
+                img({ alt }) {
+                  const label = typeof alt === 'string' && alt.trim() !== '' ? alt : '[Image]';
+                  return <span>{label}</span>;
+                },
                 a({ href, children }) {
                   if (href?.startsWith(SOURCE_HREF)) {
                     const src = findSource(parseInt(href.slice(SOURCE_HREF.length), 10));
