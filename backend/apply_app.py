@@ -14,8 +14,15 @@ from pydantic import BaseModel, Field
 
 from backend.config import settings
 from backend.services.preview_store import content_hash as hash_payload
-from backend.services.runner.apply_service import apply_diff
+from backend.services.runner.apply_service import already_applied_result, apply_diff
 from backend.services.runner.errors import ApplyError, InvalidDiffError, RunnerError
+from backend.services.redact import redact_explicit_secrets
+from backend.services.runner.plan_patch import (
+    delete_plan_diff,
+    hold_apply_lock,
+    load_checked_plan_diff,
+    sweep_plan_temps,
+)
 from backend.services.runner.internal_auth import (
     apply_token,
     make_token_dependency,
@@ -31,6 +38,7 @@ app = FastAPI(title="Gantry Apply")
 @app.on_event("startup")
 def _refuse_blank_token() -> None:
     require_apply_token_at_startup()
+    sweep_plan_temps()
 
 
 class ApplyRequest(BaseModel):
@@ -83,7 +91,9 @@ def ensure_worktree(body: EnsureWorktreeRequest) -> dict:
         _assert_source_allowlisted(body.source)
         path = get_or_create_worktree(body.task_id, source=body.source)
     except RunnerError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
+        raise HTTPException(
+            status_code=400, detail=redact_explicit_secrets(str(exc))
+        ) from exc
     return {"task_id": body.task_id, "worktree_path": str(path)}
 
 
@@ -95,19 +105,40 @@ def apply(body: ApplyRequest) -> dict:
             status_code=422,
             detail="content_hash does not match the frozen preview payload",
         )
-    diff = body.payload.get("diff")
     worktree_path = body.payload.get("worktree_path")
-    if not isinstance(diff, str) or not isinstance(worktree_path, str):
+    task_id = body.payload.get("task_id")
+    expected = body.payload.get("raw_diff_sha256")
+    if not isinstance(worktree_path, str) or not isinstance(task_id, str):
         raise HTTPException(
             status_code=422,
-            detail="Frozen payload must include string diff and worktree_path",
+            detail="Frozen payload must include string task_id and worktree_path",
+        )
+    if not isinstance(expected, str) or len(expected) < 16:
+        raise HTTPException(
+            status_code=422,
+            detail="Frozen payload must include the raw plan content hash",
         )
     try:
-        result = apply_diff(
-            body.preview_id, diff, worktree_path, pending_id=body.pending_id
-        )
+        from backend.services.runner.plan_patch import plan_diff_path
+
+        if not plan_diff_path(task_id).is_file():
+            prior = already_applied_result(body.preview_id, worktree_path)
+            if prior is not None:
+                return prior.to_dict()
+        with hold_apply_lock(task_id):
+            raw = load_checked_plan_diff(task_id, expected)
+            result = apply_diff(
+                body.preview_id, raw, worktree_path, pending_id=body.pending_id
+            )
     except (ApplyError, InvalidDiffError) as exc:
-        raise HTTPException(status_code=422, detail=str(exc)) from exc
+        delete_plan_diff(task_id)
+        raise HTTPException(
+            status_code=422, detail=redact_explicit_secrets(str(exc))
+        ) from exc
     except RunnerError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
+        delete_plan_diff(task_id)
+        raise HTTPException(
+            status_code=400, detail=redact_explicit_secrets(str(exc))
+        ) from exc
+    delete_plan_diff(task_id)
     return result.to_dict()

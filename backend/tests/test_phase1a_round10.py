@@ -144,7 +144,6 @@ class TestIntentRecomputeR91:
         _git(worktree, "add", "README")
         _git(worktree, "commit", "-m", "seed")
         base_sha = _git(worktree, "rev-parse", "HEAD").strip()
-        diff = make_file_diff("README", "base\n", "applied\n")
         (worktree / "README").write_text("applied\n", encoding="utf-8")
         paths = ["README"]
         intent = worktree / ".git" / "gantry" / "applying-p-recompute.json"
@@ -156,8 +155,8 @@ class TestIntentRecomputeR91:
                     "pending_id": pending.id,
                     "paths": paths,
                     "base_sha": base_sha,
-                    "diff": diff,
-                    "post_hash": "0" * 64,
+                    "diff": "masked record",
+                    "post_hash": _tree_hash(worktree, paths),
                     "diff_sha256": "1" * 64,
                     "applied_at": "2026-01-01T00:00:00+00:00",
                 }

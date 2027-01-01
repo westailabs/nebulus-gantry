@@ -9,10 +9,10 @@ The adapter drives a tool-calling loop against a local OpenAI-compatible model
 Python projects. The result is a unified diff plus a step log for the existing
 plan → preview → approve flow.
 
-Out of scope for this chunk: git push, GitHub tokens, publish, container sandbox,
-Node frameworks, network tools, and command execution. Running code waits for
-the phase 2.2 sandbox (separate user, `--network=none`, no secrets, only that
-task's workspace mounted, no `/proc` view of the parent).
+Out of scope for this chunk: git push, GitHub tokens, publish, Node frameworks,
+and network tools. Command execution is phase 2.2 and stays off unless
+`GANTRY_LOCAL_AGENT_SANDBOX` is enabled and the sandbox self-check passes. See
+`docs/features/phase-2.2-command-sandbox.md`.
 
 ## 2. Requirements
 
@@ -25,7 +25,17 @@ task's workspace mounted, no `/proc` view of the parent).
 - [x] Model URL allowlist shared with vision: loopback, `ollama`, or private
       hosts; unwrap IPv4-mapped IPv6; reject unspecified, link-local, multicast,
       and reserved addresses; `trust_env=False`
-- [x] Tool output and summaries redacted before preview storage
+- [x] Tool output and summaries redacted before preview storage. Apply uses the
+      raw `plan.diff` after a content-hash check. Touched paths stay scanned.
+      High-confidence secrets on `+` lines refuse the plan. Weaker matches
+      warn, including unquoted assignments, URL credentials, Bearer tokens,
+      and JSON password fields. `-` and context lines never refuse. Stored
+      records and the Tasks display keep masked copies. The raw patch lives
+      only in `plan.diff` under `GANTRY_PLAN_ROOT`. The owner deletes that
+      file after apply, reject, or failure. A crash-backstop sweep removes
+      unlocked plans older than `max(2 * TTL, TTL + 10 minutes)` and skips
+      locked tasks and `.apply-patches`. Binary and non-UTF-8
+      files are skipped.
 - [x] Tests with a fake model client (no real Ollama in CI)
 - [x] Docs for adapter limits and env vars
 

@@ -193,6 +193,10 @@ class PreviewStore:
             raise PreviewNotFound(f"Preview not found: {preview_id}")
         return preview
 
+    def list(self) -> list[ActionPreview]:
+        with self._lock:
+            return list(self._previews.values())
+
     def validate_for_approve(
         self,
         preview_id: str,

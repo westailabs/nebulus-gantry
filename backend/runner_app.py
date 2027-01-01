@@ -19,6 +19,7 @@ from backend.services.runner.internal_auth import (
     require_runner_token_at_startup,
     runner_token,
 )
+from backend.services.runner.sandbox import sandbox_requested, verify_sandbox
 from backend.services.runner.worktree import assert_within_root, validate_task_id, worktree_path_for
 
 require_internal_token = make_token_dependency(runner_token)
@@ -29,6 +30,8 @@ app = FastAPI(title="Gantry Runner")
 @app.on_event("startup")
 def _refuse_blank_token() -> None:
     require_runner_token_at_startup()
+    if sandbox_requested():
+        verify_sandbox()
 
 
 class PlanRequest(BaseModel):

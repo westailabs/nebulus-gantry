@@ -46,6 +46,10 @@ export interface RunnerPreview {
       adapter?: string;
     };
     worktree_path?: string;
+    sensitive_paths?: string[];
+    secret_warnings?: string[];
+    removed_secrets?: string[];
+    superseded?: boolean;
     [key: string]: unknown;
   };
 }

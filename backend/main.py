@@ -41,7 +41,11 @@ async def lifespan(app: FastAPI):
     from backend.services.gantry_help import check_help_doc_at_startup
 
     check_help_doc_at_startup()
+    from backend.services.runner.plan_patch import start_plan_sweep, stop_plan_sweep
+
+    start_plan_sweep()
     yield
+    stop_plan_sweep()
     close_chroma_client()
     admin.shutdown_docker_service()
 

@@ -119,9 +119,9 @@ OpenAI-compatible model (owner default **qwen3.6:27b** on Ollama). The runner
 copies the task worktree into a unique per-run workspace, lets the model call
 `list_files`, `read_file`, `write_file`, and `finish`, then returns a unified
 diff plus a step log to the existing preview flow. The git worktree stays
-read-only until approve/apply. This chunk does not execute code: `run_command`
-waits for the phase 2.2 sandbox (separate user, `--network=none`, no secrets,
-only that task's workspace mounted, no `/proc` view of the parent).
+read-only until approve/apply. `run_command` is offered only when
+`GANTRY_LOCAL_AGENT_SANDBOX=1` **and** a startup self-check proves the sandbox
+works. The default is off.
 
 Limits (override with env vars):
 
@@ -131,21 +131,73 @@ Limits (override with env vars):
   cumulative output cap `GANTRY_LOCAL_AGENT_MAX_OUTPUT_TOKENS` (default 16384)
 - Per-turn tool-call cap `GANTRY_LOCAL_AGENT_MAX_TOOL_CALLS_PER_TURN` (default 8)
 - Tool output cap `GANTRY_LOCAL_AGENT_TOOL_OUTPUT_CAP` (default 8000)
+- Command sandbox `GANTRY_LOCAL_AGENT_SANDBOX` (default off). When enabled,
+  commands run in a namespace jail with `GANTRY_LOCAL_AGENT_COMMAND_TIMEOUT`
+  (default 30s), CPU `GANTRY_LOCAL_AGENT_SANDBOX_CPU_SECONDS` (default 10),
+  memory `GANTRY_LOCAL_AGENT_SANDBOX_MEMORY_BYTES` (default 512MiB), pids
+  `GANTRY_LOCAL_AGENT_SANDBOX_PIDS` (default 32), and output
+  `GANTRY_LOCAL_AGENT_SANDBOX_OUTPUT_BYTES` (default 65536)
 
 `GANTRY_LOCAL_AGENT_URL` defaults to `http://localhost:11434` in code. The host
 must be loopback, `ollama`, or a private address. Unspecified, link-local,
-multicast, reserved, and IPv4-mapped public addresses are refused. The HTTP
-client that talks to the model sets `trust_env=False`. With the compose
+multicast, reserved, `0.0.0.0/8`, and IPv4-mapped public addresses are refused.
+The HTTP client that talks to the model sets `trust_env=False`. With the compose
 `ollama` profile, set `GANTRY_LOCAL_AGENT_URL=http://ollama:11434` and pull
 `qwen3.6:27b` after seeding. File tools stay inside the per-run directory under
 `GANTRY_LOCAL_AGENT_WORKSPACE_ROOT` (compose default `/tmp/gantry-local-agent`
 on the runner tmpfs). Absolute paths, `..`, `.git`, dead or escaping symlinks,
-hard links, FIFOs, and other non-regular files are refused. The file tools
-themselves make no network calls. The adapter's only network call is the
-OpenAI-compatible request to `GANTRY_LOCAL_AGENT_URL`. Tool output and the
-finish summary are passed through `redact_text` before they are stored in the
-preview or shown in the Tasks UI. This chunk does not add git push, GitHub
-tokens, or a container sandbox.
+hard links, FIFOs, and other non-regular files are refused. File opens use
+`O_NOFOLLOW|O_NONBLOCK` and then `fstat`. Secret-like files such as `.env` and
+`id_rsa` are not copied into the workspace. The file tools themselves make no
+network calls. The adapter's model client is the OpenAI-compatible request to
+`GANTRY_LOCAL_AGENT_URL`. Sandboxed commands have no network. Each command gets
+a unique `0700` jail that is deleted afterwards, including when the child
+fails to launch. The jail resolves every symlink component of the interpreter path, recreates
+those symlinks, and binds only the resolved venv and stdlib directories
+read-only. The parent records `$HOME` and its ancestors before `unshare`.
+The jail never binds `$HOME` or an ancestor of `$HOME`; a bind that
+would do so refuses to start. The self-check fails if any extra file
+descriptor remains, if `/opt` is writable, or if the interpreter or venv
+prefix is writable. Tool output and the finish summary are passed through
+secret redaction. Touched paths are still scanned. Content refuse applies to
+`+` lines only, and only for high-confidence shapes: prefixed tokens
+(`ghp_`, `gho_`, `github_pat_`, and similar), PEM private-key headers, JWTs,
+AKIA/ASIA keys, Slack/GitLab/Google tokens, and
+`password|secret|token|api_key = "<literal>"`. Weaker matches only warn in
+the approval view, including unquoted secret-named assignments, URL
+credentials, Bearer tokens, and JSON password fields. `-` and context lines
+never refuse. The approval view shows `+` lines raw and masks `-` and
+context lines, including a multiline PEM block. A removed secret is
+flagged with the value masked. The stored preview, logs, error text, and
+the apply record keep masked copies plus the content hash. The raw patch
+lives only in `plan.diff` (mode `0600`) inside a `0700` task directory
+under `GANTRY_PLAN_ROOT`. Writes use a temp file and rename so a planted
+symlink is not followed. Reads and writes keep CRLF bytes. Apply checks
+that hash, writes the raw patch byte-identical, and deletes `plan.diff`
+after apply, reject, expiry, or failure. The owner deletes its own plan.
+A startup sweep and a periodic timer are only a crash backstop. The sweep
+never reads the in-memory preview store. It deletes an unlocked task
+directory only when `plan.diff` (or the directory) is older than
+`max(2 * preview TTL, preview TTL + 10 minutes)`. While apply runs it
+holds an exclusive `fcntl.flock` on `applying.lock` in the task directory,
+and the sweep skips any locked task whatever its age. Apply patches are
+written under `GANTRY_PLAN_ROOT/.apply-patches`, which the sweep never
+touches, and are removed in a `finally` block after each apply. Failed
+`.plan.*.tmp` writes are removed the same way. The sweep `lstat`s every
+entry, skips symlinked task directories and files, and never deletes
+outside the plan root.
+Path errors name only the header type and line, and line errors do not
+include the secret. Binary and non-UTF-8 files stay out of the snapshot
+and diff, are listed as skipped, and apply refuses any change to them. A plan
+that turns an existing text file into a binary or a symlink is refused. The approval UI flags
+`conftest.py`, CI workflow files, git hooks, and other files that can change
+test or install behavior (`sitecustomize.py`, `.pth`, `pytest.ini`, `.envrc`,
+`pyproject.toml`, `setup.py`, `.pre-commit-config.yaml`, `Makefile`). This
+chunk does not add git push or GitHub tokens. The runner still has no Docker
+socket; the command sandbox is a namespace jail, not a nested container.
+User namespaces inside the Docker `gantry-runner` container are unverified
+until they are smoke-tested on Nebulus. Keep `GANTRY_LOCAL_AGENT_SANDBOX` off
+there until that smoke test passes.
 
 ### Host LLM / egress (opt-in)
 

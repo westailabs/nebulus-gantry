@@ -43,6 +43,7 @@ from backend.services.preview_store import (
     PreviewNotFound,
     PreviewOwnerMismatch,
 )
+from backend.services.redact import redact_explicit_secrets
 from backend.services.runner.errors import (
     ApplyError,
     InvalidDiffError,
@@ -114,19 +115,58 @@ def _load_task(svc: RunnerService, task_id: str, user) -> Task:
     try:
         task = svc.get_task(task_id)
     except TaskNotFound as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
+        raise HTTPException(status_code=404, detail=_safe_error_text(exc)) from exc
     if not _can_access(user, task.created_by):
         raise HTTPException(status_code=403, detail="Not allowed to access this task")
     return task
 
 
+def _safe_error_text(exc: Exception) -> str:
+    return redact_explicit_secrets(str(exc))[:300]
+
+
 def _preview_view(preview: ActionPreview) -> dict[str, Any]:
+    from backend.services.runner.diffs import (
+        approval_diff_view,
+        diff_secret_warnings,
+        mask_diff_record,
+        removed_secret_notices,
+    )
+    from backend.services.runner.plan_patch import (
+        plan_diff_path,
+        raw_diff_sha256,
+        read_plan_diff,
+    )
+
     data = preview.to_dict()
-    payload = preview.payload
+    payload = dict(preview.payload)
+    task_id = str(payload.get("task_id") or "")
+    expected = str(payload.get("raw_diff_sha256") or "")
+    raw = ""
+    superseded = False
+    if task_id and not preview.is_expired():
+        try:
+            if plan_diff_path(task_id).is_file():
+                raw = read_plan_diff(task_id)
+        except Exception:
+            raw = ""
+        if raw and expected and raw_diff_sha256(raw) != expected:
+            raw = ""
+            superseded = True
+    if raw:
+        display_diff = approval_diff_view(raw)
+        payload["secret_warnings"] = diff_secret_warnings(raw)
+        payload["removed_secrets"] = removed_secret_notices(raw)
+    else:
+        display_diff = mask_diff_record(str(payload.get("diff") or ""))
+    payload["diff"] = display_diff
+    payload["superseded"] = superseded
+    data["payload"] = payload
     data["task_id"] = payload.get("task_id")
-    data["diff"] = payload.get("diff", "")
+    data["diff"] = display_diff
     data["plan"] = payload.get("plan", {})
     data["expired"] = preview.is_expired()
+    data["superseded"] = superseded
     return data
 
 
@@ -143,28 +183,29 @@ def _audit_hook(db: DBSession, request: Request, user, task_id: str | None):
 
 
 def _preview_http_error(exc: Exception) -> HTTPException:
+    detail = _safe_error_text(exc)
     if isinstance(exc, AuditWriteError):
-        return HTTPException(status_code=503, detail=str(exc))
+        return HTTPException(status_code=503, detail=detail)
     if isinstance(exc, PreviewNotFound):
-        return HTTPException(status_code=404, detail=str(exc))
+        return HTTPException(status_code=404, detail=detail)
     if isinstance(exc, PreviewExpired):
-        return HTTPException(status_code=410, detail=str(exc))
+        return HTTPException(status_code=410, detail=detail)
     if isinstance(exc, (PreviewAlreadyApplied, PreviewDenied)):
-        return HTTPException(status_code=409, detail=str(exc))
+        return HTTPException(status_code=409, detail=detail)
     if isinstance(exc, (PreviewNotApproved, PreviewOwnerMismatch)):
-        return HTTPException(status_code=403, detail=str(exc))
+        return HTTPException(status_code=403, detail=detail)
     if isinstance(exc, (ApplyError, InvalidDiffError)):
-        return HTTPException(status_code=422, detail=str(exc))
+        return HTTPException(status_code=422, detail=detail)
     if isinstance(exc, RemoteServiceError):
-        return HTTPException(status_code=502, detail=str(exc))
-    return HTTPException(status_code=400, detail=str(exc))
+        return HTTPException(status_code=502, detail=detail)
+    return HTTPException(status_code=400, detail=detail)
 
 
 def _load_preview(svc: RunnerService, preview_id: str, user) -> ActionPreview:
     try:
         preview = svc.get_preview(preview_id)
     except PreviewNotFound as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
+        raise HTTPException(status_code=404, detail=_safe_error_text(exc)) from exc
     if not _can_access(user, preview.created_by):
         raise HTTPException(status_code=403, detail="Not allowed to access this preview")
     return preview
@@ -180,7 +221,7 @@ def create_task(
     try:
         task = svc.create_task(body.prompt, created_by=user.id)
     except RunnerError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
+        raise HTTPException(status_code=400, detail=_safe_error_text(exc)) from exc
     return task.to_dict()
 
 
@@ -251,14 +292,17 @@ def _append_apply_error(
                 "preview_id": preview_id,
                 "task_id": task_id,
                 "outcome": "error",
-                "error": str(exc)[:300],
+                "error": _safe_error_text(exc),
             },
             fail_closed=True,
         )
     except AuditWriteError as audit_exc:
         raise HTTPException(
             status_code=503,
-            detail=f"Apply failed ({exc}); audit write also failed: {audit_exc}",
+            detail=(
+                f"Apply failed ({_safe_error_text(exc)}); "
+                f"audit write also failed: {_safe_error_text(audit_exc)}"
+            ),
         ) from audit_exc
 
 
@@ -361,7 +405,7 @@ def _approve_preview_locked(
     except AuditWriteError as audit_exc:
         raise HTTPException(
             status_code=503,
-            detail=f"Cannot record pending apply audit: {audit_exc}",
+            detail=f"Cannot record pending apply audit: {_safe_error_text(audit_exc)}",
         ) from audit_exc
     mark_apply_in_progress(pending_event.id, preview_id)
     try:
@@ -468,13 +512,13 @@ def plan_task(
     except AuditWriteError as exc:
         raise _preview_http_error(exc) from exc
     except RunnerBinaryNotFound as exc:
-        raise HTTPException(status_code=503, detail=str(exc)) from exc
+        raise HTTPException(status_code=503, detail=_safe_error_text(exc)) from exc
     except InvalidDiffError as exc:
-        raise HTTPException(status_code=422, detail=str(exc)) from exc
+        raise HTTPException(status_code=422, detail=_safe_error_text(exc)) from exc
     except RemoteServiceError as exc:
-        raise HTTPException(status_code=502, detail=str(exc)) from exc
+        raise HTTPException(status_code=502, detail=_safe_error_text(exc)) from exc
     except RunnerError as exc:
-        raise HTTPException(status_code=500, detail=str(exc)) from exc
+        raise HTTPException(status_code=500, detail=_safe_error_text(exc)) from exc
     return {"task": task.to_dict(), "preview": _preview_view(preview)}
 
 

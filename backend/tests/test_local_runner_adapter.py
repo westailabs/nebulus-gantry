@@ -223,14 +223,11 @@ class TestLocalAdapterLoop:
                 _tool("finish", {"summary": f"stored {_FAKE_GHP}"}, call_id="c3"),
             ]
         )
-        plan = LocalAdapter(client=client, settings=_settings()).run_plan(
-            "task-local", "redact", str(worktree),
-        )
-        joined = "\n".join(plan.steps) + "\n" + plan.summary
-        assert _FAKE_GHP not in joined
-        assert "ghp_[REDACTED]" in joined
-        assert _FAKE_GHP not in plan.summary
-        assert "ghp_[REDACTED]" in plan.summary
+        with pytest.raises(RunnerError, match=r"secret\.txt:1") as caught:
+            LocalAdapter(client=client, settings=_settings()).run_plan(
+                "task-local", "redact", str(worktree),
+            )
+        assert _FAKE_GHP not in str(caught.value)
 
     def test_parse_error_is_a_tool_error_not_a_crash(self, worktree):
         client = ScriptedClient(
@@ -408,6 +405,7 @@ class TestLocalAgentUrl:
         "url",
         [
             "http://0.0.0.0:11434",
+            "http://0.1.2.3:11434",
             "http://[::]:11434",
             "http://169.254.169.254:11434",
             "http://[fe80::1]:11434",

@@ -111,6 +111,7 @@ services:
       # Mock adapter requires an explicit local env (dev/test/local).
       GANTRY_ENV: ${GANTRY_ENV:-dev}
       GANTRY_WORKTREE_ROOT: ${GANTRY_WORKTREE_ROOT:-/var/lib/gantry/worktrees}
+      GANTRY_PLAN_ROOT: ${GANTRY_PLAN_ROOT:-/var/lib/gantry/plans}
       GANTRY_PREVIEW_TTL_SECONDS: ${GANTRY_PREVIEW_TTL_SECONDS:-900}
       GANTRY_RUNNER_URL: http://gantry-runner:8001
       GANTRY_APPLY_URL: http://gantry-apply:8002
@@ -125,6 +126,7 @@ services:
       - exec uvicorn backend.main:app --host "$$BIND_HOST" --port 8000 --proxy-headers --forwarded-allow-ips "$$FORWARDED_ALLOW_IPS"
     volumes:
       - gantry-data:/app/data
+      - gantry-plans:/var/lib/gantry/plans
       - type: volume
         source: gantry-worktrees
         target: /var/lib/gantry/worktrees
@@ -162,6 +164,12 @@ services:
       GANTRY_LOCAL_AGENT_MAX_TOOL_CALLS_PER_TURN: ${GANTRY_LOCAL_AGENT_MAX_TOOL_CALLS_PER_TURN:-8}
       GANTRY_LOCAL_AGENT_TOOL_OUTPUT_CAP: ${GANTRY_LOCAL_AGENT_TOOL_OUTPUT_CAP:-8000}
       GANTRY_LOCAL_AGENT_WORKSPACE_ROOT: ${GANTRY_LOCAL_AGENT_WORKSPACE_ROOT:-/tmp/gantry-local-agent}
+      GANTRY_LOCAL_AGENT_SANDBOX: ${GANTRY_LOCAL_AGENT_SANDBOX:-0}
+      GANTRY_LOCAL_AGENT_COMMAND_TIMEOUT: ${GANTRY_LOCAL_AGENT_COMMAND_TIMEOUT:-30}
+      GANTRY_LOCAL_AGENT_SANDBOX_CPU_SECONDS: ${GANTRY_LOCAL_AGENT_SANDBOX_CPU_SECONDS:-10}
+      GANTRY_LOCAL_AGENT_SANDBOX_MEMORY_BYTES: ${GANTRY_LOCAL_AGENT_SANDBOX_MEMORY_BYTES:-536870912}
+      GANTRY_LOCAL_AGENT_SANDBOX_PIDS: ${GANTRY_LOCAL_AGENT_SANDBOX_PIDS:-32}
+      GANTRY_LOCAL_AGENT_SANDBOX_OUTPUT_BYTES: ${GANTRY_LOCAL_AGENT_SANDBOX_OUTPUT_BYTES:-65536}
       GANTRY_WORKTREE_ROOT: ${GANTRY_WORKTREE_ROOT:-/var/lib/gantry/worktrees}
       GANTRY_WORKSPACES_ROOT: /workspaces
       GANTRY_PREVIEW_TTL_SECONDS: ${GANTRY_PREVIEW_TTL_SECONDS:-900}
@@ -196,6 +204,7 @@ services:
       GANTRY_DATA_DIR: /tmp/gantry-data
       DATABASE_URL: sqlite:////tmp/gantry-data/gantry.db
       GANTRY_WORKTREE_ROOT: ${GANTRY_WORKTREE_ROOT:-/var/lib/gantry/worktrees}
+      GANTRY_PLAN_ROOT: ${GANTRY_PLAN_ROOT:-/var/lib/gantry/plans}
       GANTRY_WORKSPACES_ROOT: /workspaces
       GANTRY_PREVIEW_TTL_SECONDS: ${GANTRY_PREVIEW_TTL_SECONDS:-900}
       GANTRY_PROJECTS_ALLOWED: ${GANTRY_PROJECTS_ALLOWED:-}
@@ -206,8 +215,9 @@ services:
       - -c
       - exec uvicorn backend.apply_app:app --host "$$BIND_HOST" --port 8002
     volumes:
-      # Sole writer of task worktrees.
+      # Sole writer of task worktrees. Plan patches are read and deleted here.
       - gantry-worktrees:/var/lib/gantry/worktrees
+      - gantry-plans:/var/lib/gantry/plans
       - type: volume
         source: gantry-workspaces
         target: /workspaces
@@ -305,5 +315,6 @@ networks:
 volumes:
   gantry-data:
   gantry-worktrees:
+  gantry-plans:
   gantry-workspaces:
   ollama-models:

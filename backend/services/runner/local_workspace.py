@@ -18,6 +18,19 @@ from backend.services.runner.errors import RunnerError
 from backend.services.runner.worktree import validate_task_id
 
 _SKIP_DIR_NAMES = frozenset({".git"})
+_SECRET_FILE_NAMES = frozenset({
+    ".env",
+    ".envrc",
+    "id_rsa",
+    "id_dsa",
+    "id_ecdsa",
+    "id_ed25519",
+    "credentials",
+    "credentials.json",
+    "secrets.json",
+    ".netrc",
+})
+_SECRET_FILE_SUFFIXES = (".pem", ".key", ".p12", ".pfx", ".env")
 _MAX_COPY_FILES = 2000
 _MAX_COPY_BYTES = 8 * 1024 * 1024
 MAX_SNAPSHOT_FILES = 2000
@@ -119,12 +132,82 @@ def resolve_workspace_path(
     return resolved
 
 
+def open_regular_file(path: Path, flags: int) -> int:
+    """Open ``path`` with ``O_NOFOLLOW|O_NONBLOCK`` and require a unique regular file."""
+    open_flags = flags | os.O_NOFOLLOW | os.O_NONBLOCK
+    try:
+        fd = os.open(path, open_flags)
+    except OSError as exc:
+        raise RunnerError(f"Could not open {path.name}") from exc
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise RunnerError("Only unique regular files are allowed")
+        return fd
+    except Exception:
+        os.close(fd)
+        raise
+
+
+def read_regular_bytes(path: Path, max_bytes: int) -> bytes:
+    fd = open_regular_file(path, os.O_RDONLY)
+    try:
+        info = os.fstat(fd)
+        if info.st_size > max_bytes:
+            raise RunnerError("File is larger than the read cap")
+        chunks: list[bytes] = []
+        remaining = max_bytes + 1
+        while remaining > 0:
+            piece = os.read(fd, min(65536, remaining))
+            if not piece:
+                break
+            chunks.append(piece)
+            remaining -= len(piece)
+        data = b"".join(chunks)
+        if len(data) > max_bytes:
+            raise RunnerError("File is larger than the read cap")
+        return data
+    finally:
+        os.close(fd)
+
+
+def write_regular_text(path: Path, text: str) -> None:
+    encoded = text.encode("utf-8")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK
+    try:
+        fd = os.open(path, flags, 0o600)
+    except OSError as exc:
+        raise RunnerError(f"Could not write {path.name}") from exc
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise RunnerError("Only unique regular files are allowed")
+        os.ftruncate(fd, 0)
+        view = memoryview(encoded)
+        while view:
+            written = os.write(fd, view)
+            view = view[written:]
+    finally:
+        os.close(fd)
+
+
+def _secret_like_name(name: str) -> bool:
+    lowered = name.lower()
+    if lowered in _SECRET_FILE_NAMES or lowered.startswith(".env."):
+        return True
+    return lowered.endswith(_SECRET_FILE_SUFFIXES)
+
+
 def _safe_regular_file(path: Path, root: Path) -> os.stat_result | None:
     try:
-        info = path.lstat()
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     except OSError:
         return None
-    if not stat.S_ISREG(info.st_mode) or info.st_nlink > 1:
+    try:
+        info = os.fstat(fd)
+    finally:
+        os.close(fd)
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
         return None
     try:
         resolved = path.resolve(strict=True)
@@ -149,6 +232,8 @@ def _copy_tree(source: Path, dest: Path) -> None:
         target_dir = dest / rel_dir
         target_dir.mkdir(parents=True, exist_ok=True)
         for name in filenames:
+            if _secret_like_name(name):
+                continue
             src = current / name
             info = _safe_regular_file(src, source_root)
             if info is None:
@@ -171,6 +256,7 @@ def prepare_workspace(
     base = Path(root) if root is not None else local_workspace_root()
     base.mkdir(parents=True, exist_ok=True)
     workspace = Path(tempfile.mkdtemp(prefix=f"{task_id}-", dir=base))
+    os.chmod(workspace, 0o700)
     try:
         source = Path(worktree_path)
         if source.is_dir():
@@ -185,10 +271,39 @@ def cleanup_workspace(workspace: Path) -> None:
     shutil.rmtree(workspace, ignore_errors=True)
 
 
-def snapshot_workspace(workspace: Path) -> dict[str, str]:
-    """Return relative path -> UTF-8 text for regular files in the workspace."""
+def _snapshot_entry(path: Path, root: Path) -> tuple[str, str | None, int] | None:
+    try:
+        rel = path.relative_to(root).as_posix()
+    except ValueError:
+        return None
+    if rel == ".git" or rel.startswith(".git/"):
+        return None
+    try:
+        listed = path.lstat()
+    except OSError:
+        return rel, None, 0
+    if not stat.S_ISREG(listed.st_mode) or listed.st_nlink != 1:
+        return None
+    info = _safe_regular_file(path, root)
+    if info is None:
+        return rel, None, 0
+    if info.st_size > MAX_FILE_BYTES:
+        raise RunnerError("Workspace file exceeds the snapshot size cap")
+    try:
+        data = read_regular_bytes(path, MAX_FILE_BYTES)
+        text = data.decode("utf-8")
+    except (UnicodeDecodeError, RunnerError, OSError):
+        return rel, None, 0
+    if "\x00" in text:
+        return rel, None, 0
+    return rel, text, info.st_size
+
+
+def snapshot_workspace_entries(workspace: Path) -> tuple[dict[str, str], list[str]]:
+    """Return UTF-8 files and separately skipped binary/unreadable paths."""
     root = workspace.resolve()
     files: dict[str, str] = {}
+    skipped: list[str] = []
     total = 0
     for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
         current = Path(dirpath)
@@ -197,22 +312,21 @@ def snapshot_workspace(workspace: Path) -> dict[str, str]:
             if name not in _SKIP_DIR_NAMES and not (current / name).is_symlink()
         ]
         for name in filenames:
-            path = current / name
-            info = _safe_regular_file(path, root)
-            if info is None:
+            entry = _snapshot_entry(current / name, root)
+            if entry is None:
                 continue
-            if info.st_size > MAX_FILE_BYTES:
-                raise RunnerError("Workspace file exceeds the snapshot size cap")
-            rel = path.resolve().relative_to(root).as_posix()
-            if rel == ".git" or rel.startswith(".git/"):
+            rel, text, size = entry
+            if text is None:
+                skipped.append(rel)
                 continue
-            if len(files) >= MAX_SNAPSHOT_FILES or total + info.st_size > MAX_SNAPSHOT_BYTES:
+            if len(files) >= MAX_SNAPSHOT_FILES or total + size > MAX_SNAPSHOT_BYTES:
                 raise RunnerError("Workspace snapshot exceeds the size cap")
-            try:
-                files[rel] = path.read_text(encoding="utf-8")
-            except UnicodeDecodeError:
-                continue
-            except OSError as exc:
-                raise RunnerError(f"Could not read workspace file {rel}") from exc
-            total += info.st_size
+            files[rel] = text
+            total += size
+    return files, skipped
+
+
+def snapshot_workspace(workspace: Path) -> dict[str, str]:
+    """Return relative path -> UTF-8 text for regular files in the workspace."""
+    files, _skipped = snapshot_workspace_entries(workspace)
     return files

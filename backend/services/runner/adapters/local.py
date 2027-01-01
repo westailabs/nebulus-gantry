@@ -2,8 +2,8 @@
 
 The adapter never writes the git worktree. It copies the worktree into a
 unique per-run workspace, lets the model call file tools, then returns a
-unified diff plus a step log for the existing preview flow. Command
-execution is not available in this chunk.
+unified diff plus a step log for the existing preview flow. ``run_command``
+is offered only when the verified sandbox self-check passes.
 """
 from __future__ import annotations
 
@@ -12,6 +12,7 @@ import logging
 import os
 import time
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Protocol
 
 import httpx
@@ -19,13 +20,14 @@ import httpx
 from backend.services.local_model_url import LocalModelUrlError, validate_local_model_url
 from backend.services.redact import redact_text
 from backend.services.runner.adapters.base import PlanResult
-from backend.services.runner.diffs import make_delete_diff, make_file_diff
+from backend.services.runner.diffs import make_delete_diff, make_file_diff, refuse_added_secrets
 from backend.services.runner.errors import RunnerError
-from backend.services.runner.local_tools import TOOL_SCHEMAS, LocalToolRuntime
+from backend.services.runner.local_tools import LocalToolRuntime, offered_tool_schemas
+from backend.services.runner.sandbox import sandbox_limits, sandbox_ready, sandbox_requested, verify_sandbox
 from backend.services.runner.local_workspace import (
     cleanup_workspace,
     prepare_workspace,
-    snapshot_workspace,
+    snapshot_workspace_entries,
 )
 from backend.services.runner.worktree import validate_task_id
 
@@ -44,10 +46,19 @@ MAX_DIFF_BYTES = 512 * 1024
 SYSTEM_PROMPT = (
     "You are Gantry's local coding agent. You edit a private workspace for one "
     "task. Scope is static HTML/CSS/JS sites and Python projects. Use only the "
-    "provided tools: list_files, read_file, write_file, finish. Stay inside the "
-    "workspace. Do not request network access, git remotes, package installs, or "
-    "shell commands. When the change is ready, call finish with a short summary."
+    "provided tools: list_files, read_file, write_file, finish"
+    "{command_clause}. Stay inside the workspace. Do not request network access, "
+    "git remotes, package installs, or shell commands. When the change is ready, "
+    "call finish with a short summary."
 )
+
+
+def system_prompt() -> str:
+    if sandbox_ready():
+        clause = ", and run_command (sandboxed Python/tests only)"
+    else:
+        clause = ""
+    return SYSTEM_PROMPT.format(command_clause=clause)
 
 
 class LocalAgentError(RunnerError):
@@ -125,7 +136,29 @@ def local_agent_settings() -> dict[str, Any]:
             "GANTRY_LOCAL_AGENT_MAX_TOOL_CALLS_PER_TURN",
             DEFAULT_MAX_TOOL_CALLS_PER_TURN,
         ),
+        "command_timeout": sandbox_limits()["timeout"],
+        "sandbox": sandbox_requested(),
     }
+
+
+def _refuse_converted_text_files(
+    workspace: Path,
+    before: dict[str, str],
+    after: dict[str, str],
+) -> None:
+    """Refuse a plan that turns an existing text file into a binary or symlink."""
+    for path in before:
+        if path in after:
+            continue
+        target = workspace / path
+        if target.is_symlink():
+            raise LocalAgentError(
+                "Plan would replace an existing text file with a symlink"
+            )
+        if target.exists():
+            raise LocalAgentError(
+                "Plan would replace an existing text file with a binary file"
+            )
 
 
 def workspace_diff(before: dict[str, str], after: dict[str, str]) -> str:
@@ -326,16 +359,25 @@ class LocalAdapter:
         config = self._config()
         if self._client is None:
             validate_local_agent_url(str(config["url"]))
+        if config.get("sandbox") or sandbox_requested():
+            verify_sandbox()
         workspace = prepare_workspace(task_id, worktree_path)
         try:
-            before = snapshot_workspace(workspace)
+            before, skipped_before = snapshot_workspace_entries(workspace)
             runtime = LocalToolRuntime(
                 workspace,
                 output_cap=int(config["tool_output_cap"]),
+                command_timeout=int(config.get("command_timeout") or 30),
+                deadline=time.monotonic() + float(config["timeout"]),
             )
             steps, summary = self._run_loop(prompt, runtime, config)
-            after = snapshot_workspace(workspace)
+            after, skipped_after = snapshot_workspace_entries(workspace)
+            _refuse_converted_text_files(workspace, before, after)
+            skipped = sorted(set(skipped_before) | set(skipped_after))
+            if skipped:
+                steps.append("skipped non-text files: " + ", ".join(skipped))
             diff = workspace_diff(before, after)
+            refuse_added_secrets(diff)
             if not diff.strip():
                 raise LocalAgentError("Local agent produced no file changes")
             return PlanResult(
@@ -358,9 +400,10 @@ class LocalAdapter:
         timeout = float(config["timeout"])
         deadline = time.monotonic() + timeout
         messages: list[dict[str, Any]] = [
-            {"role": "system", "content": SYSTEM_PROMPT},
+            {"role": "system", "content": system_prompt()},
             {"role": "user", "content": prompt},
         ]
+        tools = offered_tool_schemas()
         steps: list[str] = []
         output_tokens = 0
         max_output = int(config["max_output_tokens"])
@@ -370,7 +413,7 @@ class LocalAdapter:
             remaining = _remaining_budget(deadline, timeout)
             turn = client.complete(
                 messages,
-                TOOL_SCHEMAS,
+                tools,
                 max_tokens=min(per_call, max(1, max_output - output_tokens)),
                 timeout=remaining,
             )

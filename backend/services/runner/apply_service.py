@@ -16,7 +16,8 @@ from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
-from backend.services.runner.diffs import diff_paths
+from backend.services.redact import redact_explicit_secrets
+from backend.services.runner.diffs import diff_paths, mask_diff_record
 from backend.services.runner.errors import ApplyError
 from backend.services.runner.worktree import assert_within_root, validate_task_id
 
@@ -56,6 +57,18 @@ def _intent_path(worktree: Path, preview_id: str) -> Path:
 
 def apply_commit_message(preview_id: str) -> str:
     return f"gantry apply {preview_id}"
+
+
+def already_applied_result(preview_id: str, worktree_path: str) -> ApplyResult | None:
+    """Return the durable apply result when this preview was already applied."""
+    try:
+        worktree = assert_within_root(worktree_path)
+        marker = _marker_path(worktree, preview_id)
+    except Exception:
+        return None
+    if not marker.is_file():
+        return None
+    return _result_from_marker(marker)
 
 
 def preview_apply_marker_exists(preview_id: str, task_id: str) -> bool:
@@ -290,7 +303,12 @@ def _intent_apply_proven(worktree: Path, preview_id: str, pending_id: int) -> bo
         return False
     path_list = [str(p) for p in paths]
     diff = _preview_patch(preview_id, intent)
-    recomputed = _recompute_apply_hash(worktree, base_sha, diff, path_list)
+    stored_digest = hashlib.sha256(diff.encode("utf-8")).hexdigest() if diff else ""
+    expected = str(intent.get("diff_sha256") or "")
+    if diff and expected and stored_digest == expected:
+        recomputed = _recompute_apply_hash(worktree, base_sha, diff, path_list)
+    else:
+        recomputed = str(intent.get("post_hash") or "") or None
     if not recomputed:
         return False
     base_hash = _tree_hash_at_commit(worktree, base_sha, path_list)
@@ -439,6 +457,53 @@ def _rollback_apply(worktree: Path, patch_file: Path) -> None:
     _git_apply(worktree, patch_file, "--reverse")
 
 
+def _snapshot_paths(worktree: Path, paths: list[str]) -> dict[str, bytes | None]:
+    snap: dict[str, bytes | None] = {}
+    for rel in paths:
+        target = worktree / rel
+        if target.is_file() and not target.is_symlink():
+            snap[rel] = target.read_bytes()
+        else:
+            snap[rel] = None
+    return snap
+
+
+def _restore_snapshot(worktree: Path, snap: dict[str, bytes | None]) -> None:
+    for rel, data in snap.items():
+        target = worktree / rel
+        if data is None:
+            if target.exists() or target.is_symlink():
+                target.unlink()
+            continue
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(data)
+
+
+def _restore_worktree(
+    worktree: Path, patch_file: Path, snap: dict[str, bytes | None]
+) -> None:
+    """Undo a partial apply so the worktree has no leftover changes."""
+    _rollback_apply(worktree, patch_file)
+    _restore_snapshot(worktree, snap)
+
+
+def _refuse_binary_targets(worktree: Path, paths: list[str]) -> None:
+    for rel in paths:
+        target = worktree / rel
+        if not target.is_file() or target.is_symlink():
+            continue
+        try:
+            data = target.read_bytes()
+        except OSError as exc:
+            raise ApplyError(f"Could not read {rel!r} before apply") from exc
+        if b"\x00" in data:
+            raise ApplyError(f"Refusing to change binary file {rel}")
+        try:
+            data.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise ApplyError(f"Refusing to change non-UTF-8 file {rel}") from exc
+
+
 def apply_diff(
     preview_id: str,
     diff: str,
@@ -458,6 +523,7 @@ def apply_diff(
     worktree = assert_within_root(worktree_path, root)
     if not (worktree / ".git").exists():
         raise ApplyError(f"Worktree {worktree} is not initialised")
+    _refuse_binary_targets(worktree, paths)
     digest = diff_sha256(diff)
     marker = _marker_path(worktree, preview_id)
     with _apply_lock:
@@ -466,18 +532,37 @@ def apply_diff(
             if result.diff_sha256 != digest:
                 raise ApplyError("Preview was already applied with a different diff")
             return result
-        with tempfile.NamedTemporaryFile("w", suffix=".patch", delete=False, encoding="utf-8") as fh:
-            fh.write(diff)
-            patch_file = Path(fh.name)
+        from backend.services.runner.plan_patch import apply_patch_dir
+
+        patch_dir = apply_patch_dir()
+        patch_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        os.chmod(patch_dir, 0o700)
+        fd, raw_name = tempfile.mkstemp(
+            prefix="apply-", suffix=".patch", dir=str(patch_dir)
+        )
+        try:
+            os.write(fd, diff.encode("utf-8"))
+        finally:
+            os.close(fd)
+        os.chmod(raw_name, 0o600)
+        patch_file = Path(raw_name)
         intent = _intent_path(worktree, preview_id)
         base_sha = _base_sha(worktree)
+        snap = _snapshot_paths(worktree, paths)
         try:
             check = _git_apply(worktree, patch_file, "--check")
             if check.returncode != 0:
-                raise ApplyError(f"Diff does not apply cleanly: {check.stderr.strip()[:500]}")
+                raise ApplyError(
+                    "Diff does not apply cleanly: "
+                    + redact_explicit_secrets(check.stderr.strip()[:500])
+                )
             applied = _git_apply(worktree, patch_file)
             if applied.returncode != 0:
-                raise ApplyError(f"git apply failed: {applied.stderr.strip()[:500]}")
+                _restore_worktree(worktree, patch_file, snap)
+                raise ApplyError(
+                    "git apply failed: "
+                    + redact_explicit_secrets(applied.stderr.strip()[:500])
+                )
             try:
                 _assert_paths_inside_worktree(worktree, paths)
                 verify = _git_apply(worktree, patch_file, "--check", "--reverse")
@@ -486,7 +571,7 @@ def apply_diff(
                         "Post-apply verification failed: worktree does not match the previewed diff"
                     )
             except ApplyError:
-                _rollback_apply(worktree, patch_file)
+                _restore_worktree(worktree, patch_file, snap)
                 raise
             now = datetime.now(timezone.utc).isoformat()
             post_hash = _tree_hash(worktree, paths)
@@ -497,7 +582,7 @@ def apply_diff(
                         "preview_id": preview_id,
                         "pending_id": pending_id,
                         "diff_sha256": digest,
-                        "diff": diff,
+                        "diff": mask_diff_record(diff),
                         "base_sha": base_sha,
                         "post_hash": post_hash,
                         "paths": paths,
@@ -510,7 +595,7 @@ def apply_diff(
             try:
                 commit_sha = _commit_apply(worktree, preview_id)
             except Exception:
-                _rollback_apply(worktree, patch_file)
+                _restore_worktree(worktree, patch_file, snap)
                 subprocess.run(
                     ["git", "reset", "--hard", "HEAD"],
                     cwd=worktree,
@@ -527,6 +612,7 @@ def apply_diff(
                     timeout=_GIT_TIMEOUT,
                     check=False,
                 )
+                _restore_snapshot(worktree, snap)
                 intent.unlink(missing_ok=True)
                 raise
             marker.parent.mkdir(parents=True, exist_ok=True)
