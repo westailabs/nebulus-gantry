@@ -12,6 +12,7 @@ logger = logging.getLogger(__name__)
 
 ORPHAN_TABLE = "orphaned_messages"
 ORPHAN_CONVERSATION_TABLE = "orphaned_conversations"
+HIGH_WATER_TABLE = "chat_id_high_water"
 CONVERSATION_COLUMNS = (
     "id",
     "user_id",
@@ -236,6 +237,7 @@ def _cursor_table_sql(cursor, name: str) -> str:
 
 def _repair_sqlite_chat(cursor) -> None:
     _ensure_orphan_table_sqlite(cursor)
+    _ensure_high_water_table_sqlite(cursor)
     _quarantine_unowned_conversations_sqlite(cursor)
     _quarantine_orphans_sqlite(cursor)
     _null_dangling_personas_sqlite(cursor)
@@ -250,6 +252,7 @@ def _sqlite_rebuild(cursor) -> None:
     prior_conv = _read_sqlite_sequence(cursor, "conversations")
     prior_msg = _read_sqlite_sequence(cursor, "messages")
     _ensure_orphan_table_sqlite(cursor)
+    _ensure_high_water_table_sqlite(cursor)
     _quarantine_unowned_conversations_sqlite(cursor)
     _quarantine_orphans_sqlite(cursor)
     _null_dangling_personas_sqlite(cursor)
@@ -320,6 +323,17 @@ def _ensure_orphan_table_sqlite(cursor) -> None:
             sources TEXT,
             created_at DATETIME,
             quarantined_at DATETIME NOT NULL
+        )
+        """
+    )
+
+
+def _ensure_high_water_table_sqlite(cursor) -> None:
+    cursor.execute(
+        f"""
+        CREATE TABLE IF NOT EXISTS {HIGH_WATER_TABLE} (
+            name TEXT NOT NULL PRIMARY KEY,
+            max_id INTEGER NOT NULL
         )
         """
     )
@@ -515,8 +529,43 @@ def _read_sqlite_sequence(cursor, name: str) -> int:
     return int(row[0])
 
 
+def _read_high_water_sqlite(cursor, name: str) -> int:
+    if not _cursor_table_exists(cursor, HIGH_WATER_TABLE):
+        return 0
+    cursor.execute(
+        f"SELECT max_id FROM {HIGH_WATER_TABLE} WHERE name=?",
+        (name,),
+    )
+    row = cursor.fetchone()
+    if row is None or row[0] is None:
+        return 0
+    return int(row[0])
+
+
+def _raise_high_water_sqlite(cursor, name: str, value: int) -> None:
+    _ensure_high_water_table_sqlite(cursor)
+    current = _read_high_water_sqlite(cursor, name)
+    if value <= current:
+        return
+    cursor.execute(
+        f"SELECT 1 FROM {HIGH_WATER_TABLE} WHERE name=?",
+        (name,),
+    )
+    if cursor.fetchone() is None:
+        cursor.execute(
+            f"INSERT INTO {HIGH_WATER_TABLE}(name, max_id) VALUES (?, ?)",
+            (name, value),
+        )
+        return
+    cursor.execute(
+        f"UPDATE {HIGH_WATER_TABLE} SET max_id=? WHERE name=? AND max_id < ?",
+        (value, name, value),
+    )
+
+
 def _bump_conversation_sequence(cursor, prior_seq: int) -> None:
     max_id = prior_seq
+    max_id = max(max_id, _read_high_water_sqlite(cursor, "conversations"))
     cursor.execute("SELECT COALESCE(MAX(id), 0) FROM conversations")
     max_id = max(max_id, cursor.fetchone()[0] or 0)
     if _cursor_table_exists(cursor, ORPHAN_TABLE):
@@ -541,10 +590,12 @@ def _bump_conversation_sequence(cursor, prior_seq: int) -> None:
         )
         max_id = max(max_id, cursor.fetchone()[0] or 0)
     _write_sqlite_sequence(cursor, "conversations", max_id)
+    _raise_high_water_sqlite(cursor, "conversations", max_id)
 
 
 def _bump_message_sequence(cursor, prior_seq: int) -> None:
     max_id = prior_seq
+    max_id = max(max_id, _read_high_water_sqlite(cursor, "messages"))
     cursor.execute("SELECT COALESCE(MAX(id), 0) FROM messages")
     max_id = max(max_id, cursor.fetchone()[0] or 0)
     if _cursor_table_exists(cursor, ORPHAN_TABLE):
@@ -552,6 +603,37 @@ def _bump_message_sequence(cursor, prior_seq: int) -> None:
         max_id = max(max_id, cursor.fetchone()[0] or 0)
     max_id = max(max_id, _max_chat_query_message_id(cursor))
     _write_sqlite_sequence(cursor, "messages", max_id)
+    _raise_high_water_sqlite(cursor, "messages", max_id)
+
+
+def raise_chat_id_high_water(db, name: str, value: int) -> None:
+    """Raise the persisted high-water mark. Never lowers it."""
+    if value <= 0:
+        return
+    inspector = inspect(db.connection())
+    if HIGH_WATER_TABLE not in inspector.get_table_names():
+        return
+    current = db.execute(
+        text(f"SELECT max_id FROM {HIGH_WATER_TABLE} WHERE name=:name"),
+        {"name": name},
+    ).scalar()
+    if current is None:
+        db.execute(
+            text(
+                f"INSERT INTO {HIGH_WATER_TABLE}(name, max_id) "
+                "VALUES (:name, :max_id)"
+            ),
+            {"name": name, "max_id": value},
+        )
+        return
+    if int(current) < value:
+        db.execute(
+            text(
+                f"UPDATE {HIGH_WATER_TABLE} SET max_id=:max_id "
+                "WHERE name=:name AND max_id < :max_id"
+            ),
+            {"name": name, "max_id": value},
+        )
 
 
 def _max_chat_query_message_id(cursor) -> int:
@@ -592,6 +674,7 @@ def _migrate_postgresql(engine: Engine) -> None:
     _null_dangling_personas_postgresql(engine)
     _quarantine_unowned_conversations_postgresql(engine)
     _quarantine_orphans_postgresql(engine)
+    _seed_postgresql_high_water(engine)
     inspector = inspect(engine)
     fks = inspector.get_foreign_keys("messages")
     needs_cascade = True
@@ -811,3 +894,118 @@ def _quarantine_unowned_conversations_postgresql(engine: Engine) -> None:
                 conversations,
                 quarantined_messages,
             )
+
+
+def _seed_postgresql_high_water(engine: Engine) -> None:
+    inspector = inspect(engine)
+    tables = set(inspector.get_table_names())
+    if "conversations" not in tables or "messages" not in tables:
+        return
+    with engine.begin() as conn:
+        conn.execute(
+            text(
+                f"""
+                CREATE TABLE IF NOT EXISTS {HIGH_WATER_TABLE} (
+                    name VARCHAR(32) PRIMARY KEY,
+                    max_id INTEGER NOT NULL
+                )
+                """
+            )
+        )
+        live_tables = set(inspect(engine).get_table_names())
+        conv_max = conn.execute(
+            text("SELECT COALESCE(MAX(id), 0) FROM conversations")
+        ).scalar() or 0
+        msg_max = conn.execute(
+            text("SELECT COALESCE(MAX(id), 0) FROM messages")
+        ).scalar() or 0
+        orphan_msg = 0
+        orphan_conv = 0
+        if ORPHAN_TABLE in live_tables:
+            orphan_msg = conn.execute(
+                text(f"SELECT COALESCE(MAX(id), 0) FROM {ORPHAN_TABLE}")
+            ).scalar() or 0
+            orphan_conv = conn.execute(
+                text(
+                    f"SELECT COALESCE(MAX(conversation_id), 0) FROM {ORPHAN_TABLE}"
+                )
+            ).scalar() or 0
+        if ORPHAN_CONVERSATION_TABLE in live_tables:
+            orphan_conv = max(
+                orphan_conv,
+                conn.execute(
+                    text(
+                        f"SELECT COALESCE(MAX(id), 0) FROM {ORPHAN_CONVERSATION_TABLE}"
+                    )
+                ).scalar()
+                or 0,
+            )
+        audit_conv = 0
+        audit_msg = 0
+        if "audit_events" in tables:
+            audit_conv = conn.execute(
+                text(
+                    """
+                    SELECT COALESCE(MAX(resource_id), 0) FROM audit_events
+                    WHERE resource_type = 'conversation'
+                      AND resource_id IS NOT NULL
+                    """
+                )
+            ).scalar() or 0
+            details = [
+                row[0]
+                for row in conn.execute(
+                    text(
+                        "SELECT detail FROM audit_events "
+                        "WHERE action='chat.query' AND detail IS NOT NULL"
+                    )
+                )
+            ]
+            audit_msg = _max_chat_query_message_id_from_details(details)
+        _raise_high_water_postgresql(
+            conn,
+            "conversations",
+            max(int(conv_max), int(orphan_conv), int(audit_conv)),
+        )
+        _raise_high_water_postgresql(
+            conn,
+            "messages",
+            max(int(msg_max), int(orphan_msg), int(audit_msg)),
+        )
+
+
+def _max_chat_query_message_id_from_details(details) -> int:
+    max_id = 0
+    for detail in details:
+        try:
+            payload = json.loads(detail) if not isinstance(detail, dict) else detail
+            message_id = payload.get("message_id")
+        except (TypeError, ValueError, AttributeError):
+            continue
+        if isinstance(message_id, int) and not isinstance(message_id, bool):
+            max_id = max(max_id, message_id)
+    return max_id
+
+
+def _raise_high_water_postgresql(conn, name: str, value: int) -> None:
+    current = conn.execute(
+        text(f"SELECT max_id FROM {HIGH_WATER_TABLE} WHERE name=:name"),
+        {"name": name},
+    ).scalar()
+    if current is None:
+        conn.execute(
+            text(
+                f"INSERT INTO {HIGH_WATER_TABLE}(name, max_id) "
+                "VALUES (:name, :max_id)"
+            ),
+            {"name": name, "max_id": value},
+        )
+        return
+    if int(current) < value:
+        conn.execute(
+            text(
+                f"UPDATE {HIGH_WATER_TABLE} SET max_id=:max_id "
+                "WHERE name=:name AND max_id < :max_id"
+            ),
+            {"name": name, "max_id": value},
+        )

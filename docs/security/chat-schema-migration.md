@@ -29,12 +29,14 @@ This repository change does not migrate production data.
   both quarantined counts; no such rows are silently discarded.
 - `sqlite_sequence` for `conversations` is seeded to the highest of live
   conversation IDs, quarantined conversation IDs, numeric
-  `audit_events.resource_id` values for `resource_type='conversation'`, and
-  any previous sequence value. The `messages` sequence also includes
-  quarantined message IDs and valid `detail.message_id` values from
-  `chat.query` audit rows. Malformed audit details are skipped. These sequence
-  high-water marks persist and are only raised. A deleted highest ID is
-  protected when a retained source records it.
+  `audit_events.resource_id` values for `resource_type='conversation'`, any
+  previous sequence value, and the persisted `chat_id_high_water` mark. The
+  `messages` sequence also includes quarantined message IDs and valid
+  `detail.message_id` values from `chat.query` audit rows. Malformed audit
+  details are skipped. `chat_id_high_water` is seeded from those same known
+  IDs and is only raised afterwards, including when a new conversation or
+  message is created. A deleted highest ID is protected when a retained
+  source records it.
 - Dangling `conversations.persona_id` values are set to NULL (the same
   outcome as `ON DELETE SET NULL`); logs identify each conversation and old
   persona ID. `PRAGMA foreign_key_check` runs before commit; any remaining
@@ -105,9 +107,12 @@ Confirm:
 - Conversations with deleted owners are in `orphaned_conversations`; their
   messages are in `orphaned_messages`.
 - `PRAGMA foreign_key_check` returns no rows.
-- The next conversation and message IDs exceed their persisted high-water
-  marks. Pre-migration deleted IDs absent from live rows, retained sequences,
-  quarantine tables, and recognized audit history cannot be inferred.
+- `chat_id_high_water` holds the conversation and message marks, and the next
+  IDs exceed those marks. Pre-migration deleted IDs absent from live rows,
+  retained sequences, quarantine tables, and recognized audit history cannot
+  be inferred. A develop-style ORM cascade that deletes the highest
+  conversation and its messages, with no remaining audit row, is one such
+  case.
 
 ## Rollback
 

@@ -29,10 +29,12 @@ after each step of a random two-user action sequence.
   authenticated user on the same statement or transaction as the read or
   write.
 - Rule 2 is a schema rule with a historical limit. SQLite
-  `conversations` and `messages` use `AUTOINCREMENT`, with their persistent
-  high-water marks seeded from IDs recoverable during migration. PostgreSQL
-  identity columns do not reuse generated values. A pre-migration deletion
-  absent from every retained ID source cannot be detected or guaranteed.
+  `conversations` and `messages` use `AUTOINCREMENT`. Migration seeds
+  `sqlite_sequence` and `chat_id_high_water` from IDs recoverable at that
+  point, and later writes only raise those marks. PostgreSQL identity columns
+  do not reuse generated values, and the same high-water table is seeded
+  there. A pre-migration deletion absent from every retained ID source cannot
+  be detected or guaranteed.
 - Rule 3 is a schema rule. `messages.conversation_id` references
   `conversations.id` with `ON DELETE CASCADE`, and every SQLite connection
   sets `PRAGMA foreign_keys=ON`. Chat attachments live in the owner's

@@ -20,7 +20,6 @@ from backend.database import Base, get_engine  # noqa: E402
 from backend.models.conversation import Conversation  # noqa: E402, F401
 from backend.models.message import Message  # noqa: E402, F401
 from backend.models.user import User  # noqa: E402, F401
-from backend.models.audit_event import AuditEvent  # noqa: E402, F401
 from backend.services.chat_service import ChatService  # noqa: E402
 import backend.models  # noqa: E402, F401
 
@@ -329,78 +328,182 @@ def test_sqlite_migration_does_not_reuse_deleted_max_conversation_id(tmp_path):
         engine.dispose()
 
 
-@pytest.mark.parametrize("with_audit", [False, True])
-def test_sqlite_migration_preserves_ids_after_orm_cascade_delete(
-    tmp_path, with_audit
-):
-    engine = get_engine(f"sqlite:///{tmp_path / f'orm-delete-{with_audit}.db'}")
-    Base.metadata.create_all(bind=engine)
+def _legacy_with_highest_thread(path):
+    engine = _legacy_sqlite(path)
+    with engine.begin() as conn:
+        conn.execute(text("PRAGMA foreign_keys=OFF"))
+        conn.execute(text("DELETE FROM messages WHERE id=9"))
+        conn.execute(
+            text(
+                "INSERT INTO conversations "
+                "(id, user_id, title, pinned, created_at, updated_at) "
+                "VALUES (3, 1, 'Highest thread', 0, :now, :now)"
+            ),
+            {"now": _now()},
+        )
+        conn.execute(
+            text(
+                "INSERT INTO messages (id, conversation_id, role, content, created_at) "
+                "VALUES (4, 3, 'user', 'highest user', :now), "
+                "(5, 3, 'assistant', 'highest assistant', :now)"
+            ),
+            {"now": _now()},
+        )
+    return engine
 
+
+def _develop_orm_cascade_delete(engine, conversation_id):
+    """Delete a conversation the way develop's ORM cascade does.
+
+    develop uses cascade=\"all, delete-orphan\" without passive_deletes, so
+    SQLAlchemy deletes the child messages and then the conversation.
+    """
     session = sessionmaker(bind=engine)()
     try:
-        user = User(
-            email=f"orm-delete-{with_audit}@example.com",
-            password_hash="x",
-            display_name="ORM Delete",
-            role="user",
+        conversation = (
+            session.query(Conversation).filter_by(id=conversation_id).one()
         )
-        session.add(user)
+        deleted_messages = [message.id for message in conversation.messages]
+        for message in list(conversation.messages):
+            session.delete(message)
+        session.delete(conversation)
         session.commit()
-        user_id = user.id
-        deleted_conversation = Conversation(
-            user_id=user_id, title="delete highest", pinned=False
-        )
-        session.add(deleted_conversation)
-        session.commit()
-        deleted_message = Message(
-            conversation_id=deleted_conversation.id,
-            role="user",
-            content="delete highest message",
-        )
-        session.add(deleted_message)
-        session.commit()
-        conversation_id = deleted_conversation.id
-        message_id = deleted_message.id
-        if with_audit:
-            session.add(
-                AuditEvent(
-                    action="chat.query",
-                    resource_type="conversation",
-                    resource_id=conversation_id,
-                    detail=json.dumps({"message_id": message_id}),
-                )
-            )
-            session.commit()
-
-        session.delete(deleted_conversation)
-        session.commit()
-        assert (
-            session.query(Message)
-            .filter(Message.conversation_id == conversation_id)
-            .count()
-            == 0
-        )
+        return deleted_messages
     finally:
         session.close()
 
+
+def test_sqlite_orm_cascade_delete_without_audit_cannot_recover_ids(tmp_path):
+    engine = _legacy_with_highest_thread(tmp_path / "orm-no-audit.db")
+    deleted_messages = _develop_orm_cascade_delete(engine, 3)
+    assert deleted_messages == [4, 5]
+    with engine.connect() as conn:
+        remaining_convs = conn.execute(
+            text("SELECT MAX(id) FROM conversations")
+        ).scalar()
+        remaining_msgs = conn.execute(text("SELECT MAX(id) FROM messages")).scalar()
     migrate_chat_integrity(engine)
     session = sessionmaker(bind=engine)()
     try:
-        replacement = Conversation(user_id=user_id, title="replacement", pinned=False)
-        session.add(replacement)
+        session.add(Conversation(user_id=1, title="after orm delete", pinned=False))
         session.commit()
-        replacement_message = Message(
-            conversation_id=replacement.id,
-            role="user",
-            content="replacement message",
+        new_conv = (
+            session.query(Conversation).filter_by(title="after orm delete").one()
         )
-        session.add(replacement_message)
+        session.add(
+            Message(
+                conversation_id=new_conv.id,
+                role="user",
+                content="after orm delete",
+            )
+        )
         session.commit()
-        assert replacement.id > conversation_id
-        assert replacement_message.id > message_id
+        new_msg = session.query(Message).filter_by(content="after orm delete").one()
+        new_conv_id = new_conv.id
+        new_msg_id = new_msg.id
     finally:
         session.close()
         engine.dispose()
+    # Develop's cascade removes the conversation and its messages. With no
+    # audit row, quarantine row, or retained sequence, those IDs cannot be
+    # recovered. Rule 2 states that pre-migration limit.
+    assert remaining_convs == 2
+    assert remaining_msgs == 3
+    assert new_conv_id == 3
+    assert new_msg_id == 4
+
+
+def test_sqlite_orm_cascade_delete_with_chat_query_audit_does_not_reuse_ids(
+    tmp_path,
+):
+    engine = _legacy_with_highest_thread(tmp_path / "orm-audit.db")
+    deleted_messages = _develop_orm_cascade_delete(engine, 3)
+    with engine.begin() as conn:
+        conn.execute(
+            text(
+                "INSERT INTO audit_events "
+                "(timestamp, action, resource_type, resource_id, detail) "
+                "VALUES (:now, 'chat.query', 'conversation', 3, :detail)"
+            ),
+            {
+                "now": _now(),
+                "detail": json.dumps({"message_id": 5}),
+            },
+        )
+        conn.execute(
+            text(
+                "INSERT INTO audit_events "
+                "(timestamp, action, resource_type, resource_id, detail) "
+                "VALUES (:now, 'chat.query', 'conversation', 3, :detail)"
+            ),
+            {"now": _now(), "detail": "not-json"},
+        )
+    migrate_chat_integrity(engine)
+    session = sessionmaker(bind=engine)()
+    try:
+        session.add(Conversation(user_id=1, title="after orm delete", pinned=False))
+        session.commit()
+        new_conv = (
+            session.query(Conversation).filter_by(title="after orm delete").one()
+        )
+        session.add(
+            Message(
+                conversation_id=new_conv.id,
+                role="user",
+                content="after orm delete",
+            )
+        )
+        session.commit()
+        new_msg = session.query(Message).filter_by(content="after orm delete").one()
+        assert new_conv.id > 3
+        assert new_msg.id > max(deleted_messages)
+    finally:
+        session.close()
+        engine.dispose()
+
+
+def test_sqlite_high_water_only_rises(tmp_path):
+    engine = _legacy_sqlite(tmp_path / "high-water.db")
+    migrate_chat_integrity(engine)
+    with engine.begin() as conn:
+        before = conn.execute(
+            text(
+                "SELECT max_id FROM chat_id_high_water "
+                "WHERE name='conversations'"
+            )
+        ).scalar()
+        conn.execute(
+            text(
+                "UPDATE chat_id_high_water SET max_id=100 "
+                "WHERE name='conversations'"
+            )
+        )
+    migrate_chat_integrity(engine)
+    with engine.connect() as conn:
+        after = conn.execute(
+            text(
+                "SELECT max_id FROM chat_id_high_water "
+                "WHERE name='conversations'"
+            )
+        ).scalar()
+        sequence = conn.execute(
+            text("SELECT seq FROM sqlite_sequence WHERE name='conversations'")
+        ).scalar()
+    session = sessionmaker(bind=engine)()
+    try:
+        session.add(Conversation(user_id=1, title="after high water", pinned=False))
+        session.commit()
+        created = (
+            session.query(Conversation).filter_by(title="after high water").one()
+        )
+        created_id = created.id
+    finally:
+        session.close()
+        engine.dispose()
+    assert before >= 2
+    assert after == 100
+    assert sequence >= 100
+    assert created_id > 100
 
 
 def test_sqlite_migration_seeds_message_sequence_from_chat_query_audit(tmp_path):
@@ -689,10 +792,16 @@ def test_postgresql_add_message_locks_before_insert_in_same_transaction():
 
 
 def test_sqlite_fk_check_rolls_back_unrepairable_violation(tmp_path):
-    engine = _legacy_sqlite(tmp_path / "bad-user.db")
+    engine = _legacy_sqlite(tmp_path / "bad-session.db")
     with engine.begin() as conn:
         conn.execute(text("PRAGMA foreign_keys=OFF"))
-        conn.execute(text("UPDATE conversations SET user_id=9999 WHERE id=1"))
+        conn.execute(
+            text(
+                "INSERT INTO sessions (user_id, token, expires_at, created_at) "
+                "VALUES (9999, 'dangling-session', :now, :now)"
+            ),
+            {"now": _now()},
+        )
         before_sql = conn.execute(
             text("SELECT sql FROM sqlite_master WHERE name='conversations'")
         ).scalar()
@@ -703,11 +812,15 @@ def test_sqlite_fk_check_rolls_back_unrepairable_violation(tmp_path):
             text("SELECT sql FROM sqlite_master WHERE name='conversations'")
         ).scalar()
         enabled = conn.execute(text("PRAGMA foreign_keys")).scalar()
-        user_id = conn.execute(
-            text("SELECT user_id FROM conversations WHERE id=1")
+        session_user = conn.execute(
+            text("SELECT user_id FROM sessions WHERE token='dangling-session'")
+        ).scalar()
+        live = conn.execute(
+            text("SELECT COUNT(*) FROM conversations")
         ).scalar()
     engine.dispose()
     assert after_sql == before_sql
     assert "AUTOINCREMENT" not in after_sql.upper()
     assert enabled == 1
-    assert user_id == 9999
+    assert session_user == 9999
+    assert live == 2

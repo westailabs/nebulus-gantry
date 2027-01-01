@@ -9,6 +9,7 @@ from backend.models.audit_event import AuditEvent
 from backend.models.instance_setting import InstanceSetting
 from backend.models.persona_tool_allowlist import PersonaToolAllowlist
 from backend.models.user_preference import UserPreference
+from backend.models.chat_id_high_water import ChatIdHighWater
 
 __all__ = [
     "User",
@@ -22,4 +23,5 @@ __all__ = [
     "InstanceSetting",
     "PersonaToolAllowlist",
     "UserPreference",
+    "ChatIdHighWater",
 ]

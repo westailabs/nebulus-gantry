@@ -27,7 +27,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   delete, and export, search, pin, document-scope, persona assignment, and
   post-write reloads are scoped to the owner. Existing databases keep live
   rows; orphaned messages are quarantined. The SQLite rebuild seeds ID
-  sequences from deleted history, checks foreign keys before commit, and
+  sequences and `chat_id_high_water` from deleted history, checks foreign
+  keys before commit, quarantines conversations whose owner is gone, and
   offers a dry-run preflight. See `docs/security/chat-schema-migration.md`.
 - Replaced the Colima VM firewall start gate with a Docker-network isolation
   gate (`scripts/isolation_gate.py`). Start refuses unless `gantry-internal` is
