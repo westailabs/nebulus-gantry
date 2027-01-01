@@ -15,6 +15,7 @@ from backend.models.collection import Collection
 from backend.models.conversation import Conversation
 from backend.models.document import Document
 from backend.models.message import Message
+from backend.models.persona import Persona
 from backend.models.session import Session
 from backend.models.user import User
 from backend.routers.auth import get_current_user
@@ -37,6 +38,7 @@ from backend.schemas.admin import (
     ChatToolsPersonaAllowlistUpdate,
 )
 from backend.services import audit_service
+from backend.services.chroma_pool import get_chroma_client
 from backend.services.audit_service import AuditService, client_ip, event_to_dict, events_to_csv
 from backend.services.auth_service import AuthService, hash_password
 from backend.services.model_service import ModelService
@@ -222,28 +224,49 @@ def delete_user(
         .filter(Conversation.user_id == user_id)
         .all()
     ]
+    message_count = 0
+    conversation_count = 0
     if conv_ids:
-        db.query(Message).filter(Message.conversation_id.in_(conv_ids)).delete(
+        message_count = db.query(Message).filter(Message.conversation_id.in_(conv_ids)).delete(
             synchronize_session=False
         )
-        db.query(Conversation).filter(Conversation.user_id == user_id).delete(
+        conversation_count = db.query(Conversation).filter(Conversation.user_id == user_id).delete(
             synchronize_session=False
         )
-    db.query(Document).filter(Document.user_id == user_id).delete(
+    document_count = db.query(Document).filter(Document.user_id == user_id).delete(
         synchronize_session=False
     )
-    db.query(Collection).filter(Collection.user_id == user_id).delete(
+    collection_count = db.query(Collection).filter(Collection.user_id == user_id).delete(
+        synchronize_session=False
+    )
+    persona_count = db.query(Persona).filter(Persona.user_id == user_id).delete(
         synchronize_session=False
     )
     db.query(Session).filter(Session.user_id == user_id).delete()
-    email, role = user.email, user.role
+    email = user.email
     db.delete(user)
     db.commit()
+    try:
+        chroma = get_chroma_client()
+        if chroma is None:
+            logger.warning("ChromaDB cleanup unavailable for user_id=%s", user_id)
+        else:
+            chroma.delete_collection(name=f"user_{user_id}_documents")
+    except Exception:
+        logger.warning("ChromaDB cleanup failed for user_id=%s", user_id)
     AuditService(db).record(
         "user.delete", user=admin, resource_type="user", resource_id=user_id,
-        ip_address=client_ip(http_request), detail={"email": email, "role": role},
+        ip_address=client_ip(http_request),
+        detail={
+            "conversation_ids": conv_ids,
+            "conversations": conversation_count,
+            "messages": message_count,
+            "documents": document_count,
+            "collections": collection_count,
+            "personas": persona_count,
+        },
     )
-    return DeleteUserResponse(message=f"User {user.email} deleted")
+    return DeleteUserResponse(message=f"User {email} deleted")
 
 
 # ── Service Management ───────────────────────────────────────────────────────

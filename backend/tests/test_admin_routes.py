@@ -1,4 +1,5 @@
 """Tests for admin routes and role-based access control."""
+import json
 import os
 from unittest.mock import MagicMock, patch
 
@@ -21,6 +22,8 @@ from backend.models.collection import Collection  # noqa: E402, F401
 from backend.models.conversation import Conversation  # noqa: E402, F401
 from backend.models.document import Document  # noqa: E402, F401
 from backend.models.message import Message  # noqa: E402, F401
+from backend.models.persona import Persona  # noqa: E402, F401
+from backend.models.audit_event import AuditEvent  # noqa: E402, F401
 from backend.services.auth_service import AuthService  # noqa: E402
 from backend.services.chat_service import ChatService  # noqa: E402
 
@@ -914,6 +917,73 @@ class TestUserManagementCRUD:
         assert db.query(Collection).filter_by(id=target_collection_id).first() is None
         assert db.query(Document).filter_by(id=other_document_id).first() is not None
         assert db.query(Collection).filter_by(id=other_collection_id).first() is not None
+
+    def test_delete_user_removes_persona_chroma_and_audits_counts(
+        self, client, db, admin_user, regular_user
+    ):
+        user, _ = regular_user
+        user_id = user.id
+        admin, token = admin_user
+        persona = Persona(user_id=user_id, name="Private", system_prompt="private prompt")
+        db.add(persona)
+        db.commit()
+        persona_id = persona.id
+        conversation = ChatService(db).create_conversation(user_id)
+        conversation_id = conversation.id
+        ChatService(db).add_message(
+            conversation_id, "user", "private text",
+            user_id=user_id, created_at=conversation.created_at,
+        )
+        collection = Collection(user_id=user_id, name="private")
+        db.add(collection)
+        db.flush()
+        db.add(Document(
+            user_id=user_id, collection_id=collection.id, filename="private.txt",
+            content_type="text/plain", file_size=1,
+        ))
+        db.commit()
+        chroma = MagicMock()
+        with patch("backend.routers.admin.get_chroma_client", return_value=chroma):
+            response = client.delete(
+                f"/api/admin/users/{user_id}", cookies={"session_token": token}
+            )
+        assert response.status_code == 200
+        chroma.delete_collection.assert_called_once_with(name=f"user_{user_id}_documents")
+        db.expire_all()
+        assert db.query(Persona).filter_by(id=persona_id).first() is None
+        listing = client.get("/api/personas", cookies={"session_token": token})
+        assert listing.status_code == 200
+        assert persona_id not in [item["id"] for item in listing.json()]
+        assert client.get(
+            f"/api/personas/{persona_id}", cookies={"session_token": token}
+        ).status_code == 404
+        audit = db.query(AuditEvent).filter_by(
+            action="user.delete", resource_id=user_id, user_id=admin.id
+        ).one()
+        assert json.loads(audit.detail) == {
+            "conversation_ids": [conversation_id],
+            "conversations": 1,
+            "messages": 1,
+            "documents": 1,
+            "collections": 1,
+            "personas": 1,
+        }
+
+    def test_delete_user_logs_chroma_failure_without_exception_text(
+        self, client, admin_user, regular_user, caplog
+    ):
+        user, _ = regular_user
+        user_id = user.id
+        _, token = admin_user
+        chroma = MagicMock()
+        chroma.delete_collection.side_effect = RuntimeError("private document text")
+        with patch("backend.routers.admin.get_chroma_client", return_value=chroma):
+            response = client.delete(
+                f"/api/admin/users/{user_id}", cookies={"session_token": token}
+            )
+        assert response.status_code == 200
+        assert f"ChromaDB cleanup failed for user_id={user_id}" in caplog.text
+        assert "private document text" not in caplog.text
 
     def test_delete_user_not_found_404(self, client, admin_user):
         """DELETE /admin/users/:id with non-existent id returns 404."""

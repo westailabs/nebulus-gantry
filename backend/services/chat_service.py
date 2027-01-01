@@ -44,7 +44,6 @@ class ChatService:
         self.db.add(conversation)
         self.db.flush()
         conv_id = int(conversation.id)
-        raise_chat_id_high_water(self.db, "conversations", conv_id)
         self.db.commit()
         owned = self.get_conversation(conv_id, user_id)
         if owned is None:
@@ -239,7 +238,7 @@ class ChatService:
                 created_at,
                 message_created_at,
             )
-            raise_chat_id_high_water(self.db, "messages", new_id)
+            raise_chat_id_high_water(self.db.connection(), "messages", new_id)
             message = self._message_for_owner(
                 new_id, conversation_id, user_id, created_at
             )

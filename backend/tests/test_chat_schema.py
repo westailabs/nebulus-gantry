@@ -115,7 +115,8 @@ def test_report_orphaned_messages_is_read_only(tmp_path):
     engine = _legacy_sqlite(tmp_path / "legacy.db")
     orphans = report_orphaned_messages(engine)
     assert len(orphans) == 1
-    assert orphans[0]["content"] == "orphaned leftover"
+    assert orphans == [{"id": 9, "conversation_id": 99}]
+    assert migrate_chat_integrity(engine, dry_run=True)["orphaned_messages"] == orphans
     with engine.connect() as conn:
         remaining = conn.execute(text("SELECT COUNT(*) FROM messages")).scalar()
     engine.dispose()
@@ -504,6 +505,122 @@ def test_sqlite_high_water_only_rises(tmp_path):
     assert after == 100
     assert sequence >= 100
     assert created_id > 100
+
+
+def test_orm_inserts_raise_high_water_in_their_transaction(tmp_path):
+    engine = _legacy_sqlite(tmp_path / "orm-high-water.db")
+    migrate_chat_integrity(engine)
+    session = sessionmaker(bind=engine)()
+    try:
+        conversation = Conversation(id=200, user_id=1, title="ORM", pinned=False)
+        session.add(conversation)
+        session.flush()
+        session.add(Message(id=300, conversation_id=200, role="user", content="ORM"))
+        session.flush()
+        marks = dict(session.execute(text("SELECT name, max_id FROM chat_id_high_water")).all())
+        assert marks["conversations"] == 200
+        assert marks["messages"] == 300
+        session.rollback()
+        marks = dict(session.execute(text("SELECT name, max_id FROM chat_id_high_water")).all())
+        assert marks["conversations"] < 200
+        assert marks["messages"] < 300
+    finally:
+        session.close()
+        engine.dispose()
+
+
+@pytest.mark.parametrize("kind", ["conversation", "unowned_message", "orphan_message"])
+def test_sqlite_quarantine_collision_rolls_back_without_losing_rows(tmp_path, kind):
+    engine = _legacy_sqlite(tmp_path / f"collision-{kind}.db")
+    migrate_chat_integrity(engine)
+    with engine.begin() as conn:
+        conn.execute(text("PRAGMA foreign_keys=OFF"))
+        if kind in ("conversation", "unowned_message"):
+            conn.execute(
+                text("INSERT INTO conversations (id, user_id, title, pinned) "
+                     "VALUES (200, 9999, 'new conversation', 0)")
+            )
+            conn.execute(
+                text("INSERT INTO messages (id, conversation_id, role, content) "
+                     "VALUES (300, 200, 'user', 'new message')")
+            )
+        else:
+            conn.execute(
+                text("INSERT INTO messages (id, conversation_id, role, content) "
+                     "VALUES (300, 9999, 'user', 'new message')")
+            )
+        if kind == "conversation":
+            conn.execute(
+                text("INSERT INTO orphaned_conversations "
+                     "(id, user_id, title, pinned, quarantined_at) "
+                     "VALUES (200, 123, 'old conversation', 0, :now)"),
+                {"now": _now()},
+            )
+        else:
+            conn.execute(
+                text("INSERT INTO orphaned_messages "
+                     "(id, conversation_id, role, content, quarantined_at) "
+                     "VALUES (300, 123, 'user', 'old message', :now)"),
+                {"now": _now()},
+            )
+    with pytest.raises(RuntimeError, match="quarantine ID collision"):
+        migrate_chat_integrity(engine)
+    with engine.connect() as conn:
+        assert conn.execute(
+            text("SELECT content FROM messages WHERE id=300")
+        ).scalar() == "new message"
+        if kind == "conversation":
+            assert conn.execute(
+                text("SELECT title FROM orphaned_conversations WHERE id=200")
+            ).scalar() == "old conversation"
+        else:
+            assert conn.execute(
+                text("SELECT content FROM orphaned_messages WHERE id=300")
+            ).scalar() == "old message"
+    engine.dispose()
+
+
+def test_sqlite_migration_preserves_views_and_view_triggers(tmp_path):
+    engine = _legacy_sqlite(tmp_path / "views.db")
+    with engine.begin() as conn:
+        conn.execute(text("CREATE VIEW chat_view AS SELECT id, title FROM conversations"))
+        conn.execute(text("CREATE VIEW nested_chat_view AS SELECT * FROM chat_view"))
+        conn.execute(
+            text(
+                "CREATE TRIGGER chat_view_update INSTEAD OF UPDATE ON chat_view "
+                "BEGIN UPDATE conversations SET title=NEW.title WHERE id=OLD.id; END"
+            )
+        )
+    for _ in range(2):
+        migrate_chat_integrity(engine)
+        with engine.begin() as conn:
+            conn.execute(text("UPDATE chat_view SET title='view updated' WHERE id=1"))
+            assert conn.execute(
+                text("SELECT title FROM nested_chat_view WHERE id=1")
+            ).scalar() == "view updated"
+            assert not conn.execute(
+                text("SELECT name FROM sqlite_master WHERE type='view' "
+                     "AND instr(lower(sql), '_old_chat_integrity') > 0")
+            ).all()
+    engine.dispose()
+
+
+def test_sqlite_migration_rejects_view_pointing_at_old_chat_table(tmp_path):
+    engine = _legacy_sqlite(tmp_path / "old-view.db")
+    with engine.begin() as conn:
+        conn.execute(
+            text(
+                "CREATE VIEW old_chat_view AS "
+                "SELECT * FROM conversations_old_chat_integrity"
+            )
+        )
+    with pytest.raises(RuntimeError, match="views reference old chat tables"):
+        migrate_chat_integrity(engine)
+    with engine.connect() as conn:
+        assert "AUTOINCREMENT" not in conn.execute(
+            text("SELECT sql FROM sqlite_master WHERE name='conversations'")
+        ).scalar().upper()
+    engine.dispose()
 
 
 def test_sqlite_migration_seeds_message_sequence_from_chat_query_audit(tmp_path):

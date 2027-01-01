@@ -104,8 +104,10 @@ Role: user
    - Account deleted from database
    - All conversations deleted
    - All sessions invalidated
-   - All documents deleted
-   - All memories erased from ChromaDB
+   - Owned documents, collections, and personas deleted
+   - The user's document ChromaDB collection is deleted on a best-effort basis.
+     Failures are logged without document text and require operator cleanup;
+     SQL account deletion is not rolled back.
 
 **Cannot delete:**
 

@@ -23,6 +23,9 @@ This repository change does not migrate production data.
   copied to `orphaned_messages` and then removed from `messages`. That
   quarantine keeps the original row data. Deleting or reattaching those rows
   is a separate step that a person must approve.
+- If an ID to be quarantined already exists in its quarantine table, the
+  migration aborts instead of discarding either row. Review the backup and
+  resolve the collision before retrying.
 - Conversations whose `user_id` no longer matches a live user, and their
   messages, are quarantined in `orphaned_conversations` and
   `orphaned_messages` before removal from the live tables. The migration logs
@@ -34,16 +37,18 @@ This repository change does not migrate production data.
   `messages` sequence also includes quarantined message IDs and valid
   `detail.message_id` values from `chat.query` audit rows. Malformed audit
   details are skipped. `chat_id_high_water` is seeded from those same known
-  IDs and is only raised afterwards, including when a new conversation or
-  message is created. A deleted highest ID is protected when a retained
+  IDs and is only raised afterwards by ORM conversation and message inserts,
+  and by the chat service's conditional message insert. Raw SQL inserts do
+  not invoke ORM listeners. A deleted highest ID is protected when a retained
   source records it.
 - Dangling `conversations.persona_id` values are set to NULL (the same
   outcome as `ON DELETE SET NULL`); logs identify each conversation and old
   persona ID. `PRAGMA foreign_key_check` runs before commit; any remaining
   violation rolls the migration back.
 - Custom indexes and triggers on `conversations` and `messages` are replayed
-  from `sqlite_master` after the rebuild. Autoindexes are recreated by
-  SQLite.
+  from `sqlite_master` after the rebuild. Views and their triggers are saved
+  and recreated, and a view referencing an old chat table aborts the
+  migration. Autoindexes are recreated by SQLite.
 
 ### PostgreSQL
 
@@ -66,7 +71,8 @@ A database that already has the new constraints is left unchanged.
 3. Run the read-only preflight against a copy of the backup, not the live
    file. Dry-run reports orphaned messages, conversations and messages with a
    missing user, dangling `persona_id` values, and current foreign-key check
-   rows. It does not change the database:
+   rows. Message reports contain IDs only, not content or sources. The
+   preflight does not change the database:
 
    ```bash
    PYTHONPATH=. python3 -c "
@@ -79,9 +85,9 @@ A database that already has the new constraints is left unchanged.
    ```
 
 4. Review the report. The real migration quarantines orphaned messages and
-missing-owner conversations, and sets dangling `persona_id` values to
-NULL. It does not attach orphans to a conversation and it does not delete
-the quarantine tables.
+   missing-owner conversations, and sets dangling `persona_id` values to
+   NULL. It does not attach orphans to a conversation and it does not delete
+   the quarantine tables.
 
 ## Apply
 
