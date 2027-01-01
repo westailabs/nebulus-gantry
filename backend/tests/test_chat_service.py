@@ -329,10 +329,11 @@ class TestDeleteConversation:
         user = _make_user(db)
         chat = ChatService(db)
         conv = chat.create_conversation(user.id)
+        conv_id = conv.id
 
-        result = chat.delete_conversation(conv.id, user.id)
+        result = chat.delete_conversation(conv_id, user.id)
         assert result is True
-        assert chat.get_conversation(conv.id, user.id) is None
+        assert chat.get_conversation(conv_id, user.id) is None
 
     def test_returns_false_for_wrong_user(self, db):
         """Cannot delete another user's conversation."""

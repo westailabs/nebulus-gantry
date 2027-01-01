@@ -8,8 +8,10 @@ Provides:
 - Conversation persona assignment
 """
 import logging
+from datetime import datetime, timezone
+
 from sqlalchemy.orm import Session as DBSession
-from sqlalchemy import or_
+from sqlalchemy import or_, update
 
 from backend.models.persona import Persona
 from backend.models.conversation import Conversation
@@ -250,6 +252,7 @@ class PersonaService:
         )
         if not conversation:
             return None
+        created_at = conversation.created_at
 
         # Validate persona exists and is accessible
         if persona_id is not None:
@@ -257,7 +260,25 @@ class PersonaService:
             if not persona:
                 return None
 
-        conversation.persona_id = persona_id
+        now = datetime.now(timezone.utc).replace(tzinfo=None)
+        result = self.db.execute(
+            update(Conversation)
+            .where(
+                Conversation.id == conversation_id,
+                Conversation.user_id == user_id,
+                Conversation.created_at == created_at,
+            )
+            .values(persona_id=persona_id, updated_at=now)
+        )
         self.db.commit()
-        self.db.refresh(conversation)
-        return conversation
+        if result.rowcount != 1:
+            return None
+        return (
+            self.db.query(Conversation)
+            .filter(
+                Conversation.id == conversation_id,
+                Conversation.user_id == user_id,
+                Conversation.created_at == created_at,
+            )
+            .first()
+        )

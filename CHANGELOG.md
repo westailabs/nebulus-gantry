@@ -21,6 +21,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
+- Chat data invariants are documented in `docs/security/invariants.md` and
+  checked by Hypothesis property tests. Conversation and message IDs are no
+  longer reused on SQLite, message foreign keys cascade on conversation
+  delete, and export, search, pin, document-scope, persona assignment, and
+  post-write reloads are scoped to the owner. Existing databases keep live
+  rows; orphaned messages are quarantined. See
+  `docs/security/chat-schema-migration.md`.
 - Replaced the Colima VM firewall start gate with a Docker-network isolation
   gate (`scripts/isolation_gate.py`). Start refuses unless `gantry-internal` is
   internal, work containers attach only to that network, LTM containers and

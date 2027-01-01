@@ -1,0 +1,43 @@
+# Chat data invariants
+
+These rules are the must-never-break contract for Gantry chat data. Tests and
+reviews should cite the rule number when a change touches conversations,
+messages, documents, pins, personas, or exports.
+
+Property tests in `backend/tests/test_chat_invariants.py` re-check every rule
+after each step of a random two-user action sequence.
+
+## Rules
+
+1. A user can never read or write another user's conversations, messages,
+   documents, pins, personas, or exports.
+2. A deleted conversation ID is never reused for a new conversation row, and a
+   deleted message ID is never reused for a new message row.
+3. Deleting a conversation removes or makes unreachable all of its messages
+   and attachments. No message row may remain whose `conversation_id` does not
+   match a live conversation.
+4. Every read or write of a conversation or message is scoped to its owner,
+   and to the `created_at` of the row it targets where an ID could otherwise
+   match a newer row.
+
+## How the rules are enforced
+
+- Rule 1 is an application rule. Handlers and services filter by the
+  authenticated user on the same statement or transaction as the read or
+  write.
+- Rule 2 is a schema rule. SQLite `conversations` and `messages` use
+  `AUTOINCREMENT`. PostgreSQL identity columns already do not reuse values.
+- Rule 3 is a schema rule. `messages.conversation_id` references
+  `conversations.id` with `ON DELETE CASCADE`, and every SQLite connection
+  sets `PRAGMA foreign_keys=ON`. Chat attachments live in the owner's
+  Knowledge Vault; deleting a conversation drops that conversation's
+  `document_scope` so those files are no longer reachable through the thread.
+- Rule 4 is an application rule. Message inserts, history reads, export,
+  search, pin, document-scope, persona assignment, and post-write reloads
+  include owner (and `created_at` when the caller already observed the row).
+
+## Related documents
+
+- [Chat schema migration](chat-schema-migration.md) — rebuild, orphan report,
+  and rollback.
+- Issue 37 covers foreign keys and ID reuse. Issue 39 covers export scoping.

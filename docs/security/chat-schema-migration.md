@@ -1,0 +1,100 @@
+# Chat schema migration (foreign keys and ID reuse)
+
+This migration hardens `conversations` and `messages` so deleted IDs are not
+reused and messages cannot outlive their conversation. It supports the rules
+in [invariants.md](invariants.md), especially rules 2 and 3.
+
+Do not run this against a live database until a person has taken a backup.
+This repository change does not migrate production data.
+
+## What changes
+
+### SQLite
+
+- Every SQLite connection sets `PRAGMA foreign_keys=ON`.
+- `conversations.id` and `messages.id` are rebuilt with `AUTOINCREMENT`.
+- `messages.conversation_id` gains `REFERENCES conversations(id) ON DELETE CASCADE`.
+- Existing conversation and message rows keep their current IDs and column
+  values.
+- Messages whose `conversation_id` does not match a live conversation are
+  copied to `orphaned_messages` and then removed from `messages`. That
+  quarantine keeps the original row data. Deleting or reattaching those rows
+  is a separate step that a person must approve.
+
+### PostgreSQL
+
+- `messages.conversation_id` is given `ON DELETE CASCADE` if it does not
+  already have it.
+- Identity / serial columns already do not reuse IDs; the migration does not
+  rewrite those sequences.
+- Orphaned messages are quarantined the same way as on SQLite.
+
+The API process runs the migration at startup after `create_all`, using the
+same helpers as the other idempotent schema updates in `backend/dependencies.py`.
+A database that already has the new constraints is left unchanged.
+
+## Before you migrate a live database
+
+1. Stop writers, or stop Gantry.
+2. Take a SQLite backup with the procedure in the [runbook](../runbook.md),
+   or a PostgreSQL dump if that is the configured `DATABASE_URL`.
+3. Run the read-only orphan report against a copy of the backup, not the live
+   file:
+
+   ```bash
+   PYTHONPATH=. python3 -c "
+   from backend.database import get_engine
+   from backend.chat_schema import report_orphaned_messages
+   engine = get_engine('sqlite:////absolute/path/to/gantry-copy.db')
+   for row in report_orphaned_messages(engine):
+       print(row)
+   "
+   ```
+
+4. Review the report. The migration quarantines those rows; it does not
+   attach them to a conversation and it does not delete the quarantine table.
+
+## Apply
+
+Startup applies the migration automatically. To apply it to a copy:
+
+```bash
+PYTHONPATH=. python3 -c "
+from backend.database import get_engine
+from backend.chat_schema import migrate_chat_integrity
+engine = get_engine('sqlite:////absolute/path/to/gantry-copy.db')
+migrate_chat_integrity(engine)
+"
+```
+
+Confirm:
+
+- `PRAGMA foreign_keys` is `1` on a new SQLite connection.
+- `sqlite_master.sql` for `conversations` and `messages` contains
+  `AUTOINCREMENT`.
+- `PRAGMA foreign_key_list(messages)` shows `ON DELETE CASCADE`.
+- Row counts for conversations and non-orphaned messages match the backup.
+- Any previously orphaned messages are in `orphaned_messages`.
+
+## Rollback
+
+The supported rollback is restore from the backup taken before the migration.
+A code rollback alone does not undo `AUTOINCREMENT` or the new foreign key.
+
+1. Stop Gantry.
+2. Restore the pre-migration database file or dump with the runbook restore
+   procedure.
+3. Start the previous application revision.
+
+If a person later decides the quarantined rows should be discarded, that is a
+separate approved cleanup of `orphaned_messages`. Do not drop that table as
+part of the schema migration.
+
+## Tests
+
+`backend/tests/test_chat_schema.py` builds a SQLite database with realistic
+users, conversations, messages, pins, personas, document scope, and
+pre-existing orphaned messages, then asserts that the migration keeps live
+rows, quarantines orphans, enables cascading deletes, and refuses ID reuse.
+The same module runs the PostgreSQL path when `GANTRY_TEST_POSTGRES_URL` is
+set.

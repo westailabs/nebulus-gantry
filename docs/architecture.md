@@ -57,9 +57,14 @@ is enabled. Protected routes resolve the current user from that session.
 
 Documents and conversations include a user ID. Document collections, reads,
 searches, and deletes are filtered by the authenticated user. Task reads are
-limited to the creator and admins; task mutations require an admin. This
-documents those code paths, not a proof that every resource in the application
-is isolated.
+limited to the creator and admins; task mutations require an admin. Chat data
+must also obey the numbered rules in [chat data invariants](security/invariants.md):
+cross-user isolation, no reuse of deleted conversation or message IDs, no
+orphaned messages after a conversation delete, and owner/`created_at` scoping
+on conversation and message reads and writes. SQLite connections enable
+foreign keys, and `messages.conversation_id` cascades on conversation delete.
+Existing databases are upgraded by the startup migration described in
+[chat schema migration](security/chat-schema-migration.md).
 
 ## Document upload and extraction
 

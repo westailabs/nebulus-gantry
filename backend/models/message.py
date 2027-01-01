@@ -6,9 +6,14 @@ from backend.database import Base
 
 class Message(Base):
     __tablename__ = "messages"
+    __table_args__ = {"sqlite_autoincrement": True}
 
     id = Column(Integer, primary_key=True, index=True)
-    conversation_id = Column(Integer, ForeignKey("conversations.id"), nullable=False)
+    conversation_id = Column(
+        Integer,
+        ForeignKey("conversations.id", ondelete="CASCADE"),
+        nullable=False,
+    )
     role = Column(String, nullable=False)  # "user" or "assistant"
     content = Column(Text, nullable=False)
     # JSON list of structured citations for assistant messages (RAG sources)

@@ -11,6 +11,7 @@ from sqlalchemy.orm import Session as DBSession
 from backend.models.conversation import Conversation
 from backend.models.message import Message
 from backend.models.user import User
+from backend.services.chat_service import ChatService
 
 if TYPE_CHECKING:
     from fpdf import FPDF
@@ -51,12 +52,12 @@ class ExportService:
         if not conversation:
             return None
 
-        messages = (
-            self.db.query(Message)
-            .filter(Message.conversation_id == conversation_id)
-            .order_by(Message.created_at.asc())
-            .all()
+        created_at = conversation.created_at
+        messages = ChatService(self.db).get_owned_messages(
+            conversation_id, user_id, created_at
         )
+        if messages is None:
+            return None
         return conversation, messages
 
     def _get_user_name(self, user_id: int) -> str:
@@ -717,13 +718,11 @@ class ExportService:
 
         zip_buffer = io.BytesIO()
         with zipfile.ZipFile(zip_buffer, "w", zipfile.ZIP_DEFLATED) as zf:
+            chat = ChatService(self.db)
             for conv in conversations:
-                messages = (
-                    self.db.query(Message)
-                    .filter(Message.conversation_id == conv.id)
-                    .order_by(Message.created_at.asc())
-                    .all()
-                )
+                messages = chat.get_owned_messages(conv.id, conv.user_id, conv.created_at)
+                if messages is None:
+                    continue
 
                 export_data = {
                     "conversation": {
