@@ -14,11 +14,9 @@ Simplifications (see also `formal/README.md`):
   retired IDs remain visible to the invariant.
 * Message owner is stored on the message. The `messages` table has no
   `user_id`; ownership is the parent conversation's `user_id`.
-* The ID allocator is a strictly increasing counter that never reuses an
-  ID. SQLite `INTEGER PRIMARY KEY` without `AUTOINCREMENT` can reuse a
-  rowid after delete. The app defends that case by matching
-  `created_at` on later reads and writes; this model keeps `createdAt`
-  and also forbids reuse, matching the pilot rule.
+* This file is the no-reuse allocator: IDs only increase. SQLite
+  `INTEGER PRIMARY KEY` without `AUTOINCREMENT` can reuse a rowid after
+  delete. The reuse allocator lives in `GantryChat/Reuse.lean`.
 * Streaming is split into `startReply` and `finishReply`. The HTTP
   handler saves the user message, streams tokens, then saves the
   assistant message with the `created_at` captured at request start.
@@ -97,9 +95,6 @@ def init : State :=
     nextStreamId := 1
     nextTime := 1 }
 
-def findUser (s : State) (user : UserId) : Bool :=
-  s.users.contains user
-
 def findConv (s : State) (id : ConvId) : Option Conversation :=
   s.conversations.find? (fun c => c.id == id)
 
@@ -108,11 +103,6 @@ def findLiveConv (s : State) (id : ConvId) : Option Conversation :=
 
 def findStream (s : State) (id : StreamId) : Option Stream :=
   s.streams.find? (fun st => st.id == id)
-
-def ownsLive (s : State) (user : UserId) (id : ConvId) : Bool :=
-  match findLiveConv s id with
-  | some c => c.owner == user
-  | none => false
 
 /-- Live messages of a live conversation, in store order. -/
 def liveMessages (s : State) (conv : ConvId) : List Message :=
@@ -215,10 +205,6 @@ def apply (s : State) : Action → State
   | .deleteConversation user conv => deleteConversation s user conv
   | .readConversation _ _ => s
   | .exportConversation _ _ => s
-
-def run (s : State) : List Action → State
-  | [] => s
-  | a :: rest => run (apply s a) rest
 
 inductive Reachable : State → Prop where
   | init : Reachable init

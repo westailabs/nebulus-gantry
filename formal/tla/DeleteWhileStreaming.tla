@@ -1,15 +1,18 @@
 ---------------------- MODULE DeleteWhileStreaming ----------------------
-(* Small TLA+ sketch of delete-while-streaming.
+(* Unchecked TLA+ sketch of delete-while-streaming.
 
-   This is optional companion material for the Lean model in formal/.
-   It is not model-checked in CI. Lean remains the artifact that proves
-   the three isolation rules for every reachable state of the Lean model.
+   This file is optional companion material for the Lean model in formal/.
+   It is not model-checked in CI, and TLC has not been run on it here.
+   Lean remains the artifact that proves the isolation rules.
+
+   Finish attempts to write a message. The write happens only when the
+   conversation is still live and still owned by the streaming user.
+   NoLateAttach says every stored message belongs to a live conversation.
 
    Comparison:
    - Lean states the store, the actions, and machine-checked proofs.
-   - TLA+ states the same race as Next-state actions. A finite instance
-     can be explored with TLC, which searches interleavings rather than
-     asking for an inductive proof.
+   - This sketch states the same race as Next-state actions. A finite
+     instance could be explored with TLC. That search has not been done.
    - Neither spec is the Python backend.
 *)
 
@@ -21,9 +24,10 @@ VARIABLES
   live,          \* conversations that still exist, as [id |-> owner]
   deletedIds,    \* conversation IDs that have been deleted
   streaming,     \* in-flight replies: set of [user |-> _, conv |-> _]
+  messages,      \* saved replies: set of [conv |-> _, owner |-> _]
   nextConv       \* next fresh conversation ID index
 
-vars == <<live, deletedIds, streaming, nextConv>>
+vars == <<live, deletedIds, streaming, messages, nextConv>>
 
 LiveIds == DOMAIN live
 
@@ -31,6 +35,7 @@ Init ==
   /\ live = [i \in {} |-> 0]
   /\ deletedIds = {}
   /\ streaming = {}
+  /\ messages = {}
   /\ nextConv = 1
 
 Create(u) ==
@@ -39,14 +44,14 @@ Create(u) ==
   /\ LET id == CHOOSE i \in ConvIds : i \notin LiveIds /\ i \notin deletedIds
      IN /\ live' = [live EXCEPT ![id] = u]
         /\ nextConv' = nextConv + 1
-  /\ UNCHANGED <<deletedIds, streaming>>
+  /\ UNCHANGED <<deletedIds, streaming, messages>>
 
 StartReply(u, c) ==
   /\ u \in Users
   /\ c \in LiveIds
   /\ live[c] = u
   /\ streaming' = streaming \cup {[user |-> u, conv |-> c]}
-  /\ UNCHANGED <<live, deletedIds, nextConv>>
+  /\ UNCHANGED <<live, deletedIds, messages, nextConv>>
 
 Delete(u, c) ==
   /\ u \in Users
@@ -54,6 +59,7 @@ Delete(u, c) ==
   /\ live[c] = u
   /\ live' = [i \in LiveIds \ {c} |-> live[i]]
   /\ deletedIds' = deletedIds \cup {c}
+  /\ messages' = {m \in messages : m.conv /= c}
   /\ UNCHANGED <<streaming, nextConv>>
 
 Finish(u, c) ==
@@ -61,9 +67,11 @@ Finish(u, c) ==
   /\ streaming' = streaming \ {[user |-> u, conv |-> c]}
   /\ \/ /\ c \in LiveIds
         /\ live[c] = u
+        /\ messages' = messages \cup {[conv |-> c, owner |-> u]}
         /\ UNCHANGED <<live, deletedIds, nextConv>>
-     \/ /\ c \notin LiveIds
-        /\ UNCHANGED <<live, deletedIds, nextConv>>
+     \/ /\ \/ c \notin LiveIds
+           \/ live[c] /= u
+        /\ UNCHANGED <<live, deletedIds, messages, nextConv>>
 
 Next ==
   \/ \E u \in Users : Create(u)
@@ -76,9 +84,8 @@ Spec == Init /\ [][Next]_vars
 \* A deleted ID is never live again.
 NoReuse == deletedIds \cap LiveIds = {}
 
-\* A finish after delete cannot revive the conversation.
+\* A saved reply belongs to a conversation that is still live.
 NoLateAttach ==
-  \A rec \in streaming :
-    rec.conv \in deletedIds => rec.conv \notin LiveIds
+  \A m \in messages : m.conv \in LiveIds
 
 =============================================================================

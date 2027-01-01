@@ -151,17 +151,110 @@ theorem finish_after_delete_noop {s : State} {st : Stream}
   unfold finishReply
   simp [hs, hgone]
 
-theorem finish_cannot_attach_to_new_id {s : State} (hinv : Inv s)
-    {st : Stream} (hst : st ∈ s.streams)
-    {cNew : Conversation}
-    (_hnew : cNew ∈ (createConversation s st.user).conversations)
-    (hfresh : cNew.id = (addUser s st.user).nextConvId) :
-    cNew.id ≠ st.conversation := by
-  have hsOk := hinv.streamOk st hst
-  obtain ⟨c, hc, hid, _, _⟩ := hsOk.2
-  intro heq
-  have hfresh' : c.id ≠ (addUser s st.user).nextConvId := create_id_fresh hinv st.user hc
-  exact hfresh' (hid.trans (heq.symm.trans hfresh))
+theorem delete_nextConvId (s : State) (user : UserId) (convId : ConvId) :
+    (deleteConversation s user convId).nextConvId = s.nextConvId := by
+  unfold deleteConversation
+  cases findLiveConv s convId with
+  | none => rfl
+  | some conv =>
+    by_cases ho : (conv.owner == user) = true
+    · simp [ho]
+    · simp [ho]
+
+theorem delete_streams (s : State) (user : UserId) (convId : ConvId) :
+    (deleteConversation s user convId).streams = s.streams := by
+  unfold deleteConversation
+  cases findLiveConv s convId with
+  | none => rfl
+  | some conv =>
+    by_cases ho : (conv.owner == user) = true
+    · simp [ho]
+    · simp [ho]
+
+theorem create_streams (s : State) (user : UserId) :
+    (createConversation s user).streams = s.streams := by
+  unfold createConversation addUser
+  split <;> rfl
+
+theorem findLive_none_of_not_live {s : State} {id : ConvId}
+    (h : findLiveConv s id = none) :
+    ∀ c, c ∈ s.conversations → c.id = id → c.deleted = true := by
+  intro c hc hid
+  have := (List.find?_eq_none.mp h) c hc
+  simp [hid] at this
+  exact this
+
+theorem addUser_findLive (s : State) (user : UserId) (id : ConvId) :
+    findLiveConv (addUser s user) id = findLiveConv s id := by
+  unfold addUser
+  split <;> rfl
+
+theorem create_keeps_missing_live {s : State} (hinv : Inv s) (user : UserId)
+    {id : ConvId} (hgone : findLiveConv s id = none)
+    (hknown : ∃ c, c ∈ s.conversations ∧ c.id = id) :
+    findLiveConv (createConversation s user) id = none := by
+  let s1 := addUser s user
+  have hgone1 : findLiveConv s1 id = none := by
+    rw [addUser_findLive]
+    exact hgone
+  obtain ⟨c0, hc0, hid0⟩ := hknown
+  have hc0s1 : c0 ∈ s1.conversations := by
+    simpa [s1, addUser_conversations] using hc0
+  have hinv1 : Inv s1 := inv_addUser user hinv
+  have hfresh : id ≠ s1.nextConvId := by
+    intro hid
+    have hlt : c0.id < s1.nextConvId :=
+      hinv1.convIdsLt c0.id (List.mem_map.mpr ⟨c0, hc0s1, rfl⟩)
+    rw [hid0] at hlt
+    exact Nat.lt_irrefl _ (hid ▸ hlt)
+  apply List.find?_eq_none.mpr
+  intro c hc
+  have hc' : c ∈
+      ({ id := s1.nextConvId, owner := user, createdAt := s1.nextTime,
+          deleted := false } : Conversation) :: s1.conversations := by
+    change c ∈ (createConversation s user).conversations at hc
+    simpa [createConversation, s1] using hc
+  cases hc' with
+  | head =>
+    intro hp
+    simp at hp
+    exact hfresh hp.symm
+  | tail _ hct =>
+    exact (List.find?_eq_none.mp hgone1) c hct
+
+/-- After delete, a later create still leaves `finishReply` with nothing
+    to attach to: the no-reuse allocator gives the new conversation a
+    fresh ID, so the old stream finds no live conversation. -/
+theorem late_finish_after_delete_and_create_writes_nothing
+    {s : State} (hinv : Inv s) (user other : UserId) (convId streamId : Nat)
+    {st : Stream}
+    (hs : findStream s streamId = some st)
+    (hconv : st.conversation = convId)
+    (hgone : findLiveConv (deleteConversation s user convId) convId = none)
+    (hknown : ∃ c, c ∈ (deleteConversation s user convId).conversations ∧
+      c.id = convId) :
+    (finishReply
+        (createConversation (deleteConversation s user convId) other)
+        streamId).messages =
+      (createConversation (deleteConversation s user convId) other).messages := by
+  let sDel := deleteConversation s user convId
+  let sNew := createConversation sDel other
+  have hinvDel : Inv sDel := inv_delete user convId hinv
+  have hsDel : findStream sDel streamId = some st := by
+    have : sDel.streams = s.streams := delete_streams s user convId
+    simpa [findStream, this] using hs
+  have hsNew : findStream sNew streamId = some st := by
+    have : sNew.streams = sDel.streams := create_streams sDel other
+    simpa [findStream, this] using hsDel
+  have hgoneNew : findLiveConv sNew convId = none :=
+    create_keeps_missing_live hinvDel other hgone hknown
+  have hgoneSt : findLiveConv sNew st.conversation = none := by
+    simpa [hconv] using hgoneNew
+  have hid : st.id = streamId := (findStream_mem hs).2
+  have hsNew' : findStream sNew st.id = some st := by
+    simpa [hid] using hsNew
+  have hfin := finish_after_delete_noop hsNew' hgoneSt
+  simpa [hid] using hfin
 
 theorem late_reply_does_not_write_new_conversation {s : State}
     {st : Stream} (hs : findStream s st.id = some st)
