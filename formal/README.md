@@ -22,6 +22,24 @@ including a delete while a reply is still streaming.
 `docs/security/invariants.md` is not on `develop`. The rules below are listed
 here only.
 
+### Distinct timestamps
+
+Every create in both Lean models assigns `createdAt := nextTime` and then
+increments `nextTime`. Reachable timestamps therefore never collide. That is
+an assumption of the model, not a fact about the app.
+
+The real app stores wall-clock `created_at`. A same-time collision was
+reproduced on PR #36: a deleted conversation ID came back with the same
+timestamp, and a late write matched. The reuse model records that hole in
+`Reuse.late_writes_succeed_when_reused_id_shares_timestamp`: when the reused
+ID also shares the captured timestamp, both the late send and the late
+`finishReply` succeed.
+
+The timestamp check is not the real fix. The real fix is never reusing IDs.
+PR #42 does that with SQLite `AUTOINCREMENT` and documents the rule in
+`docs/security/invariants.md`. That file is not on `develop` yet, so this
+README does not link it.
+
 ### No-reuse allocator (`GantryChat/Model.lean`)
 
 This variant never hands a deleted ID out again. That is stronger than
@@ -74,7 +92,9 @@ This variant hard-deletes a conversation and can hand the same ID out again.
 `deleted_id_can_be_handed_out_again` exhibits a deleted ID that becomes live
 for another owner.
 
-Isolation then depends on `(id, owner, createdAt)`:
+When the reused row gets a fresh timestamp, isolation depends on
+`(id, owner, createdAt)`. The same-owner examples show that the `createdAt`
+check, not the owner check, is what blocks the late write:
 
 | Theorem | Meaning |
 | --- | --- |
@@ -84,8 +104,11 @@ Isolation then depends on `(id, owner, createdAt)`:
 | `Reuse.finish_writes_nothing_when_owner_differs` | `finishReply` writes nothing when the live conversation has another owner. |
 | `Reuse.observe_owner` | A successful observe returns a conversation owned by the caller. |
 | `Reuse.observe_rejects_other_user` | Observe of another user's live conversation returns nothing. |
-| `Reuse.late_send_after_reuse_writes_nothing` | After reuse, a send that still carries the old `createdAt` writes nothing. |
-| `Reuse.late_finish_after_reuse_writes_nothing` | After reuse, a late `finishReply` from the previous generation writes nothing. |
+| `Reuse.late_send_after_reuse_writes_nothing` | After reuse by another owner, a send that still carries the old `createdAt` writes nothing. |
+| `Reuse.late_finish_after_reuse_writes_nothing` | After reuse by another owner, a late `finishReply` from the previous generation writes nothing. |
+| `Reuse.late_send_after_same_owner_reuse_writes_nothing` | The same owner recreates the ID with a newer timestamp; the late send still writes nothing. |
+| `Reuse.late_finish_after_same_owner_reuse_writes_nothing` | The same owner recreates the ID with a newer timestamp; the late finish still writes nothing. |
+| `Reuse.late_writes_succeed_when_reused_id_shares_timestamp` | If the reused ID also shares the captured timestamp, both late writes succeed. |
 
 ## How the model relates to the app
 
@@ -115,8 +138,9 @@ Simplifications:
 - Message owner is stored on the message. The `messages` table has no
   `user_id`; ownership is the parent conversation's `user_id`.
 - The no-reuse allocator never reuses an ID. SQLite can reuse a rowid after
-  delete. The reuse allocator can. The app defends that case by matching
-  `created_at`.
+  delete. The reuse allocator can. The ordinary Lean create path always
+  bumps the timestamp, so the `createdAt` check blocks a late write only
+  while timestamps stay distinct.
 - Streaming is two actions, `startReply` and `finishReply`. The HTTP handler
   saves the user message, streams tokens, then saves the assistant message.
 - Message text, titles, pins, personas, RAG, long-term memory, audit rows,
@@ -141,20 +165,29 @@ Install Lean `v4.37.1`, then from this folder:
 
 ```bash
 python3 ./check.py
+python3 -m unittest test_check.py
 ```
+
+`python3 ./check.py --help` prints usage and exits. `--dry-run` prints the
+planned checks and does not build or audit.
 
 `lean-toolchain` pins Lean `v4.37.1`. The Lake project does not depend on
 Mathlib. `lakefile.toml` turns warnings into errors, so a `sorry` fails the
 build. `check.py` also:
 
-- rejects `axiom` declarations, `set_option debug.*`, and `sorry` / `admit`
-  in the Lean sources
-- runs `#print axioms` (via `Lean.collectAxioms`) on every `GantryChat`
-  theorem and fails on any axiom other than `propext`, `Classical.choice`,
-  and `Quot.sound`
+- fails if any `.lean` file under `formal/` is not imported by `GantryChat`
+- rejects `set_option debug.*` after stripping comments and collapsing
+  whitespace, because those options are not stored in the compiled
+  environment or in the `.olean`
+- builds the project
+- audits every theorem, definition, abbreviation, instance, and opaque
+  declaration from every project module, regardless of namespace
+- rejects any axiom declared in a project module
+- fails if a collected axiom is anything other than `propext`,
+  `Classical.choice`, or `Quot.sound`
 - runs `lean4checker` or `leanchecker` on `GantryChat`
 
-CI runs the same check in the `formal` job.
+CI runs the gate tests and the same check in the `formal` job.
 
 ## Optional TLA+ sketch
 

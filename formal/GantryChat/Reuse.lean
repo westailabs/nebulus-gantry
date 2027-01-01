@@ -8,9 +8,12 @@ deleted rowid again. This variant hard-deletes conversations and their
 messages, keeps free ID lists, and lets create / append reuse a free ID.
 
 Rule 2 of the pilot ("a deleted ID is never handed out again") is false
-here. That is a finding, not a weakened theorem. Isolation and the
-late-write rules still hold because send and finishReply check
-`(id, owner, createdAt)`.
+here. That is a finding, not a weakened theorem. The ordinary create
+path always bumps `nextTime`, so reachable timestamps stay distinct.
+Under that assumption, a late write is blocked by the `createdAt`
+check. If a reused ID also shares the captured timestamp, both late
+writes succeed: the timestamp check is not a substitute for never
+reusing IDs.
 -/
 
 namespace GantryChat.Reuse
@@ -280,6 +283,50 @@ theorem late_send_after_reuse_writes_nothing :
     let s2 := deleteConversation s1 1 1
     let s3 := createConversation s2 2 (some 1)
     sendMessage s3 1 1 createdAt = s3 := by
+  decide
+
+/-- Same owner recreates the deleted ID. The owner check would allow the
+    write; the newer `createdAt` is what blocks the late finish. -/
+theorem late_finish_after_same_owner_reuse_writes_nothing :
+    let s1 := createConversation init 1 none
+    let captured :=
+      match findLiveConv s1 1 with
+      | some c => c.createdAt
+      | none => 0
+    let sStart := startReply s1 1 1
+    let s2 := deleteConversation sStart 1 1
+    let s3 := createConversation s2 1 (some 1)
+    (∃ c, findLiveConv s3 1 = some c ∧ c.owner = 1 ∧ c.createdAt ≠ captured) ∧
+      (finishReply s3 1).messages = s3.messages := by
+  decide
+
+theorem late_send_after_same_owner_reuse_writes_nothing :
+    let s1 := createConversation init 1 none
+    let captured :=
+      match findLiveConv s1 1 with
+      | some c => c.createdAt
+      | none => 0
+    let s2 := deleteConversation s1 1 1
+    let s3 := createConversation s2 1 (some 1)
+    (∃ c, findLiveConv s3 1 = some c ∧ c.owner = 1 ∧ c.createdAt ≠ captured) ∧
+      sendMessage s3 1 1 captured = s3 := by
+  decide
+
+/-- Collision case. The ordinary allocator never produces this state,
+    because every create bumps `nextTime`. If a reused ID is given the
+    same owner and the same `createdAt`, both late writes succeed. -/
+theorem late_writes_succeed_when_reused_id_shares_timestamp :
+    let s1 := createConversation init 1 none
+    let captured :=
+      match findLiveConv s1 1 with
+      | some c => c.createdAt
+      | none => 0
+    let sStart := startReply s1 1 1
+    let s2 := deleteConversation sStart 1 1
+    let s3 := createConversation { s2 with nextTime := captured } 1 (some 1)
+    (∃ c, findLiveConv s3 1 = some c ∧ c.owner = 1 ∧ c.createdAt = captured) ∧
+      sendMessage s3 1 1 captured ≠ s3 ∧
+      (finishReply s3 1).messages ≠ s3.messages := by
   decide
 
 end GantryChat.Reuse

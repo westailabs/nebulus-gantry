@@ -103,6 +103,9 @@ jobs:
           cp -a "$lean_root"/. "$HOME/.elan/toolchains/leanprover--lean4---v4.37.1/"
           "$HOME/.elan/bin/elan" default leanprover/lean4:v4.37.1
           echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+      - name: Test the formal proof gate
+        working-directory: formal
+        run: python3 -m unittest test_check.py
       - name: Build formal model and audit proofs
         working-directory: formal
         run: python3 ./check.py

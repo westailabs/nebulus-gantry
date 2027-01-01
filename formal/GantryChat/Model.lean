@@ -17,6 +17,9 @@ Simplifications (see also `formal/README.md`):
 * This file is the no-reuse allocator: IDs only increase. SQLite
   `INTEGER PRIMARY KEY` without `AUTOINCREMENT` can reuse a rowid after
   delete. The reuse allocator lives in `GantryChat/Reuse.lean`.
+* Every create assigns a fresh `createdAt` from `nextTime`. Reachable
+  timestamps therefore never collide. The app uses wall-clock
+  `created_at`, and a same-time collision was reproduced on PR #36.
 * Streaming is split into `startReply` and `finishReply`. The HTTP
   handler saves the user message, streams tokens, then saves the
   assistant message with the `created_at` captured at request start.

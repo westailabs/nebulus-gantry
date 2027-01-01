@@ -1,0 +1,3 @@
+# Formal proof gate and the CI workflow that runs it.
+formal/check.py @jlwestsr
+.github/workflows/ci.yml @jlwestsr
