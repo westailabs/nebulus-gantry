@@ -25,7 +25,11 @@ from backend.services.audit_service import (
     client_ip,
     event_to_dict,
 )
-from backend.services.chat_service import ChatService, ConversationUnavailable
+from backend.services.chat_service import (
+    ChatService,
+    ConversationUnavailable,
+    is_foreign_key_violation,
+)
 from backend.services.document_service import (
     RetrievalError,
     cited_citations,
@@ -518,6 +522,13 @@ def _send_view(chat: ChatService, conversation_id: int, user_id: int, created_at
     return view
 
 
+def _conversation_gone(exc: BaseException) -> bool:
+    """A missing or reused conversation, not an unrelated integrity failure."""
+    return isinstance(exc, (ConversationUnavailable, ObjectDeletedError)) or (
+        is_foreign_key_violation(exc)
+    )
+
+
 def _conversation_missing_event() -> str:
     return (
         "event: error\ndata: "
@@ -555,7 +566,10 @@ async def send_message(  # noqa: C901
             user_id=owner_id,
             created_at=conversation_created_at,
         )
-    except (ConversationUnavailable, IntegrityError, ObjectDeletedError):
+    except (ConversationUnavailable, IntegrityError, ObjectDeletedError) as exc:
+        if not _conversation_gone(exc):
+            db.rollback()
+            raise
         _missing_conversation()
     view = _send_view(chat, conversation_id, owner_id, conversation_created_at)
 
@@ -638,7 +652,10 @@ async def send_message(  # noqa: C901
                         user_id=owner_id,
                         created_at=conversation_created_at,
                     ).id
-                except (ConversationUnavailable, IntegrityError):
+                except (ConversationUnavailable, IntegrityError) as exc:
+                    if not _conversation_gone(exc):
+                        chat.db.rollback()
+                        raise
                     refusal_message_id = None
                     logger.warning(
                         "Refusal was not saved because the conversation was gone"
@@ -722,9 +739,9 @@ async def send_message(  # noqa: C901
 
     def _still_owned() -> bool:
         try:
-            return chat.get_send_view(
+            return chat.owned_conversation_exists(
                 conversation_id, owner_id, conversation_created_at
-            ) is not None
+            )
         except ObjectDeletedError:
             return False
 
@@ -803,7 +820,10 @@ async def send_message(  # noqa: C901
                     user_id=owner_id,
                     created_at=conversation_created_at,
                 )
-            except (ConversationUnavailable, IntegrityError, ObjectDeletedError):
+            except (ConversationUnavailable, IntegrityError, ObjectDeletedError) as exc:
+                if not _conversation_gone(exc):
+                    chat.db.rollback()
+                    raise
                 assistant_msg = None
                 logger.warning(
                     "Assistant reply was not saved because the conversation was gone"
@@ -829,7 +849,13 @@ async def send_message(  # noqa: C901
         except (GeneratorExit, asyncio.CancelledError):
             outcome = "client_aborted"
             raise
-        except (ObjectDeletedError, ConversationUnavailable, IntegrityError):
+        except IntegrityError as exc:
+            chat.db.rollback()
+            if not is_foreign_key_violation(exc):
+                raise
+            yield _conversation_missing_event()
+            return
+        except (ObjectDeletedError, ConversationUnavailable):
             yield _conversation_missing_event()
             return
         except Exception as e:

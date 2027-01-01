@@ -1,3 +1,4 @@
+import { StrictMode } from 'react';
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { MemoryRouter, Route, Routes, useNavigate } from 'react-router-dom';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
@@ -303,6 +304,23 @@ describe('Chat attachments', () => {
       document_scope: null,
       updated_at: '2026-01-01T00:00:00Z',
     }));
+  });
+
+  it('keeps a failed-attempt error under StrictMode until the welcome screen is left', async () => {
+    vi.mocked(documentApi.uploadDocument).mockRejectedValue(new Error('upload failed'));
+    render(
+      <StrictMode>
+        <Chat />
+      </StrictMode>,
+    );
+    fireEvent.change(document.querySelector('input[type="file"]') as HTMLInputElement, {
+      target: { files: [fileOfSize('notes.txt', 12)] },
+    });
+    expect(await screen.findByRole('alert')).toHaveTextContent('upload failed');
+    useChatStore.getState().selectConversation(7);
+    await waitFor(() => expect(screen.queryByRole('alert')).not.toBeInTheDocument());
+    useChatStore.getState().selectConversation(null);
+    await waitFor(() => expect(screen.queryByRole('alert')).not.toBeInTheDocument());
   });
 
   it('clears a welcome-screen attach error after leaving and returning', async () => {

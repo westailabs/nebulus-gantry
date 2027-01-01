@@ -48,7 +48,8 @@ export type ChatStreamEvent =
   | { type: 'content'; content: string }
   | { type: 'sources'; sources: Citation[] }
   | { type: 'replace'; content: string }
-  | { type: 'done'; meta: MessageMeta };
+  | { type: 'done'; meta: MessageMeta }
+  | { type: 'error'; detail: string };
 
 function auditQuery(filters: AuditFilters = {}): string {
   const params = new URLSearchParams();
@@ -237,6 +238,17 @@ export const chatApi = {
               } catch {
                 // Ignore malformed replace payload
               }
+            } else if (eventName === 'error') {
+              let detail = 'The reply stopped because the conversation is no longer available.';
+              try {
+                const payload = JSON.parse(eventData) as { detail?: string };
+                if (typeof payload.detail === 'string' && payload.detail.trim() !== '') {
+                  detail = payload.detail;
+                }
+              } catch {
+                // Keep the fallback so a bad payload still surfaces an error.
+              }
+              yield { type: 'error', detail };
             }
             continue;
           }

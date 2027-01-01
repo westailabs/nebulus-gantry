@@ -493,9 +493,37 @@ class TestSendMessage:
         assert response.status_code == 200
         assert "FOREIGN-SECRET" not in response.text
         assert "should-not-leave-the-server" not in response.text
+        assert "event: error" in response.text
         db.expire_all()
         contents = [row.content for row in db.query(Message).all()]
         assert contents == ["FOREIGN-SECRET"]
+
+    def test_non_foreign_key_integrity_error_is_not_a_missing_conversation(
+        self, client, test_user
+    ):
+        """A unique violation during save must not be reported as 404."""
+        from sqlalchemy.exc import IntegrityError
+
+        _user, token = test_user
+        conv_id = _create_conversation(client, token)
+
+        def boom(*args, **kwargs):
+            raise IntegrityError("INSERT", {}, _UniqueError())
+
+        with patch("backend.routers.chat.ChatService.add_message", boom):
+            with pytest.raises(IntegrityError):
+                client.post(
+                    f"/api/chat/conversations/{conv_id}/messages",
+                    json={"content": "Hi there"},
+                    cookies={"session_token": token},
+                )
+
+
+class _UniqueError(Exception):
+    pgcode = "23505"
+
+    def __str__(self):
+        return "duplicate key value violates unique constraint"
 
 
 def _create_conversation(client, token) -> int:

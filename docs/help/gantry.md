@@ -90,7 +90,9 @@ the next answer can use it. If that first attachment is started from the
 welcome screen and fails, only the empty thread created for the attempt is
 removed, and only when that thread is still untouched. The saved file is not
 deleted. That upload error stays for the failed attempt, then clears when you
-leave and return to the welcome screen or start a new thread.
+open another thread, return to the welcome screen, or start a new thread.
+If a reply stops because that thread is gone, the chat shows an error instead
+of leaving a partial answer.
 
 Assistant replies show an image's description instead of loading the image.
 Spreadsheet cells keep a stored result when one exists, including 0, false,

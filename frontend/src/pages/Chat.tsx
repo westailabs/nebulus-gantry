@@ -58,8 +58,9 @@ export function Chat() {
   const [attachedNames, setAttachedNames] = useState<string[]>([]);
   const pendingMessageRef = useRef<{ content: string; model?: string } | null>(null);
   const previousConversationIdRef = useRef<number | null>(currentConversationId);
-  const keepAttachErrorRef = useRef(false);
-  const preserveWelcomeAttachErrorRef = useRef(false);
+  // Set only for the welcome return that belongs to a failed first attach.
+  // Not consumed on that return, so a second effect run cannot clear the error.
+  const preserveWelcomeErrorRef = useRef(false);
   const newChatNonce = useChatStore((state) => state.newChatNonce);
   const seenNewChatNonceRef = useRef<number | null>(null);
 
@@ -74,8 +75,7 @@ export function Chat() {
       if (!event.persisted) {
         return;
       }
-      keepAttachErrorRef.current = false;
-      preserveWelcomeAttachErrorRef.current = false;
+      preserveWelcomeErrorRef.current = false;
       setAttachError(null);
     };
     window.addEventListener('pageshow', onPageShow);
@@ -93,8 +93,7 @@ export function Chat() {
       return;
     }
     seenNewChatNonceRef.current = newChatNonce;
-    keepAttachErrorRef.current = false;
-    preserveWelcomeAttachErrorRef.current = false;
+    preserveWelcomeErrorRef.current = false;
     setAttachError(null);
   }, [newChatNonce]);
 
@@ -102,28 +101,14 @@ export function Chat() {
   useEffect(() => {
     const previousId = previousConversationIdRef.current;
     previousConversationIdRef.current = currentConversationId;
-    // Keep chips when a welcome-screen attach creates the first conversation.
-    // Keep the upload error only for the cleanup that returns to the welcome screen.
-    // Any later return to the welcome screen clears a stale attach error.
     if (previousId !== currentConversationId) {
       setAttachedNames([]);
-      // Leaving the welcome screen always drops a leftover upload error.
-      // Returning to it keeps the error only for the attempt that just failed.
-      if (currentConversationId != null || !keepAttachErrorRef.current) {
-        setAttachError(null);
-        keepAttachErrorRef.current = false;
-        preserveWelcomeAttachErrorRef.current = false;
-      }
     }
 
     if (!currentConversationId) {
       setMessages([]);
       setCurrentConversation(null);
       setAttachedNames([]);
-      if (!keepAttachErrorRef.current) {
-        setAttachError(null);
-      }
-      keepAttachErrorRef.current = false;
       return;
     }
 
@@ -144,6 +129,21 @@ export function Chat() {
     };
 
     fetchMessages();
+  }, [currentConversationId]);
+
+  // Clear a leftover upload error when the welcome screen is left or shown
+  // again. The failed attempt sets the preserve flag before that return, and
+  // this effect does not clear the flag, so the clear does not depend on a
+  // second effect run.
+  useEffect(() => {
+    if (currentConversationId != null) {
+      preserveWelcomeErrorRef.current = false;
+      setAttachError(null);
+      return;
+    }
+    if (!preserveWelcomeErrorRef.current) {
+      setAttachError(null);
+    }
   }, [currentConversationId]);
 
   // Handle document scope change
@@ -269,6 +269,8 @@ export function Chat() {
             } else if (event.type === 'done') {
               streamMeta = event.meta;
               if (event.meta.sources) streamSources = event.meta.sources;
+            } else if (event.type === 'error') {
+              throw new Error(event.detail);
             }
           }
         }
@@ -407,16 +409,14 @@ export function Chat() {
         return;
       }
       if (createdForAttempt && createdSnapshot != null && !attachedAny) {
-        keepAttachErrorRef.current = true;
-        preserveWelcomeAttachErrorRef.current = true;
+        preserveWelcomeErrorRef.current = true;
         try {
           await removeUntouchedEmptyConversation(createdSnapshot);
         } catch {
           // Keep the original upload error if cleanup fails.
         }
         if (useChatStore.getState().currentConversationId === createdSnapshot.id) {
-          keepAttachErrorRef.current = false;
-          preserveWelcomeAttachErrorRef.current = false;
+          preserveWelcomeErrorRef.current = false;
         }
       }
       const detail = failures.join('\n');
@@ -425,21 +425,6 @@ export function Chat() {
     },
     [currentConversationId, createConversation]
   );
-
-  const acknowledgeWelcome = useCallback(() => {
-    if (preserveWelcomeAttachErrorRef.current) {
-      preserveWelcomeAttachErrorRef.current = false;
-      return;
-    }
-    setAttachError(null);
-  }, []);
-
-  const clearWelcomeError = useCallback(() => {
-    if (preserveWelcomeAttachErrorRef.current || keepAttachErrorRef.current) {
-      return;
-    }
-    setAttachError(null);
-  }, []);
 
   // Handle sending from the welcome screen — create conversation first, then send
   const handleWelcomeSend = useCallback(
@@ -547,8 +532,6 @@ export function Chat() {
             attachError={attachError}
             attachedNames={attachedNames}
             isSending={isSending}
-            onShow={acknowledgeWelcome}
-            onHide={clearWelcomeError}
           />
         )}
       </div>
@@ -576,8 +559,6 @@ export function WelcomeScreen({
   attachError = null,
   attachedNames = [],
   isSending,
-  onShow,
-  onHide,
 }: {
   onSend: (content: string, model?: string) => void;
   onAttach?: (files: File[]) => Promise<void> | void;
@@ -585,13 +566,7 @@ export function WelcomeScreen({
   attachError?: string | null;
   attachedNames?: string[];
   isSending: boolean;
-  onShow?: () => void;
-  onHide?: () => void;
 }) {
-  useEffect(() => {
-    onShow?.();
-    return () => onHide?.();
-  }, [onShow, onHide]);
   const user = useAuthStore((state) => state.user);
   const firstName = user?.display_name?.split(' ')[0] || 'there';
   const demoMode = useConfigStore((state) => state.demoMode);

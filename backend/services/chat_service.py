@@ -117,6 +117,20 @@ class ChatService:
         )
         return SendView(row.document_scope, row.persona_id, messages)
 
+    def owned_conversation_exists(
+        self,
+        conversation_id: int,
+        user_id: int,
+        created_at: datetime,
+    ) -> bool:
+        """True when that id, owner, and created_at still match. Does not load history."""
+        row = self.db.execute(
+            select(Conversation.id)
+            .where(*_owned_filters(conversation_id, user_id, created_at))
+            .limit(1)
+        ).first()
+        return row is not None
+
     def delete_conversation(self, conversation_id: int, user_id: int) -> bool:
         conversation = self.get_conversation(conversation_id, user_id)
         if not conversation:
@@ -213,9 +227,11 @@ class ChatService:
                 conversation_id, user_id, created_at, role, content
             )
             self.db.commit()
-        except IntegrityError:
+        except IntegrityError as exc:
             self.db.rollback()
-            raise ConversationUnavailable() from None
+            if is_foreign_key_violation(exc):
+                raise ConversationUnavailable() from None
+            raise
         self.db.refresh(message)
         return message
 
@@ -228,18 +244,28 @@ class ChatService:
         created_at: datetime,
         message_created_at: datetime,
     ) -> int:
-        """Insert without RETURNING so MySQL can run the same statement."""
-        result = self.db.execute(
-            insert(Message).from_select(
-                ["conversation_id", "role", "content", "created_at"],
-                select(
-                    literal(conversation_id),
-                    literal(role),
-                    literal(content),
-                    literal(message_created_at),
-                ).where(_owned_conversation(conversation_id, user_id, created_at)),
-            )
+        """Insert and return the new id.
+
+        PostgreSQL does not populate lastrowid for INSERT ... SELECT, so that
+        dialect uses RETURNING. SQLite and MySQL use lastrowid.
+        """
+        statement = insert(Message).from_select(
+            ["conversation_id", "role", "content", "created_at"],
+            select(
+                literal(conversation_id),
+                literal(role),
+                literal(content),
+                literal(message_created_at),
+            ).where(_owned_conversation(conversation_id, user_id, created_at)),
         )
+        if _dialect_name(self.db) == "postgresql":
+            result = self.db.execute(statement.returning(Message.id))
+            row = result.first()
+            if row is None or row[0] is None:
+                self.db.rollback()
+                raise ConversationUnavailable()
+            return int(row[0])
+        result = self.db.execute(statement)
         if result.rowcount == 0:
             self.db.rollback()
             raise ConversationUnavailable()
@@ -321,6 +347,25 @@ class ChatService:
             self.db.commit()
             self.db.refresh(conv)
         return conv
+
+
+def is_foreign_key_violation(exc: BaseException) -> bool:
+    """True for a foreign-key IntegrityError, not a unique or check failure."""
+    if not isinstance(exc, IntegrityError):
+        return False
+    orig = getattr(exc, "orig", None)
+    sqlstate = getattr(orig, "pgcode", None) or getattr(orig, "sqlstate", None)
+    if sqlstate == "23503":
+        return True
+    args = getattr(orig, "args", None)
+    if args and args[0] in (1451, 1452):
+        return True
+    text = str(orig or exc).lower()
+    return "foreign key" in text
+
+
+def _dialect_name(db) -> str:
+    return db.get_bind().dialect.name
 
 
 def _inserted_id(result) -> int | None:

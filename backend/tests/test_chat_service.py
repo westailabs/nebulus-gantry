@@ -482,11 +482,25 @@ class TestDeleteConversationIfEmpty:
         )
 
 
+class _ForeignKeyError(Exception):
+    pgcode = "23503"
+
+    def __str__(self):
+        return "insert or update violates foreign key constraint"
+
+
+class _UniqueError(Exception):
+    pgcode = "23505"
+
+    def __str__(self):
+        return "duplicate key value violates unique constraint"
+
+
 class TestAddMessage:
     """Test ChatService.add_message."""
 
     def test_integrity_error_is_unavailable_not_a_stored_row(self, db, monkeypatch):
-        """A PostgreSQL FK race must not 500 or leave an orphaned message."""
+        """A foreign-key race must not 500 or leave an orphaned message."""
         from sqlalchemy.exc import IntegrityError
 
         user = _make_user(db)
@@ -494,13 +508,77 @@ class TestAddMessage:
         conv = chat.create_conversation(user.id)
 
         def boom(*args, **kwargs):
-            raise IntegrityError("INSERT", {}, Exception("fk"))
+            raise IntegrityError("INSERT", {}, _ForeignKeyError())
 
         monkeypatch.setattr(chat.db, "execute", boom)
         with pytest.raises(ConversationUnavailable):
             _save(chat, conv, "user", "should not stick")
         monkeypatch.undo()
         assert db.query(Message).filter(Message.content == "should not stick").count() == 0
+
+    def test_non_foreign_key_integrity_error_is_reraised(self, db, monkeypatch):
+        """A unique or check failure must not look like a missing conversation."""
+        from sqlalchemy.exc import IntegrityError
+
+        user = _make_user(db)
+        chat = ChatService(db)
+        conv = chat.create_conversation(user.id)
+
+        def boom(*args, **kwargs):
+            raise IntegrityError("INSERT", {}, _UniqueError())
+
+        monkeypatch.setattr(chat.db, "execute", boom)
+        with pytest.raises(IntegrityError):
+            _save(chat, conv, "user", "should not stick")
+
+    def test_postgresql_insert_returns_id_from_returning(self):
+        """INSERT ... SELECT on PostgreSQL must read RETURNING, not lastrowid."""
+        from datetime import datetime, timezone
+
+        from sqlalchemy.dialects import postgresql
+
+        executed = []
+
+        class _Bind:
+            class dialect:
+                name = "postgresql"
+
+        class _Result:
+            def first(self):
+                return (91,)
+
+        class _DB:
+            def get_bind(self):
+                return _Bind()
+
+            def execute(self, statement):
+                executed.append(statement)
+                compiled = str(statement.compile(dialect=postgresql.dialect()))
+                assert "RETURNING" in compiled.upper()
+                return _Result()
+
+            def rollback(self):
+                raise AssertionError("a returned id must not roll back")
+
+        created_at = datetime.now(timezone.utc).replace(tzinfo=None)
+        new_id = ChatService(_DB())._insert_message_row(
+            1, "user", "hello", 2, created_at, created_at
+        )
+        assert new_id == 91
+        assert executed
+
+    def test_owned_conversation_exists_does_not_load_history(self, db, monkeypatch):
+        user = _make_user(db)
+        chat = ChatService(db)
+        conv = chat.create_conversation(user.id)
+        _save(chat, conv, "user", "kept")
+
+        def fail_reload(*args, **kwargs):
+            raise AssertionError("existence check must not reload history")
+
+        monkeypatch.setattr(chat, "get_send_view", fail_reload)
+        assert chat.owned_conversation_exists(conv.id, user.id, conv.created_at) is True
+        assert chat.owned_conversation_exists(conv.id, user.id + 1, conv.created_at) is False
 
     def test_adds_message(self, db):
         """Creates message with correct content, role, and conversation_id."""
