@@ -629,3 +629,10 @@ Not scheduled. Intent-driven task intake, plan decomposition, multi-agent execut
 - **Size**: keep the About block at 400 tokens or fewer (`len // 4`, same estimate as chat usage fallback).
 - **Leak scan**: the help doc and About block must not contain ports, loopback/LAN addresses, home paths, or the words SECRET / password / token. Describe Settings without those labels.
 - **Image**: the backend image builds from the repo root so `docs/help` is copied to `/app/docs/help`.
+
+## 20. Formal proof gate
+
+- **Package modules, not name prefixes**: Lake can build a second library or an extra `roots` entry whose module name is outside `GantryChat`. `formal/check.py` must enumerate `.lake/build/lib/lean/**/*.olean` and audit plus `leanchecker` every one of those modules.
+- **Lakefile allowlist**: parse `formal/lakefile.toml` with `tomllib`. A raw-text scan misses TOML escapes such as `debug\\u002eskipKernelTC`. Reject `lakefile.lean`, extra libs, `srcDir`, `roots`, and any other key that is not on the approved allowlist.
+- **Comment stripping**: replace each Lean comment with a space. Deleting `/-x-/` turns `set_option/-x-/debug.skipKernelTC` into one token and the debug scan misses an option Lean still applies.
+- **Negative tests**: assert the rejection reason. A nonzero exit also matches a syntax error, and a debug-option plant can hide a disabled `leanchecker`.

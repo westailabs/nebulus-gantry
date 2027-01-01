@@ -1,0 +1,7 @@
+name = "gantry_chat"
+version = "0.1.0"
+defaultTargets = ["GantryChat"]
+
+[[lean_lib]]
+name = "GantryChat"
+leanOptions = { warningAsError = true }
