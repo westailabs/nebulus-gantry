@@ -25,6 +25,15 @@ vi.mock('../../services/api', () => ({
 }));
 
 describe('MessageInput attachments', () => {
+  it('tells users attached files stay in the Knowledge Vault', () => {
+    render(<MessageInput onSend={vi.fn()} onAttach={vi.fn()} />);
+    expect(
+      screen.getByText(
+        'Attached files are saved to the Knowledge Vault and remain there if this conversation is deleted.',
+      ),
+    ).toBeInTheDocument();
+  });
+
   it('shows an attach button that opens the file picker', async () => {
     const user = userEvent.setup();
     render(<MessageInput onSend={vi.fn()} onAttach={vi.fn()} />);
@@ -42,7 +51,7 @@ describe('MessageInput attachments', () => {
     const input = document.querySelector('input[type="file"]') as HTMLInputElement;
     const file = new File(['hello'], 'notes.txt', { type: 'text/plain' });
     fireEvent.change(input, { target: { files: [file] } });
-    await waitFor(() => expect(onAttach).toHaveBeenCalledWith(file));
+    await waitFor(() => expect(onAttach).toHaveBeenCalledWith([file]));
   });
 
   it('mentions vision only while reading an image or PDF', async () => {
@@ -80,7 +89,7 @@ describe('MessageInput attachments', () => {
     const file = new File(['drop'], 'scan.pdf', { type: 'application/pdf' });
     const dropTarget = screen.getByRole('textbox').parentElement as HTMLElement;
     fireEvent.drop(dropTarget, { dataTransfer: { files: [file] } });
-    await waitFor(() => expect(onAttach).toHaveBeenCalledWith(file));
+    await waitFor(() => expect(onAttach).toHaveBeenCalledWith([file]));
   });
 
   it('pastes an image file through onAttach', async () => {
@@ -94,6 +103,6 @@ describe('MessageInput attachments', () => {
         items: [{ kind: 'file', type: 'image/png', getAsFile: () => file }],
       },
     });
-    await waitFor(() => expect(onAttach).toHaveBeenCalledWith(file));
+    await waitFor(() => expect(onAttach).toHaveBeenCalledWith([file]));
   });
 });

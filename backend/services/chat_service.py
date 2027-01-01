@@ -1,7 +1,30 @@
+from datetime import datetime, timezone
+
+from sqlalchemy import exists, insert, literal, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session as DBSession
 
 from backend.models.conversation import Conversation
 from backend.models.message import Message
+from backend.schemas.utc_datetime import serialize_utc_datetime
+
+
+class ConversationUnavailable(Exception):
+    """The conversation is missing, not owned, or no longer the one this save targeted."""
+
+
+class SendView:
+    """Plain send-path fields. Not an ORM instance, so it cannot refresh by id."""
+
+    def __init__(
+        self,
+        document_scope: str | None,
+        persona_id: int | None,
+        messages: list[Message],
+    ):
+        self.document_scope = document_scope
+        self.persona_id = persona_id
+        self.messages = messages
 
 
 class ChatService:
@@ -37,6 +60,77 @@ class ChatService:
             .first()
         )
 
+    def get_owned_conversation(
+        self,
+        conversation_id: int,
+        user_id: int,
+        created_at: datetime,
+    ) -> Conversation | None:
+        """Return the conversation only when id, owner, and created_at all match."""
+        return (
+            self.db.query(Conversation)
+            .filter(
+                Conversation.id == conversation_id,
+                Conversation.user_id == user_id,
+                Conversation.created_at == created_at,
+            )
+            .first()
+        )
+
+    def get_owned_messages(
+        self,
+        conversation_id: int,
+        user_id: int,
+        created_at: datetime,
+    ) -> list[Message] | None:
+        """History for that exact conversation, or None if it is gone or reused."""
+        view = self.get_send_view(conversation_id, user_id, created_at)
+        if view is None:
+            return None
+        return view.messages
+
+    def get_send_view(
+        self,
+        conversation_id: int,
+        user_id: int,
+        created_at: datetime,
+    ) -> SendView | None:
+        """Scope, persona, and history for that exact conversation.
+
+        Both statements filter id, owner, and created_at. They do not refresh a
+        cached conversation by primary key, so a reused id cannot leak another
+        user's row.
+        """
+        owned = _owned_filters(conversation_id, user_id, created_at)
+        row = self.db.execute(
+            select(Conversation.document_scope, Conversation.persona_id).where(*owned)
+        ).one_or_none()
+        if row is None:
+            return None
+        messages = list(
+            self.db.scalars(
+                select(Message)
+                .join(Conversation, Message.conversation_id == Conversation.id)
+                .where(*owned)
+                .order_by(Message.created_at.asc())
+            ).all()
+        )
+        return SendView(row.document_scope, row.persona_id, messages)
+
+    def owned_conversation_exists(
+        self,
+        conversation_id: int,
+        user_id: int,
+        created_at: datetime,
+    ) -> bool:
+        """True when that id, owner, and created_at still match. Does not load history."""
+        row = self.db.execute(
+            select(Conversation.id)
+            .where(*_owned_filters(conversation_id, user_id, created_at))
+            .limit(1)
+        ).first()
+        return row is not None
+
     def delete_conversation(self, conversation_id: int, user_id: int) -> bool:
         conversation = self.get_conversation(conversation_id, user_id)
         if not conversation:
@@ -44,6 +138,51 @@ class ChatService:
         self.db.delete(conversation)
         self.db.commit()
         return True
+
+    def delete_conversation_if_empty(
+        self,
+        conversation_id: int,
+        user_id: int,
+        *,
+        title: str,
+        pinned: bool,
+        persona_id: int | None,
+        document_scope: str | None,
+        updated_at: datetime,
+    ) -> bool:
+        """Delete one owned conversation only if it is still empty and untouched.
+
+        The emptiness check and delete run in the same transaction. A conversation
+        is untouched when its title, pin, persona, document scope, and updated_at
+        still match the snapshot from the attempt that created it.
+        """
+        conversation = self.get_conversation(conversation_id, user_id)
+        if conversation is None or not _snapshot_matches(
+            conversation,
+            title=title,
+            pinned=pinned,
+            persona_id=persona_id,
+            document_scope=document_scope,
+            updated_at=updated_at,
+        ):
+            return False
+        has_messages = exists().where(Message.conversation_id == conversation_id)
+        deleted = (
+            self.db.query(Conversation)
+            .filter(
+                Conversation.id == conversation_id,
+                Conversation.user_id == user_id,
+                Conversation.updated_at == conversation.updated_at,
+                Conversation.title == title,
+                Conversation.pinned == pinned,
+                Conversation.persona_id == persona_id,
+                Conversation.document_scope == document_scope,
+                ~has_messages,
+            )
+            .delete(synchronize_session=False)
+        )
+        self.db.commit()
+        return deleted == 1
 
     def update_title(self, conversation_id: int, title: str) -> None:
         conversation = self.db.query(Conversation).filter(
@@ -53,26 +192,144 @@ class ChatService:
             conversation.title = title
             self.db.commit()
 
-    def add_message(self, conversation_id: int, role: str, content: str) -> Message:
-        message = Message(conversation_id=conversation_id, role=role, content=content)
-        self.db.add(message)
+    def add_message(
+        self,
+        conversation_id: int,
+        role: str,
+        content: str,
+        *,
+        user_id: int,
+        created_at: datetime,
+    ) -> Message:
+        """Insert a message only if that owned conversation still exists.
 
-        # Update conversation's updated_at and auto-title on first user message
-        conversation = self.db.query(Conversation).filter(Conversation.id == conversation_id).first()
-        if conversation:
-            from datetime import datetime, timezone
-            # Use naive UTC datetime for SQLite compatibility
-            conversation.updated_at = datetime.now(timezone.utc).replace(tzinfo=None)
-
-            if role == "user" and conversation.title == "New Thread":
-                title = content.strip()[:60]
-                if len(content.strip()) > 60:
-                    title = title.rsplit(" ", 1)[0] + "..."
-                conversation.title = title
-
-        self.db.commit()
+        Ownership and created_at are checked in the INSERT itself, at save
+        time. A conversation deleted and recreated with the same id does not
+        receive the message.
+        """
+        message_created_at = datetime.now(timezone.utc).replace(tzinfo=None)
+        try:
+            new_id = self._insert_message_row(
+                conversation_id,
+                role,
+                content,
+                user_id,
+                created_at,
+                message_created_at,
+            )
+            message = self._message_for_owner(
+                new_id, conversation_id, user_id, created_at
+            )
+            if message is None:
+                self.db.rollback()
+                raise ConversationUnavailable()
+            self._touch_owned_conversation(
+                conversation_id, user_id, created_at, role, content
+            )
+            self.db.commit()
+        except IntegrityError as exc:
+            self.db.rollback()
+            if is_foreign_key_violation(exc):
+                raise ConversationUnavailable() from None
+            raise
         self.db.refresh(message)
         return message
+
+    def _insert_message_row(
+        self,
+        conversation_id: int,
+        role: str,
+        content: str,
+        user_id: int,
+        created_at: datetime,
+        message_created_at: datetime,
+    ) -> int:
+        """Insert and return the new id.
+
+        PostgreSQL does not populate lastrowid for INSERT ... SELECT, so that
+        dialect uses RETURNING. SQLite and MySQL use lastrowid.
+        """
+        statement = insert(Message).from_select(
+            ["conversation_id", "role", "content", "created_at"],
+            select(
+                literal(conversation_id),
+                literal(role),
+                literal(content),
+                literal(message_created_at),
+            ).where(_owned_conversation(conversation_id, user_id, created_at)),
+        )
+        if _dialect_name(self.db) == "postgresql":
+            result = self.db.execute(statement.returning(Message.id))
+            row = result.first()
+            if row is None or row[0] is None:
+                self.db.rollback()
+                raise ConversationUnavailable()
+            return int(row[0])
+        result = self.db.execute(statement)
+        if result.rowcount == 0:
+            self.db.rollback()
+            raise ConversationUnavailable()
+        new_id = _inserted_id(result)
+        if new_id is None:
+            self.db.rollback()
+            raise ConversationUnavailable()
+        return new_id
+
+    def _message_for_owner(
+        self,
+        message_id: int,
+        conversation_id: int,
+        user_id: int,
+        created_at: datetime,
+    ) -> Message | None:
+        return (
+            self.db.query(Message)
+            .join(Conversation, Message.conversation_id == Conversation.id)
+            .filter(
+                Message.id == message_id,
+                Conversation.id == conversation_id,
+                Conversation.user_id == user_id,
+                Conversation.created_at == created_at,
+            )
+            .one_or_none()
+        )
+
+    def _touch_owned_conversation(
+        self,
+        conversation_id: int,
+        user_id: int,
+        created_at: datetime,
+        role: str,
+        content: str,
+    ) -> None:
+        conversation = self.get_owned_conversation(conversation_id, user_id, created_at)
+        if conversation is None:
+            self.db.rollback()
+            raise ConversationUnavailable()
+        conversation.updated_at = datetime.now(timezone.utc).replace(tzinfo=None)
+        if role == "user" and conversation.title == "New Thread":
+            conversation.title = _auto_title(content)
+
+    def set_message_sources(
+        self,
+        message_id: int,
+        conversation_id: int,
+        user_id: int,
+        created_at: datetime,
+        sources: str,
+    ) -> bool:
+        """Store citations only on a message row that was written for this conversation."""
+        updated = (
+            self.db.query(Message)
+            .filter(
+                Message.id == message_id,
+                Message.conversation_id == conversation_id,
+                _owned_conversation(conversation_id, user_id, created_at),
+            )
+            .update({Message.sources: sources}, synchronize_session=False)
+        )
+        self.db.commit()
+        return updated == 1
 
     def get_messages(self, conversation_id: int) -> list[Message]:
         return (
@@ -90,3 +347,71 @@ class ChatService:
             self.db.commit()
             self.db.refresh(conv)
         return conv
+
+
+def is_foreign_key_violation(exc: BaseException) -> bool:
+    """True for a foreign-key IntegrityError, not a unique or check failure."""
+    if not isinstance(exc, IntegrityError):
+        return False
+    orig = getattr(exc, "orig", None)
+    sqlstate = getattr(orig, "pgcode", None) or getattr(orig, "sqlstate", None)
+    if sqlstate == "23503":
+        return True
+    args = getattr(orig, "args", None)
+    if args and args[0] in (1451, 1452):
+        return True
+    text = str(orig or exc).lower()
+    return "foreign key" in text
+
+
+def _dialect_name(db) -> str:
+    return db.get_bind().dialect.name
+
+
+def _inserted_id(result) -> int | None:
+    lastrowid = getattr(result, "lastrowid", None)
+    if isinstance(lastrowid, int) and lastrowid > 0:
+        return lastrowid
+    primary_key = getattr(result, "inserted_primary_key", None)
+    if primary_key and primary_key[0] is not None:
+        return int(primary_key[0])
+    return None
+
+
+def _owned_filters(conversation_id: int, user_id: int, created_at: datetime):
+    return (
+        Conversation.id == conversation_id,
+        Conversation.user_id == user_id,
+        Conversation.created_at == created_at,
+    )
+
+
+def _owned_conversation(conversation_id: int, user_id: int, created_at: datetime):
+    return exists().where(*_owned_filters(conversation_id, user_id, created_at))
+
+
+def _auto_title(content: str) -> str:
+    stripped = content.strip()
+    title = stripped[:60]
+    if len(stripped) > 60:
+        title = title.rsplit(" ", 1)[0] + "..."
+    return title
+
+
+def _snapshot_matches(
+    conversation: Conversation,
+    *,
+    title: str,
+    pinned: bool,
+    persona_id: int | None,
+    document_scope: str | None,
+    updated_at: datetime,
+) -> bool:
+    return (
+        conversation.title == title
+        and bool(conversation.pinned) == pinned
+        and conversation.persona_id == persona_id
+        and conversation.document_scope == document_scope
+        and serialize_utc_datetime(conversation.updated_at)
+        == serialize_utc_datetime(updated_at)
+    )

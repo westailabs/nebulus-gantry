@@ -256,27 +256,210 @@ def _table_as_text(table) -> str:
 def _extract_xlsx(content: bytes) -> str:
     inspect_office_zip(content)
     _harden_xlsx_xml()
+    check_upload_deadline()
     from openpyxl import load_workbook
 
-    workbook = load_workbook(io.BytesIO(content), data_only=True, read_only=True)
+    # data_only keeps stored results, including 0, False, and blank text.
+    # The formula workbook is opened only when a worksheet contains a formula,
+    # and formulas are never evaluated.
+    cached_book = load_workbook(
+        io.BytesIO(content),
+        data_only=True,
+        read_only=True,
+        keep_links=False,
+    )
+    formula_book = None
+    try:
+        if _xlsx_has_formula(content):
+            check_upload_deadline()
+            formula_book = load_workbook(
+                io.BytesIO(content),
+                data_only=False,
+                read_only=True,
+                keep_links=False,
+            )
+        return _xlsx_text(cached_book, formula_book)
+    finally:
+        _close_workbook(formula_book)
+        _close_workbook(cached_book)
+
+
+def _xlsx_has_formula(content: bytes) -> bool:
+    """Return True when a worksheet XML part contains a formula element."""
+    with zipfile.ZipFile(io.BytesIO(content)) as archive:
+        for name in archive.namelist():
+            if not name.startswith("xl/worksheets/") or not name.endswith(".xml"):
+                continue
+            with archive.open(name) as handle:
+                previous = b""
+                while True:
+                    chunk = handle.read(ZIP_READ_CHUNK)
+                    if not chunk:
+                        break
+                    if _chunk_has_formula(previous + chunk):
+                        return True
+                    previous = chunk[-3:]
+    return False
+
+
+def _chunk_has_formula(data: bytes) -> bool:
+    return b"<f>" in data or b"<f " in data or b"<f/>" in data
+
+
+def _close_workbook(workbook) -> None:
+    if workbook is None:
+        return
+    try:
+        workbook.close()
+    except Exception:
+        logger.exception("Failed to close spreadsheet workbook")
+
+
+def _xlsx_text(cached_book, formula_book) -> str:
     parts: list[str] = []
     chars = 0
-    try:
-        for sheet in workbook.worksheets:
-            parts.append(f"Sheet: {sheet.title}")
-            for row in sheet.iter_rows(values_only=True):
-                values = ["" if cell is None else str(cell) for cell in row]
-                if any(value.strip() for value in values):
-                    line = "\t".join(values)
-                    chars += len(line)
-                    if chars > MAX_EXTRACTED_CHARS:
-                        raise ExtractionError(
-                            "Extracted text exceeds the document size limit."
-                        )
-                    parts.append(line)
-    finally:
-        workbook.close()
+    cached_sheets = list(cached_book.worksheets)
+    formula_sheets = (
+        list(formula_book.worksheets)
+        if formula_book is not None
+        else [None] * len(cached_sheets)
+    )
+    for cached_sheet, formula_sheet in zip(cached_sheets, formula_sheets):
+        check_upload_deadline()
+        parts.append(f"Sheet: {cached_sheet.title}")
+        chars = _append_xlsx_rows(parts, chars, cached_sheet, formula_sheet)
     return "\n".join(parts)
+
+
+def _positioned_cells(sheet):
+    """Yield real cells keyed by spreadsheet position, skipping padding."""
+    if sheet is None:
+        return
+    for row in sheet.iter_rows():
+        check_upload_deadline()
+        for cell in row:
+            row_number = getattr(cell, "row", None)
+            column = getattr(cell, "column", None)
+            if row_number is None or column is None:
+                continue
+            yield (row_number, column), cell
+
+
+def _append_xlsx_rows(parts: list[str], chars: int, cached_sheet, formula_sheet) -> int:
+    cached_iter = _positioned_cells(cached_sheet)
+    formula_iter = _positioned_cells(formula_sheet)
+    cached = next(cached_iter, None)
+    formula = next(formula_iter, None)
+    current_row = None
+    row_cells: dict[int, tuple] = {}
+    while cached is not None or formula is not None:
+        check_upload_deadline()
+        kind, item = _next_positioned(cached, formula)
+        (row_number, column), cell = item
+        if kind == "cached":
+            cached = next(cached_iter, None)
+        else:
+            formula = next(formula_iter, None)
+        if current_row is None:
+            current_row = row_number
+        if row_number != current_row:
+            chars = _append_xlsx_line(parts, chars, row_cells)
+            row_cells = {}
+            current_row = row_number
+        pair = list(row_cells.get(column, (None, None)))
+        pair[0 if kind == "cached" else 1] = cell
+        row_cells[column] = (pair[0], pair[1])
+    if row_cells:
+        chars = _append_xlsx_line(parts, chars, row_cells)
+    return chars
+
+
+def _next_positioned(cached, formula):
+    if formula is None or (cached is not None and cached[0] <= formula[0]):
+        return "cached", cached
+    return "formula", formula
+
+
+def _append_xlsx_line(parts: list[str], chars: int, row_cells: dict[int, tuple]) -> int:
+    if not row_cells:
+        return chars
+    last = max(row_cells)
+    values = []
+    for column in range(1, last + 1):
+        cached_cell, formula_cell = row_cells.get(column, (None, None))
+        values.append(_xlsx_cell_text(cached_cell, formula_cell))
+    if not any(value.strip() for value in values):
+        return chars
+    line = "\t".join(values)
+    chars += len(line)
+    if chars > MAX_EXTRACTED_CHARS:
+        raise ExtractionError("Extracted text exceeds the document size limit.")
+    parts.append(line)
+    return chars
+
+
+_FORMULA_PLACEHOLDER = "[formula]"
+_DATA_TABLE_PLACEHOLDER = "[data table]"
+
+
+def _formula_text(cell) -> str | None:
+    if cell is None:
+        return None
+    value = cell.value
+    from openpyxl.worksheet.formula import ArrayFormula, DataTableFormula
+
+    if isinstance(value, DataTableFormula):
+        return _DATA_TABLE_PLACEHOLDER
+    if isinstance(value, ArrayFormula):
+        return _array_formula_text(value, getattr(cell, "coordinate", None))
+    if isinstance(value, str) and value.startswith("="):
+        return value if value != "=" else _FORMULA_PLACEHOLDER
+    return None
+
+
+def _array_formula_text(value, coordinate: str | None) -> str:
+    text = value.text if isinstance(value.text, str) else ""
+    origin = (value.ref or "").split(":")[0] or None
+    return _translate_formula(text, origin, coordinate)
+
+
+def _translate_formula(text: str, origin: str | None, coordinate: str | None) -> str:
+    if not text.startswith("=") or text == "=":
+        return _FORMULA_PLACEHOLDER
+    if not origin or not coordinate or origin == coordinate:
+        return text
+    from openpyxl.formula.translate import Translator, TranslatorError
+
+    try:
+        return Translator(text, origin).translate_formula(coordinate)
+    except TranslatorError:
+        return _FORMULA_PLACEHOLDER
+
+
+def _cached_text(cell) -> str | None:
+    """Return a stored cell result, or None when no cached value exists.
+
+    ``0``, ``False``, and ``""`` are stored results. openpyxl reports a cached
+    empty string as ``data_type == "str"`` with a missing value.
+    """
+    if cell is None:
+        return None
+    value = cell.value
+    if value is None and getattr(cell, "data_type", None) == "str":
+        return ""
+    if value is None:
+        return None
+    return str(value)
+
+
+def _xlsx_cell_text(cached_cell, formula_cell) -> str:
+    cached = _cached_text(cached_cell)
+    if cached is not None:
+        return cached
+    formula = _formula_text(formula_cell)
+    if formula is not None:
+        return formula
+    return ""
 
 
 def _harden_xlsx_xml() -> None:

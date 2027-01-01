@@ -1,6 +1,7 @@
 """Tests for chat routes (conversations CRUD, message streaming)."""
 import json
 import os
+from datetime import datetime, timezone
 from unittest.mock import patch, AsyncMock, MagicMock
 
 # Set test database URL before any backend imports to avoid the module-level
@@ -158,8 +159,16 @@ class TestGetConversation:
         conv_id = create_resp.json()["id"]
 
         # Add a message directly via ChatService
+        user, _token = test_user
         chat_svc = ChatService(db)
-        chat_svc.add_message(conv_id, "user", "Hello")
+        stored = db.query(Conversation).filter(Conversation.id == conv_id).one()
+        chat_svc.add_message(
+            stored.id,
+            "user",
+            "Hello",
+            user_id=user.id,
+            created_at=stored.created_at,
+        )
 
         response = client.get(
             f"/api/chat/conversations/{conv_id}",
@@ -222,6 +231,82 @@ class TestDeleteConversation:
             cookies={"session_token": token},
         )
         assert response.status_code == 404
+
+
+class TestDeleteConversationIfEmpty:
+    """DELETE /conversations/{id}/if-empty checks and deletes in one request."""
+
+    def test_deletes_empty_owned_conversation(self, client, test_user):
+        _, token = test_user
+        created = client.post(
+            "/api/chat/conversations",
+            cookies={"session_token": token},
+        ).json()
+        response = client.request(
+            "DELETE",
+            f"/api/chat/conversations/{created['id']}/if-empty",
+            cookies={"session_token": token},
+            json={
+                "title": created["title"],
+                "pinned": created["pinned"],
+                "persona_id": created["persona_id"],
+                "document_scope": created["document_scope"],
+                "updated_at": created["updated_at"],
+            },
+        )
+        assert response.status_code == 200
+        assert response.json() == {"deleted": True}
+        missing = client.get(
+            f"/api/chat/conversations/{created['id']}",
+            cookies={"session_token": token},
+        )
+        assert missing.status_code == 404
+
+    def test_keeps_conversation_when_scope_changes(self, client, test_user):
+        _, token = test_user
+        created = client.post(
+            "/api/chat/conversations",
+            cookies={"session_token": token},
+        ).json()
+        scope = client.patch(
+            f"/api/chat/conversations/{created['id']}/document-scope",
+            cookies={"session_token": token},
+            json={"document_scope": [{"type": "document", "id": 1}]},
+        )
+        assert scope.status_code == 200
+        response = client.request(
+            "DELETE",
+            f"/api/chat/conversations/{created['id']}/if-empty",
+            cookies={"session_token": token},
+            json={
+                "title": created["title"],
+                "pinned": created["pinned"],
+                "persona_id": created["persona_id"],
+                "document_scope": created["document_scope"],
+                "updated_at": created["updated_at"],
+            },
+        )
+        assert response.status_code == 200
+        assert response.json() == {"deleted": False}
+        still_there = client.get(
+            f"/api/chat/conversations/{created['id']}",
+            cookies={"session_token": token},
+        )
+        assert still_there.status_code == 200
+
+    def test_requires_authentication(self, client):
+        response = client.request(
+            "DELETE",
+            "/api/chat/conversations/1/if-empty",
+            json={
+                "title": "New Thread",
+                "pinned": False,
+                "persona_id": None,
+                "document_scope": None,
+                "updated_at": "2026-01-01T00:00:00Z",
+            },
+        )
+        assert response.status_code == 401
 
 
 # ── Send Message tests ───────────────────────────────────────────────────────
@@ -367,6 +452,170 @@ class TestSendMessage:
             json={"content": "Hello"},
         )
         assert response.status_code == 401
+
+    def test_send_404s_when_conversation_deleted_after_user_message(
+        self, client, test_user, db
+    ):
+        """A delete after the user row is saved must not stream history or 500."""
+        user, token = test_user
+        conv_id = _create_conversation(client, token)
+        _send_while(client, token, conv_id, db, _delete_owned(user.id))
+        db.expire_all()
+        assert db.query(Message).count() == 0
+
+    def test_send_does_not_return_history_from_a_reused_conversation_id(
+        self, client, test_user, db
+    ):
+        """A reused id must not leak the new owner's messages or store a reply there."""
+        user, token = test_user
+        conv_id = _create_conversation(client, token)
+        response = _send_while(client, token, conv_id, db, _reuse_owned(user.id))
+        assert response.status_code == 404
+        assert "FOREIGN-SECRET" not in response.text
+        db.expire_all()
+        contents = [row.content for row in db.query(Message).all()]
+        assert contents == ["FOREIGN-SECRET"]
+
+    def test_send_ends_cleanly_when_conversation_is_reused_mid_stream(
+        self, client, test_user, db
+    ):
+        """A delete after streaming starts must not yield foreign history or 500."""
+        user, token = test_user
+        conv_id = _create_conversation(client, token)
+
+        async def fake_stream(messages, model="default", temperature=None):
+            assert all(item.get("content") != "FOREIGN-SECRET" for item in messages)
+            _reuse_owned(user.id)(db, conv_id, user.id)
+            yield "should-not-leave-the-server"
+            yield "FOREIGN-SECRET"
+
+        response = _send_stream(client, token, conv_id, fake_stream)
+        assert response.status_code == 200
+        assert "FOREIGN-SECRET" not in response.text
+        assert "should-not-leave-the-server" not in response.text
+        assert "event: error" in response.text
+        db.expire_all()
+        contents = [row.content for row in db.query(Message).all()]
+        assert contents == ["FOREIGN-SECRET"]
+
+    def test_non_foreign_key_integrity_error_is_not_a_missing_conversation(
+        self, client, test_user
+    ):
+        """A unique violation during save must not be reported as 404."""
+        from sqlalchemy.exc import IntegrityError
+
+        _user, token = test_user
+        conv_id = _create_conversation(client, token)
+
+        def boom(*args, **kwargs):
+            raise IntegrityError("INSERT", {}, _UniqueError())
+
+        with patch("backend.routers.chat.ChatService.add_message", boom):
+            with pytest.raises(IntegrityError):
+                client.post(
+                    f"/api/chat/conversations/{conv_id}/messages",
+                    json={"content": "Hi there"},
+                    cookies={"session_token": token},
+                )
+
+
+class _UniqueError(Exception):
+    pgcode = "23505"
+
+    def __str__(self):
+        return "duplicate key value violates unique constraint"
+
+
+def _create_conversation(client, token) -> int:
+    response = client.post("/api/chat/conversations", cookies={"session_token": token})
+    assert response.status_code == 200
+    return response.json()["id"]
+
+
+def _send_while(client, token, conv_id, db, before_reads):
+    def memory_factory(user_id):
+        before_reads(db, conv_id, user_id)
+        db.expire_all()
+        mock_mem = MagicMock()
+        mock_mem.search_similar = AsyncMock(return_value=[])
+        return mock_mem
+
+    with patch("backend.routers.chat.LLMService") as mock_llm_cls, \
+         patch("backend.routers.chat._create_memory_service", memory_factory), \
+         patch("backend.routers.chat._create_graph_service") as graph_factory:
+        mock_graph = MagicMock()
+        mock_graph.extract_entities.return_value = []
+        mock_graph.get_related.return_value = []
+        graph_factory.return_value = mock_graph
+        mock_llm = MagicMock()
+        mock_llm.stream_chat = AsyncMock()
+        mock_llm_cls.return_value = mock_llm
+        response = client.post(
+            f"/api/chat/conversations/{conv_id}/messages",
+            json={"content": "Hi there"},
+            cookies={"session_token": token},
+        )
+    assert response.status_code == 404
+    assert response.json()["detail"] == "Conversation not found"
+    assert "FOREIGN-SECRET" not in response.text
+    mock_llm.stream_chat.assert_not_called()
+    return response
+
+
+def _send_stream(client, token, conv_id, fake_stream):
+    with patch("backend.routers.chat.LLMService") as mock_llm_cls, \
+         patch("backend.routers.chat._create_memory_service") as mem_factory, \
+         patch("backend.routers.chat._create_graph_service") as graph_factory:
+        mock_mem = MagicMock()
+        mock_mem.search_similar = AsyncMock(return_value=[])
+        mem_factory.return_value = mock_mem
+        mock_graph = MagicMock()
+        mock_graph.extract_entities.return_value = []
+        mock_graph.get_related.return_value = []
+        graph_factory.return_value = mock_graph
+        mock_llm = MagicMock()
+        mock_llm.stream_chat = fake_stream
+        mock_llm_cls.return_value = mock_llm
+        return client.post(
+            f"/api/chat/conversations/{conv_id}/messages",
+            json={"content": "Hi there"},
+            cookies={"session_token": token},
+        )
+
+
+def _delete_owned(owner_id):
+    def before_reads(db, conversation_id, user_id):
+        assert user_id == owner_id
+        assert ChatService(db).delete_conversation(conversation_id, user_id)
+
+    return before_reads
+
+
+def _reuse_owned(owner_id):
+    def before_reads(db, conversation_id, user_id):
+        assert user_id == owner_id
+        chat = ChatService(db)
+        assert chat.delete_conversation(conversation_id, user_id)
+        other = AuthService(db).create_user(
+            email=f"other-send-{conversation_id}@test.com",
+            password="correctpass",
+            display_name="Other",
+        )
+        db.add(Conversation(
+            id=conversation_id,
+            user_id=other.id,
+            title="Other thread",
+            created_at=datetime.now(timezone.utc).replace(tzinfo=None),
+        ))
+        db.commit()
+        db.add(Message(
+            conversation_id=conversation_id,
+            role="user",
+            content="FOREIGN-SECRET",
+        ))
+        db.commit()
+
+    return before_reads
 
 
 # ── Default / CPA system prompt tests ────────────────────────────────────────

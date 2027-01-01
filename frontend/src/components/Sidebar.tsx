@@ -254,6 +254,7 @@ export function Sidebar() {
     isLoading,
     fetchConversations,
     createConversation,
+    beginNewChat,
     selectConversation,
     deleteConversation,
     pinConversation,
@@ -300,6 +301,7 @@ export function Sidebar() {
   );
 
   const handleNewChat = async () => {
+    beginNewChat();
     try {
       await createConversation();
       closeSidebar();

@@ -19,7 +19,7 @@ function mayUseVision(file: File): boolean {
 
 interface MessageInputProps {
   onSend: (content: string, model?: string) => void;
-  onAttach?: (file: File) => Promise<void> | void;
+  onAttach?: (files: File[]) => Promise<void> | void;
   attachedNames?: string[];
   attaching?: boolean;
   attachError?: string | null;
@@ -168,14 +168,13 @@ export function MessageInput({
     if (!onAttach || !files || files.length === 0 || attaching || disabled) {
       return;
     }
-    for (const file of Array.from(files)) {
-      setAttachHint(
-        mayUseVision(file)
-          ? 'Reading file… vision can take about a minute on first use.'
-          : 'Reading file…'
-      );
-      await onAttach(file);
-    }
+    const batch = Array.from(files);
+    setAttachHint(
+      batch.some(mayUseVision)
+        ? 'Reading file… vision can take about a minute on first use.'
+        : 'Reading file…'
+    );
+    await onAttach(batch);
   };
 
   const handleFileChange = async (e: ChangeEvent<HTMLInputElement>) => {
@@ -262,6 +261,11 @@ export function MessageInput({
             )}
           </div>
         )}
+        {onAttach && (
+          <p className="mb-2 text-xs text-gray-400">
+            Attached files are saved to the Knowledge Vault and remain there if this conversation is deleted.
+          </p>
+        )}
         {attachedNames.length > 0 && (
           <div className="mb-2 flex flex-wrap gap-1.5">
             {attachedNames.map((name) => (
@@ -280,7 +284,7 @@ export function MessageInput({
           </div>
         )}
         {attachError && (
-          <div className="mb-2 text-xs text-red-300" role="alert">
+          <div className="mb-2 text-xs text-red-300 whitespace-pre-line" role="alert">
             {attachError}
           </div>
         )}

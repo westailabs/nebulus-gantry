@@ -2,6 +2,7 @@ import { useState, useEffect, useRef } from 'react';
 import { useDocumentStore } from '../stores/documentStore';
 import { useConfigStore } from '../stores/configStore';
 import { showError } from '../stores/toastStore';
+import { isUploadTooLarge, UPLOAD_TOO_LARGE_MESSAGE } from '../utils/uploadLimit';
 
 const VAULT_ACCEPT =
   '.pdf,.txt,.csv,.docx,.xlsx,.pptx,.png,.jpg,.jpeg,.webp,.gif';
@@ -64,6 +65,14 @@ export function KnowledgeVault() {
   const handleUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
+
+    if (isUploadTooLarge(file.size)) {
+      showError(UPLOAD_TOO_LARGE_MESSAGE);
+      if (fileInputRef.current) {
+        fileInputRef.current.value = '';
+      }
+      return;
+    }
 
     setUploading(true);
     try {

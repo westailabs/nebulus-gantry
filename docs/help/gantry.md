@@ -11,7 +11,7 @@ Gantry is a signed-in chat app for asking questions, working with uploaded docum
 
 Home is chat. Threads can be started, pinned, or exported from the thread list, and searched with Search or Ctrl+K. In a thread, the persona control and the Docs control are in the chat header.
 
-Knowledge Vault is in the left sidebar. Collections can be created, and documents, spreadsheets, slides, or images up to 25 MB can be uploaded. Chat can attach a file so the next answer can use it. Docs puts collections in scope. If nothing is in scope, document search is unavailable for that thread.
+Knowledge Vault is in the left sidebar. Collections can be created, and documents, spreadsheets, slides, or images up to 25 MB can be uploaded. Chat can attach a file so the next answer can use it. Attached files are saved to the Knowledge Vault and remain there if the thread is deleted. Docs puts collections in scope. If nothing is in scope, document search is unavailable for that thread.
 
 Personas change the assistant's instructions. The persona is switched in the chat header. The persona new chats start with is chosen on Settings, opened from the gear icon. Custom personas are created and edited on the Personas page.
 
@@ -81,8 +81,24 @@ Limits that keep reading safe:
   limit is best-effort: a page already in progress can finish afterward.
 
 You can also attach a file from the chat box, paste an image, or drop a file
-onto the message field. That upload is added to the current thread so the next
-answer can use it.
+onto the message field. A file larger than 25 MB is rejected before anything
+is uploaded. If a drop or paste includes several files, every oversized file
+is named. A file that fails on the server does not skip the rest of that
+batch; each failure is named. Attached files are saved to the Knowledge Vault and remain there
+if the conversation is deleted. The upload is added to the current thread so
+the next answer can use it. If that first attachment is started from the
+welcome screen and fails, only the empty thread created for the attempt is
+removed, and only when that thread is still untouched. The saved file is not
+deleted. That upload error stays for the failed attempt, then clears when you
+open another thread, return to the welcome screen, or start a new thread.
+If a reply stops because that thread is gone, the chat shows an error instead
+of leaving a partial answer.
+
+Assistant replies show an image's description instead of loading the image.
+Spreadsheet cells keep a stored result when one exists, including 0, false,
+and blank text. If a formula has no stored result, the formula text is kept
+and is not calculated. A shared formula is adjusted to its cell when that is
+possible; otherwise a placeholder is kept. Data tables are not expanded.
 
 Uploading from the vault does not put a file in the current chat by itself.
 Open the thread, click **Docs** in the chat header, and select the collections

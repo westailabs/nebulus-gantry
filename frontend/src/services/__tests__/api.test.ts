@@ -179,3 +179,40 @@ describe('API service', () => {
     });
   });
 });
+
+describe('chatApi.sendMessage', () => {
+  it('yields a stream error instead of ignoring it', async () => {
+    const encoder = new TextEncoder();
+    const chunks = [
+      'data: {"content":"partial"}\n\n',
+      'event: error\ndata: {"detail":"Conversation not found"}\n\n',
+    ];
+    let index = 0;
+    global.fetch = vi.fn().mockResolvedValue({
+      ok: true,
+      body: {
+        getReader: () => ({
+          read: async () => {
+            if (index >= chunks.length) {
+              return { done: true, value: undefined };
+            }
+            const value = encoder.encode(chunks[index]);
+            index += 1;
+            return { done: false, value };
+          },
+          releaseLock: () => undefined,
+        }),
+      },
+    });
+
+    const events = [];
+    for await (const event of chatApi.sendMessage(4, 'hello')) {
+      events.push(event);
+    }
+
+    expect(events).toEqual([
+      { type: 'content', content: 'partial' },
+      { type: 'error', detail: 'Conversation not found' },
+    ]);
+  });
+});

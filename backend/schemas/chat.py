@@ -1,3 +1,4 @@
+from datetime import datetime
 from enum import Enum
 import json
 
@@ -54,6 +55,16 @@ class MessageResponse(BaseModel):
 class ConversationDetailResponse(BaseModel):
     conversation: ConversationResponse
     messages: list[MessageResponse]
+
+
+class DeleteEmptyConversationRequest(BaseModel):
+    """Snapshot from the attempt that created a still-empty thread."""
+
+    title: str
+    pinned: bool
+    persona_id: int | None = None
+    document_scope: str | None = None
+    updated_at: datetime
 
 
 class SendMessageRequest(BaseModel):

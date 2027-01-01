@@ -9,6 +9,7 @@ import { NotificationBlock } from '../components/NotificationBlock';
 import { ExportActions } from '../components/ExportActions';
 import { useChatStore } from '../stores/chatStore';
 import { useAuthStore } from '../stores/authStore';
+import { isUploadTooLarge, uploadTooLargeMessage } from '../utils/uploadLimit';
 import { useDispatchStore } from '../stores/dispatchStore';
 import { useConfigStore, useHideDevChrome } from '../stores/configStore';
 import { quickPromptsFor } from '../demo/quickPrompts';
@@ -16,6 +17,28 @@ import { chatApi, dispatchApi, documentApi } from '../services/api';
 import type { Citation, Message, MessageMeta, Conversation, Persona, DocumentScope } from '../types/api';
 
 const OVERLORD_ROUTING_ENABLED = false; // Direct LLM mode for appliance
+
+
+async function removeUntouchedEmptyConversation(snapshot: Conversation): Promise<void> {
+  if (!useAuthStore.getState().user) {
+    return;
+  }
+  const result = await chatApi.deleteConversationIfEmpty(snapshot.id, {
+    title: snapshot.title,
+    pinned: snapshot.pinned,
+    persona_id: snapshot.persona_id,
+    document_scope: snapshot.document_scope,
+    updated_at: snapshot.updated_at,
+  });
+  if (!result.deleted) {
+    return;
+  }
+  useChatStore.setState((state) => ({
+    conversations: state.conversations.filter((conversation) => conversation.id !== snapshot.id),
+    currentConversationId:
+      state.currentConversationId === snapshot.id ? null : state.currentConversationId,
+  }));
+}
 
 
 export function Chat() {
@@ -35,27 +58,57 @@ export function Chat() {
   const [attachedNames, setAttachedNames] = useState<string[]>([]);
   const pendingMessageRef = useRef<{ content: string; model?: string } | null>(null);
   const previousConversationIdRef = useRef<number | null>(currentConversationId);
+  // Set only for the welcome return that belongs to a failed first attach.
+  // Not consumed on that return, so a second effect run cannot clear the error.
+  const preserveWelcomeErrorRef = useRef(false);
+  const newChatNonce = useChatStore((state) => state.newChatNonce);
+  const seenNewChatNonceRef = useRef<number | null>(null);
 
   // Clear dispatch events when conversation changes
   useEffect(() => {
     clearEvents();
   }, [currentConversationId, clearEvents]);
 
+  // A restored page (browser back / bfcache) must not keep an old upload error.
+  useEffect(() => {
+    const onPageShow = (event: PageTransitionEvent) => {
+      if (!event.persisted) {
+        return;
+      }
+      preserveWelcomeErrorRef.current = false;
+      setAttachError(null);
+    };
+    window.addEventListener('pageshow', onPageShow);
+    return () => window.removeEventListener('pageshow', onPageShow);
+  }, []);
+
+  // New Thread clears a leftover welcome-screen upload error even if the
+  // conversation id does not change.
+  useEffect(() => {
+    if (seenNewChatNonceRef.current === null) {
+      seenNewChatNonceRef.current = newChatNonce;
+      return;
+    }
+    if (seenNewChatNonceRef.current === newChatNonce) {
+      return;
+    }
+    seenNewChatNonceRef.current = newChatNonce;
+    preserveWelcomeErrorRef.current = false;
+    setAttachError(null);
+  }, [newChatNonce]);
+
   // Fetch messages when conversation changes
   useEffect(() => {
     const previousId = previousConversationIdRef.current;
     previousConversationIdRef.current = currentConversationId;
-    // Keep chips when a welcome-screen attach creates the first conversation.
-    if (previousId && previousId !== currentConversationId) {
+    if (previousId !== currentConversationId) {
       setAttachedNames([]);
-      setAttachError(null);
     }
 
     if (!currentConversationId) {
       setMessages([]);
       setCurrentConversation(null);
       setAttachedNames([]);
-      setAttachError(null);
       return;
     }
 
@@ -76,6 +129,21 @@ export function Chat() {
     };
 
     fetchMessages();
+  }, [currentConversationId]);
+
+  // Clear a leftover upload error when the welcome screen is left or shown
+  // again. The failed attempt sets the preserve flag before that return, and
+  // this effect does not clear the flag, so the clear does not depend on a
+  // second effect run.
+  useEffect(() => {
+    if (currentConversationId != null) {
+      preserveWelcomeErrorRef.current = false;
+      setAttachError(null);
+      return;
+    }
+    if (!preserveWelcomeErrorRef.current) {
+      setAttachError(null);
+    }
   }, [currentConversationId]);
 
   // Handle document scope change
@@ -201,6 +269,8 @@ export function Chat() {
             } else if (event.type === 'done') {
               streamMeta = event.meta;
               if (event.meta.sources) streamSources = event.meta.sources;
+            } else if (event.type === 'error') {
+              throw new Error(event.detail);
             }
           }
         }
@@ -281,30 +351,77 @@ export function Chat() {
   };
 
   const handleAttach = useCallback(
-    async (file: File) => {
-      setAttachError(null);
-      setAttaching(true);
-      try {
-        let conversationId = currentConversationId;
-        if (!conversationId) {
-          conversationId = await createConversation();
-        }
-        const uploaded = await documentApi.uploadDocument(file);
-        const latest = await chatApi.getConversation(conversationId);
-        const scope = parseScope(latest.conversation.document_scope);
-        if (!scope.some((item) => item.type === 'document' && item.id === uploaded.id)) {
-          scope.push({ type: 'document', id: uploaded.id });
-        }
-        const updated = await documentApi.setDocumentScope(conversationId, scope);
-        setCurrentConversation(updated);
-        setAttachedNames((prev) =>
-          prev.includes(uploaded.filename) ? prev : [...prev, uploaded.filename]
-        );
-      } catch (err) {
-        setAttachError((err as Error).message || 'Could not attach the file.');
-      } finally {
-        setAttaching(false);
+    async (files: File[]) => {
+      const oversized = files.filter((file) => isUploadTooLarge(file.size));
+      const accepted = files.filter((file) => !isUploadTooLarge(file.size));
+      const sizeError = oversized.map((file) => uploadTooLargeMessage(file.name)).join('\n');
+      if (accepted.length === 0) {
+        setAttachError(sizeError || null);
+        return;
       }
+      setAttachError(sizeError || null);
+      setAttaching(true);
+      const createdForAttempt = currentConversationId == null;
+      let createdSnapshot: Conversation | null = null;
+      let conversationId = currentConversationId;
+      if (!conversationId) {
+        try {
+          conversationId = await createConversation();
+          createdSnapshot = useChatStore.getState().conversations.find(
+            (conversation) => conversation.id === conversationId
+          ) ?? null;
+        } catch (err) {
+          const message = (err as Error).message || 'Could not attach the file.';
+          const skipped = accepted.map((file) => file.name).join(', ');
+          setAttachError(
+            skipped ? `${message}\nNot uploaded: ${skipped}` : message
+          );
+          setAttaching(false);
+          return;
+        }
+      }
+      const failures: string[] = [];
+      let attachedAny = false;
+      for (const file of accepted) {
+        try {
+          const uploaded = await documentApi.uploadDocument(file);
+          const latest = await chatApi.getConversation(conversationId);
+          const scope = parseScope(latest.conversation.document_scope);
+          if (!scope.some((item) => item.type === 'document' && item.id === uploaded.id)) {
+            scope.push({ type: 'document', id: uploaded.id });
+          }
+          const updated = await documentApi.setDocumentScope(conversationId, scope);
+          setCurrentConversation(updated);
+          setAttachedNames((prev) =>
+            prev.includes(uploaded.filename) ? prev : [...prev, uploaded.filename]
+          );
+          attachedAny = true;
+        } catch (err) {
+          const message = (err as Error).message || 'Could not attach the file.';
+          failures.push(`${file.name}: ${message}`);
+        }
+      }
+      if (failures.length === 0) {
+        if (sizeError) {
+          setAttachError(sizeError);
+        }
+        setAttaching(false);
+        return;
+      }
+      if (createdForAttempt && createdSnapshot != null && !attachedAny) {
+        preserveWelcomeErrorRef.current = true;
+        try {
+          await removeUntouchedEmptyConversation(createdSnapshot);
+        } catch {
+          // Keep the original upload error if cleanup fails.
+        }
+        if (useChatStore.getState().currentConversationId === createdSnapshot.id) {
+          preserveWelcomeErrorRef.current = false;
+        }
+      }
+      const detail = failures.join('\n');
+      setAttachError([sizeError, detail].filter(Boolean).join('\n'));
+      setAttaching(false);
     },
     [currentConversationId, createConversation]
   );
@@ -444,7 +561,7 @@ export function WelcomeScreen({
   isSending,
 }: {
   onSend: (content: string, model?: string) => void;
-  onAttach?: (file: File) => Promise<void> | void;
+  onAttach?: (files: File[]) => Promise<void> | void;
   attaching?: boolean;
   attachError?: string | null;
   attachedNames?: string[];

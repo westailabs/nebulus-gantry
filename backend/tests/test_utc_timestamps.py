@@ -107,7 +107,15 @@ class TestChatTimestampsAreUtcAware:
             "/api/chat/conversations",
             cookies={"session_token": token},
         ).json()["id"]
-        ChatService(db).add_message(conv_id, "user", "Hello from Central")
+        user, _token = test_user
+        stored = db.query(Conversation).filter(Conversation.id == conv_id).one()
+        ChatService(db).add_message(
+            stored.id,
+            "user",
+            "Hello from Central",
+            user_id=user.id,
+            created_at=stored.created_at,
+        )
 
         listed = client.get(
             "/api/chat/conversations",
@@ -132,7 +140,15 @@ class TestChatTimestampsAreUtcAware:
             "/api/chat/conversations",
             cookies={"session_token": token},
         ).json()["id"]
-        ChatService(db).add_message(conv_id, "user", "unique-search-token-xyz")
+        user, _token = test_user
+        stored = db.query(Conversation).filter(Conversation.id == conv_id).one()
+        ChatService(db).add_message(
+            stored.id,
+            "user",
+            "unique-search-token-xyz",
+            user_id=user.id,
+            created_at=stored.created_at,
+        )
 
         results = client.get(
             "/api/chat/search?q=unique-search-token-xyz",
