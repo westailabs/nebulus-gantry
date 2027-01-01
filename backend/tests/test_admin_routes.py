@@ -17,7 +17,9 @@ from backend.dependencies import get_db  # noqa: E402
 from backend.main import app  # noqa: E402
 from backend.models.user import User  # noqa: E402, F401
 from backend.models.session import Session  # noqa: E402, F401
+from backend.models.collection import Collection  # noqa: E402, F401
 from backend.models.conversation import Conversation  # noqa: E402, F401
+from backend.models.document import Document  # noqa: E402, F401
 from backend.models.message import Message  # noqa: E402, F401
 from backend.services.auth_service import AuthService  # noqa: E402
 from backend.services.chat_service import ChatService  # noqa: E402
@@ -862,6 +864,56 @@ class TestUserManagementCRUD:
         assert (
             db.query(Message).filter(Message.conversation_id == conv_id).count() == 0
         )
+
+    def test_delete_user_removes_only_their_documents_and_collections(
+        self, client, db, admin_user, regular_user
+    ):
+        user_obj, _ = regular_user
+        other = User(
+            email="other-docs@test.com",
+            password_hash="x",
+            display_name="Other User",
+            role="user",
+        )
+        db.add(other)
+        db.commit()
+        target_collection = Collection(user_id=user_obj.id, name="Target")
+        other_collection = Collection(user_id=other.id, name="Other")
+        db.add_all([target_collection, other_collection])
+        db.commit()
+        target_document = Document(
+            user_id=user_obj.id,
+            collection_id=target_collection.id,
+            filename="target.txt",
+            content_type="text/plain",
+            file_size=1,
+        )
+        other_document = Document(
+            user_id=other.id,
+            collection_id=other_collection.id,
+            filename="other.txt",
+            content_type="text/plain",
+            file_size=1,
+        )
+        db.add_all([target_document, other_document])
+        db.commit()
+        target_document_id = target_document.id
+        target_collection_id = target_collection.id
+        other_document_id = other_document.id
+        other_collection_id = other_collection.id
+        _, admin_token = admin_user
+
+        response = client.delete(
+            f"/api/admin/users/{user_obj.id}",
+            cookies={"session_token": admin_token},
+        )
+
+        assert response.status_code == 200
+        db.expire_all()
+        assert db.query(Document).filter_by(id=target_document_id).first() is None
+        assert db.query(Collection).filter_by(id=target_collection_id).first() is None
+        assert db.query(Document).filter_by(id=other_document_id).first() is not None
+        assert db.query(Collection).filter_by(id=other_collection_id).first() is not None
 
     def test_delete_user_not_found_404(self, client, admin_user):
         """DELETE /admin/users/:id with non-existent id returns 404."""

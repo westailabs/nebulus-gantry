@@ -11,7 +11,9 @@ from sqlalchemy.orm import Session as DBSession
 from starlette.types import Receive, Scope, Send
 
 from backend.dependencies import get_db
+from backend.models.collection import Collection
 from backend.models.conversation import Conversation
+from backend.models.document import Document
 from backend.models.message import Message
 from backend.models.session import Session
 from backend.models.user import User
@@ -227,6 +229,12 @@ def delete_user(
         db.query(Conversation).filter(Conversation.user_id == user_id).delete(
             synchronize_session=False
         )
+    db.query(Document).filter(Document.user_id == user_id).delete(
+        synchronize_session=False
+    )
+    db.query(Collection).filter(Collection.user_id == user_id).delete(
+        synchronize_session=False
+    )
     db.query(Session).filter(Session.user_id == user_id).delete()
     email, role = user.email, user.role
     db.delete(user)

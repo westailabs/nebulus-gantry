@@ -1,11 +1,13 @@
 """Migration tests for conversation/message AUTOINCREMENT and cascading FKs."""
+import json
 import os
+import uuid
 from datetime import datetime, timezone
 
 os.environ.setdefault("DATABASE_URL", "sqlite:///:memory:")
 
 import pytest  # noqa: E402
-from sqlalchemy import create_engine, inspect, text  # noqa: E402
+from sqlalchemy import create_engine, event, inspect, text  # noqa: E402
 from sqlalchemy.orm import sessionmaker  # noqa: E402
 
 from backend.chat_schema import (  # noqa: E402
@@ -18,6 +20,8 @@ from backend.database import Base, get_engine  # noqa: E402
 from backend.models.conversation import Conversation  # noqa: E402, F401
 from backend.models.message import Message  # noqa: E402, F401
 from backend.models.user import User  # noqa: E402, F401
+from backend.models.audit_event import AuditEvent  # noqa: E402, F401
+from backend.services.chat_service import ChatService  # noqa: E402
 import backend.models  # noqa: E402, F401
 
 
@@ -325,7 +329,170 @@ def test_sqlite_migration_does_not_reuse_deleted_max_conversation_id(tmp_path):
         engine.dispose()
 
 
-def test_sqlite_migration_clears_dangling_persona_and_survives_restart(tmp_path):
+@pytest.mark.parametrize("with_audit", [False, True])
+def test_sqlite_migration_preserves_ids_after_orm_cascade_delete(
+    tmp_path, with_audit
+):
+    engine = get_engine(f"sqlite:///{tmp_path / f'orm-delete-{with_audit}.db'}")
+    Base.metadata.create_all(bind=engine)
+
+    session = sessionmaker(bind=engine)()
+    try:
+        user = User(
+            email=f"orm-delete-{with_audit}@example.com",
+            password_hash="x",
+            display_name="ORM Delete",
+            role="user",
+        )
+        session.add(user)
+        session.commit()
+        user_id = user.id
+        deleted_conversation = Conversation(
+            user_id=user_id, title="delete highest", pinned=False
+        )
+        session.add(deleted_conversation)
+        session.commit()
+        deleted_message = Message(
+            conversation_id=deleted_conversation.id,
+            role="user",
+            content="delete highest message",
+        )
+        session.add(deleted_message)
+        session.commit()
+        conversation_id = deleted_conversation.id
+        message_id = deleted_message.id
+        if with_audit:
+            session.add(
+                AuditEvent(
+                    action="chat.query",
+                    resource_type="conversation",
+                    resource_id=conversation_id,
+                    detail=json.dumps({"message_id": message_id}),
+                )
+            )
+            session.commit()
+
+        session.delete(deleted_conversation)
+        session.commit()
+        assert (
+            session.query(Message)
+            .filter(Message.conversation_id == conversation_id)
+            .count()
+            == 0
+        )
+    finally:
+        session.close()
+
+    migrate_chat_integrity(engine)
+    session = sessionmaker(bind=engine)()
+    try:
+        replacement = Conversation(user_id=user_id, title="replacement", pinned=False)
+        session.add(replacement)
+        session.commit()
+        replacement_message = Message(
+            conversation_id=replacement.id,
+            role="user",
+            content="replacement message",
+        )
+        session.add(replacement_message)
+        session.commit()
+        assert replacement.id > conversation_id
+        assert replacement_message.id > message_id
+    finally:
+        session.close()
+        engine.dispose()
+
+
+def test_sqlite_migration_seeds_message_sequence_from_chat_query_audit(tmp_path):
+    engine = _legacy_sqlite(tmp_path / "audit-message-sequence.db")
+    with engine.begin() as conn:
+        conn.execute(
+            text(
+                "INSERT INTO audit_events "
+                "(timestamp, action, resource_type, resource_id, detail) "
+                "VALUES (:now, 'chat.query', 'conversation', 1, :detail), "
+                "(:now, 'chat.query', 'conversation', 1, '{malformed'), "
+                "(:now, 'chat.query', 'conversation', 1, '[]')"
+            ),
+            {
+                "now": _now(),
+                "detail": json.dumps({"message_id": 700}),
+            },
+        )
+    migrate_chat_integrity(engine)
+    session = sessionmaker(bind=engine)()
+    try:
+        message = Message(
+            conversation_id=1, role="user", content="after audit high-water"
+        )
+        session.add(message)
+        session.commit()
+        assert message.id > 700
+    finally:
+        session.close()
+        engine.dispose()
+
+
+def test_sqlite_migration_quarantines_conversations_with_missing_users(
+    tmp_path, caplog
+):
+    engine = _legacy_sqlite(tmp_path / "missing-user.db")
+    with engine.begin() as conn:
+        conn.execute(text("PRAGMA foreign_keys=OFF"))
+        conn.execute(
+            text(
+                "INSERT INTO conversations "
+                "(id, user_id, title, pinned, created_at, updated_at) "
+                "VALUES (8, 9999, 'deleted user thread', 0, :now, :now)"
+            ),
+            {"now": _now()},
+        )
+        conn.execute(
+            text(
+                "INSERT INTO messages "
+                "(id, conversation_id, role, content, created_at) "
+                "VALUES (70, 8, 'user', 'private orphan', :now)"
+            ),
+            {"now": _now()},
+        )
+
+    report = migrate_chat_integrity(engine, dry_run=True)
+    assert report["orphaned_user_conversations"] == [
+        {"id": 8, "user_id": 9999}
+    ]
+    assert report["orphaned_user_messages"] == [
+        {"id": 70, "conversation_id": 8}
+    ]
+    with caplog.at_level("WARNING", logger="backend.chat_schema"):
+        migrate_chat_integrity(engine)
+    with engine.connect() as conn:
+        conversations = conn.execute(
+            text("SELECT id FROM orphaned_conversations")
+        ).scalars().all()
+        messages = conn.execute(
+            text("SELECT id, conversation_id, content FROM orphaned_messages")
+        ).all()
+        remaining = conn.execute(
+            text("SELECT COUNT(*) FROM conversations WHERE user_id=9999")
+        ).scalar()
+        problems = conn.execute(text("PRAGMA foreign_key_check")).fetchall()
+    engine.dispose()
+    assert conversations == [8]
+    assert set(messages) == {
+        (9, 99, "orphaned leftover"),
+        (70, 8, "private orphan"),
+    }
+    assert remaining == 0
+    assert problems == []
+    assert any(
+        "1 conversation(s) and 1 message(s)" in record.getMessage()
+        for record in caplog.records
+    )
+
+
+def test_sqlite_migration_clears_dangling_persona_and_survives_restart(
+    tmp_path, caplog
+):
     engine = _legacy_sqlite(tmp_path / "dangling-persona.db")
     with engine.begin() as conn:
         conn.execute(text("PRAGMA foreign_keys=OFF"))
@@ -355,6 +522,10 @@ def test_sqlite_migration_clears_dangling_persona_and_survives_restart(tmp_path)
     engine.dispose()
     assert still == []
     assert persona_again is None
+    assert any(
+        "conversation_id=1 persona_id=9999" in record.getMessage()
+        for record in caplog.records
+    )
 
 
 def test_sqlite_dry_run_reports_without_changing_schema(tmp_path):
@@ -450,6 +621,71 @@ def test_sqlite_migration_logs_start_finish_and_quarantine(tmp_path, caplog):
     assert any("migration starting" in msg for msg in messages)
     assert any("migration finished" in msg for msg in messages)
     assert any("quarantined 1 orphaned message" in msg for msg in messages)
+
+
+@pytest.mark.skipif(not _postgres_url(), reason="GANTRY_TEST_POSTGRES_URL is not set")
+def test_postgresql_add_message_locks_before_insert_in_same_transaction():
+    engine = create_engine(_postgres_url())
+    session = sessionmaker(bind=engine)()
+    user = User(
+        email=f"chat-lock-{uuid.uuid4()}@example.com",
+        password_hash="x",
+        display_name="Lock Test",
+        role="user",
+    )
+    try:
+        Base.metadata.create_all(bind=engine)
+        session.add(user)
+        session.commit()
+        conversation = Conversation(
+            user_id=user.id, title="lock test", pinned=False
+        )
+        session.add(conversation)
+        session.commit()
+        statements = []
+
+        def record_sql(conn, _cursor, statement, _params, _context, _many):
+            upper = statement.upper()
+            if "FOR UPDATE" in upper or "INSERT INTO MESSAGES" in upper:
+                statements.append((upper, conn.get_transaction()))
+
+        event.listen(engine, "before_cursor_execute", record_sql)
+        try:
+            ChatService(session).add_message(
+                conversation.id,
+                "user",
+                "locked write",
+                user_id=user.id,
+                created_at=conversation.created_at,
+            )
+        finally:
+            event.remove(engine, "before_cursor_execute", record_sql)
+
+        lock_indexes = [
+            index for index, (sql, _) in enumerate(statements) if "FOR UPDATE" in sql
+        ]
+        write_indexes = [
+            index
+            for index, (sql, _) in enumerate(statements)
+            if "INSERT INTO MESSAGES" in sql
+        ]
+        assert lock_indexes and write_indexes
+        lock_index, write_index = lock_indexes[0], write_indexes[0]
+        assert lock_index < write_index
+        assert statements[lock_index][1] is statements[write_index][1]
+    finally:
+        if session.in_transaction():
+            session.rollback()
+        if user.id is not None:
+            conversation_row = (
+                session.query(Conversation).filter_by(user_id=user.id).first()
+            )
+            if conversation_row is not None:
+                session.delete(conversation_row)
+            session.delete(user)
+            session.commit()
+        session.close()
+        engine.dispose()
 
 
 def test_sqlite_fk_check_rolls_back_unrepairable_violation(tmp_path):

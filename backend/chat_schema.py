@@ -1,6 +1,7 @@
 """Chat table integrity: AUTOINCREMENT, cascading message deletes, orphan report."""
 from __future__ import annotations
 
+import json
 import logging
 from datetime import datetime, timezone
 
@@ -10,6 +11,7 @@ from sqlalchemy.engine import Engine
 logger = logging.getLogger(__name__)
 
 ORPHAN_TABLE = "orphaned_messages"
+ORPHAN_CONVERSATION_TABLE = "orphaned_conversations"
 CONVERSATION_COLUMNS = (
     "id",
     "user_id",
@@ -78,6 +80,41 @@ def report_dangling_personas(engine: Engine) -> list[dict]:
     return [dict(row) for row in rows]
 
 
+def report_orphaned_user_conversations(engine: Engine) -> list[dict]:
+    """Return conversations whose owner no longer exists."""
+    inspector = inspect(engine)
+    tables = set(inspector.get_table_names())
+    if "conversations" not in tables or "users" not in tables:
+        return []
+    with engine.connect() as conn:
+        rows = conn.execute(
+            text(
+                "SELECT c.id, c.user_id FROM conversations c "
+                "LEFT JOIN users u ON u.id = c.user_id "
+                "WHERE u.id IS NULL ORDER BY c.id"
+            )
+        ).mappings().all()
+    return [dict(row) for row in rows]
+
+
+def report_orphaned_user_messages(engine: Engine) -> list[dict]:
+    """Return messages belonging to conversations whose owner no longer exists."""
+    inspector = inspect(engine)
+    tables = set(inspector.get_table_names())
+    if not {"messages", "conversations", "users"}.issubset(tables):
+        return []
+    with engine.connect() as conn:
+        rows = conn.execute(
+            text(
+                "SELECT m.id, m.conversation_id FROM messages m "
+                "JOIN conversations c ON c.id = m.conversation_id "
+                "LEFT JOIN users u ON u.id = c.user_id "
+                "WHERE u.id IS NULL ORDER BY m.id"
+            )
+        ).mappings().all()
+    return [dict(row) for row in rows]
+
+
 def preflight_chat_integrity(engine: Engine) -> dict:
     """Read-only report used before migrating a copy of a live database."""
     inspector = inspect(engine)
@@ -96,6 +133,8 @@ def preflight_chat_integrity(engine: Engine) -> dict:
         "dialect": dialect,
         "already_migrated": already,
         "orphaned_messages": report_orphaned_messages(engine),
+        "orphaned_user_conversations": report_orphaned_user_conversations(engine),
+        "orphaned_user_messages": report_orphaned_user_messages(engine),
         "dangling_personas": report_dangling_personas(engine),
         "foreign_key_check": fk_problems,
     }
@@ -113,9 +152,12 @@ def migrate_chat_integrity(engine: Engine, *, dry_run: bool = False) -> dict | N
     report = preflight_chat_integrity(engine)
     if dry_run:
         logger.info(
-            "chat integrity dry-run: orphans=%s dangling_personas=%s "
+            "chat integrity dry-run: orphans=%s orphaned_user_conversations=%s "
+            "orphaned_user_messages=%s dangling_personas=%s "
             "already_migrated=%s fk_problems=%s",
             len(report["orphaned_messages"]),
+            len(report["orphaned_user_conversations"]),
+            len(report["orphaned_user_messages"]),
             len(report["dangling_personas"]),
             report["already_migrated"],
             len(report["foreign_key_check"]),
@@ -194,6 +236,7 @@ def _cursor_table_sql(cursor, name: str) -> str:
 
 def _repair_sqlite_chat(cursor) -> None:
     _ensure_orphan_table_sqlite(cursor)
+    _quarantine_unowned_conversations_sqlite(cursor)
     _quarantine_orphans_sqlite(cursor)
     _null_dangling_personas_sqlite(cursor)
     prior_conv = _read_sqlite_sequence(cursor, "conversations")
@@ -207,6 +250,7 @@ def _sqlite_rebuild(cursor) -> None:
     prior_conv = _read_sqlite_sequence(cursor, "conversations")
     prior_msg = _read_sqlite_sequence(cursor, "messages")
     _ensure_orphan_table_sqlite(cursor)
+    _quarantine_unowned_conversations_sqlite(cursor)
     _quarantine_orphans_sqlite(cursor)
     _null_dangling_personas_sqlite(cursor)
     cursor.execute("ALTER TABLE messages RENAME TO messages_old_chat_integrity")
@@ -281,6 +325,85 @@ def _ensure_orphan_table_sqlite(cursor) -> None:
     )
 
 
+def _ensure_orphan_conversation_table_sqlite(cursor) -> None:
+    cursor.execute(
+        f"""
+        CREATE TABLE IF NOT EXISTS {ORPHAN_CONVERSATION_TABLE} (
+            id INTEGER NOT NULL PRIMARY KEY,
+            user_id INTEGER NOT NULL,
+            title VARCHAR NOT NULL,
+            pinned BOOLEAN NOT NULL,
+            created_at DATETIME,
+            updated_at DATETIME,
+            document_scope TEXT,
+            persona_id INTEGER,
+            quarantined_at DATETIME NOT NULL
+        )
+        """
+    )
+
+
+def _quarantine_unowned_conversations_sqlite(cursor) -> int:
+    if not _cursor_table_exists(cursor, "users"):
+        return 0
+    _ensure_orphan_conversation_table_sqlite(cursor)
+    now = datetime.now(timezone.utc).replace(tzinfo=None).isoformat(sep=" ")
+    cursor.execute(
+        f"""
+        INSERT OR IGNORE INTO {ORPHAN_CONVERSATION_TABLE} (
+            id, user_id, title, pinned, created_at, updated_at, document_scope,
+            persona_id, quarantined_at
+        )
+        SELECT c.id, c.user_id, c.title, c.pinned, c.created_at, c.updated_at,
+               c.document_scope, c.persona_id, ?
+        FROM conversations c
+        LEFT JOIN users u ON u.id = c.user_id
+        WHERE u.id IS NULL
+        """,
+        (now,),
+    )
+    quarantined = cursor.rowcount if cursor.rowcount and cursor.rowcount > 0 else 0
+    cursor.execute(
+        f"""
+        INSERT OR IGNORE INTO {ORPHAN_TABLE} (
+            id, conversation_id, role, content, sources, created_at, quarantined_at
+        )
+        SELECT m.id, m.conversation_id, m.role, m.content, m.sources, m.created_at, ?
+        FROM messages m
+        JOIN conversations c ON c.id = m.conversation_id
+        LEFT JOIN users u ON u.id = c.user_id
+        WHERE u.id IS NULL
+        """,
+        (now,),
+    )
+    quarantined_messages = (
+        cursor.rowcount if cursor.rowcount and cursor.rowcount > 0 else 0
+    )
+    cursor.execute(
+        """
+        DELETE FROM messages
+        WHERE conversation_id IN (
+            SELECT c.id FROM conversations c
+            LEFT JOIN users u ON u.id = c.user_id
+            WHERE u.id IS NULL
+        )
+        """
+    )
+    cursor.execute(
+        """
+        DELETE FROM conversations
+        WHERE user_id NOT IN (SELECT id FROM users)
+        """
+    )
+    if quarantined or quarantined_messages:
+        logger.warning(
+            "quarantined %s conversation(s) and %s message(s) with missing user owners",
+            quarantined,
+            quarantined_messages,
+        )
+    return quarantined
+
+
 def _quarantine_orphans_sqlite(cursor) -> int:
     now = datetime.now(timezone.utc).replace(tzinfo=None).isoformat(sep=" ")
     cursor.execute(
@@ -313,22 +436,32 @@ def _null_dangling_personas_sqlite(cursor) -> int:
     if _cursor_table_exists(cursor, "personas"):
         cursor.execute(
             """
-            UPDATE conversations
-            SET persona_id = NULL
+            SELECT id, persona_id FROM conversations
             WHERE persona_id IS NOT NULL
               AND persona_id NOT IN (SELECT id FROM personas)
             """
         )
+        dangling = cursor.fetchall()
+        cursor.executemany(
+            "UPDATE conversations SET persona_id = NULL WHERE id = ?",
+            [(conversation_id,) for conversation_id, _ in dangling],
+        )
     else:
         cursor.execute(
-            "UPDATE conversations SET persona_id = NULL WHERE persona_id IS NOT NULL"
+            "SELECT id, persona_id FROM conversations WHERE persona_id IS NOT NULL"
         )
-    cleared = cursor.rowcount if cursor.rowcount and cursor.rowcount > 0 else 0
-    if cleared:
+        dangling = cursor.fetchall()
+        cursor.executemany(
+            "UPDATE conversations SET persona_id = NULL WHERE id = ?",
+            [(conversation_id,) for conversation_id, _ in dangling],
+        )
+    for conversation_id, persona_id in dangling:
         logger.warning(
-            "cleared %s dangling conversations.persona_id value(s)", cleared
+            "cleared dangling persona: conversation_id=%s persona_id=%s",
+            conversation_id,
+            persona_id,
         )
-    return cleared
+    return len(dangling)
 
 
 def _assert_sqlite_fk_ok(cursor) -> None:
@@ -391,6 +524,11 @@ def _bump_conversation_sequence(cursor, prior_seq: int) -> None:
             f"SELECT COALESCE(MAX(conversation_id), 0) FROM {ORPHAN_TABLE}"
         )
         max_id = max(max_id, cursor.fetchone()[0] or 0)
+    if _cursor_table_exists(cursor, ORPHAN_CONVERSATION_TABLE):
+        cursor.execute(
+            f"SELECT COALESCE(MAX(id), 0) FROM {ORPHAN_CONVERSATION_TABLE}"
+        )
+        max_id = max(max_id, cursor.fetchone()[0] or 0)
     if _cursor_table_exists(cursor, "audit_events"):
         cursor.execute(
             """
@@ -412,7 +550,26 @@ def _bump_message_sequence(cursor, prior_seq: int) -> None:
     if _cursor_table_exists(cursor, ORPHAN_TABLE):
         cursor.execute(f"SELECT COALESCE(MAX(id), 0) FROM {ORPHAN_TABLE}")
         max_id = max(max_id, cursor.fetchone()[0] or 0)
+    max_id = max(max_id, _max_chat_query_message_id(cursor))
     _write_sqlite_sequence(cursor, "messages", max_id)
+
+
+def _max_chat_query_message_id(cursor) -> int:
+    if not _cursor_table_exists(cursor, "audit_events"):
+        return 0
+    cursor.execute(
+        "SELECT detail FROM audit_events WHERE action = 'chat.query' "
+        "AND detail IS NOT NULL"
+    )
+    max_id = 0
+    for (detail,) in cursor.fetchall():
+        try:
+            message_id = json.loads(detail).get("message_id")
+        except (TypeError, ValueError, AttributeError):
+            continue
+        if isinstance(message_id, int) and not isinstance(message_id, bool):
+            max_id = max(max_id, message_id)
+    return max_id
 
 
 def _write_sqlite_sequence(cursor, seq_name: str, max_id: int) -> None:
@@ -433,6 +590,7 @@ def _write_sqlite_sequence(cursor, seq_name: str, max_id: int) -> None:
 
 def _migrate_postgresql(engine: Engine) -> None:
     _null_dangling_personas_postgresql(engine)
+    _quarantine_unowned_conversations_postgresql(engine)
     _quarantine_orphans_postgresql(engine)
     inspector = inspect(engine)
     fks = inspector.get_foreign_keys("messages")
@@ -468,6 +626,16 @@ def _null_dangling_personas_postgresql(engine: Engine) -> None:
         return
     with engine.begin() as conn:
         if "personas" in tables:
+            dangling = conn.execute(
+                text(
+                    """
+                    SELECT c.id, c.persona_id FROM conversations c
+                    LEFT JOIN personas p ON p.id = c.persona_id
+                    WHERE c.persona_id IS NOT NULL AND p.id IS NULL
+                    ORDER BY c.id
+                    """
+                )
+            ).all()
             result = conn.execute(
                 text(
                     """
@@ -479,17 +647,25 @@ def _null_dangling_personas_postgresql(engine: Engine) -> None:
                 )
             )
         else:
+            dangling = conn.execute(
+                text(
+                    "SELECT id, persona_id FROM conversations "
+                    "WHERE persona_id IS NOT NULL ORDER BY id"
+                )
+            ).all()
             result = conn.execute(
                 text(
                     "UPDATE conversations SET persona_id = NULL "
                     "WHERE persona_id IS NOT NULL"
                 )
             )
-        cleared = result.rowcount or 0
-        if cleared:
-            logger.warning(
-                "cleared %s dangling conversations.persona_id value(s)", cleared
-            )
+        if result.rowcount:
+            for conversation_id, persona_id in dangling:
+                logger.warning(
+                    "cleared dangling persona: conversation_id=%s persona_id=%s",
+                    conversation_id,
+                    persona_id,
+                )
 
 
 def _quarantine_orphans_postgresql(engine: Engine) -> None:
@@ -510,7 +686,7 @@ def _quarantine_orphans_postgresql(engine: Engine) -> None:
                 """
             )
         )
-        result = conn.execute(
+        quarantined = conn.execute(
             text(
                 f"""
                 INSERT INTO {ORPHAN_TABLE} (
@@ -524,8 +700,7 @@ def _quarantine_orphans_postgresql(engine: Engine) -> None:
                 """
             ),
             {"now": now},
-        )
-        quarantined = result.rowcount or 0
+        ).rowcount or 0
         conn.execute(
             text(
                 """
@@ -536,3 +711,103 @@ def _quarantine_orphans_postgresql(engine: Engine) -> None:
         )
         if quarantined:
             logger.warning("quarantined %s orphaned message(s)", quarantined)
+
+
+def _quarantine_unowned_conversations_postgresql(engine: Engine) -> None:
+    inspector = inspect(engine)
+    tables = set(inspector.get_table_names())
+    if not {"conversations", "messages", "users"}.issubset(tables):
+        return
+    now = datetime.now(timezone.utc).replace(tzinfo=None)
+    with engine.begin() as conn:
+        conn.execute(
+            text(
+                f"""
+                CREATE TABLE IF NOT EXISTS {ORPHAN_CONVERSATION_TABLE} (
+                    id INTEGER PRIMARY KEY,
+                    user_id INTEGER NOT NULL,
+                    title VARCHAR NOT NULL,
+                    pinned BOOLEAN NOT NULL,
+                    created_at TIMESTAMP,
+                    updated_at TIMESTAMP,
+                    document_scope TEXT,
+                    persona_id INTEGER,
+                    quarantined_at TIMESTAMP NOT NULL
+                )
+                """
+            )
+        )
+        conn.execute(
+            text(
+                f"""
+                CREATE TABLE IF NOT EXISTS {ORPHAN_TABLE} (
+                    id INTEGER PRIMARY KEY,
+                    conversation_id INTEGER NOT NULL,
+                    role VARCHAR NOT NULL,
+                    content TEXT NOT NULL,
+                    sources TEXT,
+                    created_at TIMESTAMP,
+                    quarantined_at TIMESTAMP NOT NULL
+                )
+                """
+            )
+        )
+        conversations = conn.execute(
+            text(
+                f"""
+                INSERT INTO {ORPHAN_CONVERSATION_TABLE} (
+                    id, user_id, title, pinned, created_at, updated_at,
+                    document_scope, persona_id, quarantined_at
+                )
+                SELECT c.id, c.user_id, c.title, c.pinned, c.created_at,
+                       c.updated_at, c.document_scope, c.persona_id, :now
+                FROM conversations c
+                LEFT JOIN users u ON u.id = c.user_id
+                WHERE u.id IS NULL
+                ON CONFLICT (id) DO NOTHING
+                """
+            ),
+            {"now": now},
+        ).rowcount or 0
+        quarantined_messages = conn.execute(
+            text(
+                f"""
+                INSERT INTO {ORPHAN_TABLE} (
+                    id, conversation_id, role, content, sources, created_at,
+                    quarantined_at
+                )
+                SELECT m.id, m.conversation_id, m.role, m.content, m.sources,
+                       m.created_at, :now
+                FROM messages m
+                JOIN conversations c ON c.id = m.conversation_id
+                LEFT JOIN users u ON u.id = c.user_id
+                WHERE u.id IS NULL
+                ON CONFLICT (id) DO NOTHING
+                """
+            ),
+            {"now": now},
+        ).rowcount or 0
+        conn.execute(
+            text(
+                """
+                DELETE FROM messages
+                WHERE conversation_id IN (
+                    SELECT c.id FROM conversations c
+                    LEFT JOIN users u ON u.id = c.user_id
+                    WHERE u.id IS NULL
+                )
+                """
+            )
+        )
+        conn.execute(
+            text(
+                "DELETE FROM conversations "
+                "WHERE user_id NOT IN (SELECT id FROM users)"
+            )
+        )
+        if conversations or quarantined_messages:
+            logger.warning(
+                "quarantined %s conversation(s) and %s message(s) with missing user owners",
+                conversations,
+                quarantined_messages,
+            )

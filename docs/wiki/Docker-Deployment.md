@@ -729,11 +729,15 @@ docker compose up -d
 sqlite3 data/gantry.db ".backup data/gantry.db.backup"
 # or: sqlite3 data/gantry.db "VACUUM INTO 'data/gantry.db.backup'"
 
-# 2. Test migration (dry run)
-docker compose run --rm backend alembic upgrade head --sql
+# 2. Run read-only chat integrity preflight against a copy of the backup
+PYTHONPATH=. python3 -c "
+from backend.database import get_engine
+from backend.chat_schema import preflight_chat_integrity
+engine = get_engine('sqlite:////absolute/path/to/gantry-copy.db')
+print(preflight_chat_integrity(engine))
+"
 
-# 3. Apply migration
-docker compose run --rm backend alembic upgrade head
+# 3. Review the report; startup applies the chat integrity migration
 
 # 4. Restart services
 docker compose restart backend

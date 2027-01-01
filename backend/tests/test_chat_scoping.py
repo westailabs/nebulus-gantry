@@ -7,7 +7,7 @@ os.environ.setdefault("DATABASE_URL", "sqlite:///:memory:")
 
 import pytest  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
-from sqlalchemy import create_engine  # noqa: E402
+from sqlalchemy import create_engine, event  # noqa: E402
 from sqlalchemy.orm import sessionmaker  # noqa: E402
 from sqlalchemy.pool import StaticPool  # noqa: E402
 
@@ -300,6 +300,46 @@ def test_add_message_reload_is_scoped_to_owner(db):
     assert loaded is not None
     other, _ = _user(db, "refresh-other@example.com")
     assert chat._message_for_owner(message.id, conv.id, other.id, conv.created_at) is None
+
+
+def test_post_commit_message_reload_is_owner_scoped_sql(db):
+    owner, _ = _user(db, "sql-reload-owner@example.com")
+    conv = ChatService(db).create_conversation(owner.id)
+    statements = []
+    commit_positions = []
+    engine = db.get_bind()
+
+    def before_cursor_execute(_conn, _cursor, statement, _params, _context, _many):
+        statements.append(statement)
+
+    def after_commit(_session):
+        commit_positions.append(len(statements))
+
+    event.listen(engine, "before_cursor_execute", before_cursor_execute)
+    event.listen(db, "after_commit", after_commit)
+    try:
+        ChatService(db).add_message(
+            conv.id,
+            "user",
+            "capture reload SQL",
+            user_id=owner.id,
+            created_at=conv.created_at,
+        )
+    finally:
+        event.remove(engine, "before_cursor_execute", before_cursor_execute)
+        event.remove(db, "after_commit", after_commit)
+
+    post_commit_selects = [
+        statement
+        for statement in statements[commit_positions[-1]:]
+        if statement.lstrip().upper().startswith("SELECT")
+    ]
+    assert len(post_commit_selects) == 1
+    reload_sql = post_commit_selects[0].upper()
+    assert "JOIN CONVERSATIONS" in reload_sql
+    assert "MESSAGES.ID =" in reload_sql
+    assert "CONVERSATIONS.USER_ID =" in reload_sql
+    assert "CONVERSATIONS.CREATED_AT =" in reload_sql
 
 
 def test_cross_user_cannot_pin_export_or_scope(client, db):

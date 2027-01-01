@@ -11,8 +11,11 @@ after each step of a random two-user action sequence.
 
 1. A user can never read or write another user's conversations, messages,
    documents, pins, personas, or exports.
-2. A deleted conversation ID is never reused for a new conversation row, and a
-   deleted message ID is never reused for a new message row.
+2. After the integrity migration, SQLite does not reuse conversation or
+   message IDs represented by live rows, retained sequences, quarantine rows,
+   or recognized audit history; PostgreSQL identity sequences do not reuse
+   generated IDs. A deleted ID from before migration that left no such evidence
+   cannot be recovered, so this is not a guarantee over all historical IDs.
 3. Deleting a conversation removes or makes unreachable all of its messages
    and attachments. No message row may remain whose `conversation_id` does not
    match a live conversation.
@@ -25,8 +28,11 @@ after each step of a random two-user action sequence.
 - Rule 1 is an application rule. Handlers and services filter by the
   authenticated user on the same statement or transaction as the read or
   write.
-- Rule 2 is a schema rule. SQLite `conversations` and `messages` use
-  `AUTOINCREMENT`. PostgreSQL identity columns already do not reuse values.
+- Rule 2 is a schema rule with a historical limit. SQLite
+  `conversations` and `messages` use `AUTOINCREMENT`, with their persistent
+  high-water marks seeded from IDs recoverable during migration. PostgreSQL
+  identity columns do not reuse generated values. A pre-migration deletion
+  absent from every retained ID source cannot be detected or guaranteed.
 - Rule 3 is a schema rule. `messages.conversation_id` references
   `conversations.id` with `ON DELETE CASCADE`, and every SQLite connection
   sets `PRAGMA foreign_keys=ON`. Chat attachments live in the owner's
