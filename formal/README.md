@@ -175,17 +175,22 @@ planned checks and does not build or audit.
 Mathlib. `lakefile.toml` turns warnings into errors, so a `sorry` fails the
 build. `check.py` also:
 
+- parses `lakefile.toml` with `tomllib` and rejects `lakefile.lean`, extra
+  libraries, `srcDir`, `roots`, and any other key or option that is not on
+  the approved allowlist
 - fails if any `.lean` file under `formal/` is not imported by `GantryChat`
-- rejects `set_option debug.*` after stripping comments and collapsing
-  whitespace, because those options are not stored in the compiled
-  environment or in the `.olean`
+- rejects `set_option debug.*` after replacing comments with spaces,
+  blanking string contents, and collapsing whitespace, because those
+  options are not stored in the compiled environment or in the `.olean`
 - builds the project
+- enumerates every module in this package from the built `.olean` files,
+  not from the `GantryChat` name prefix
 - audits every theorem, definition, abbreviation, instance, and opaque
-  declaration from every project module, regardless of namespace
+  declaration from every package module, regardless of namespace
 - rejects any axiom declared in a project module
 - fails if a collected axiom is anything other than `propext`,
   `Classical.choice`, or `Quot.sound`
-- runs `lean4checker` or `leanchecker` on `GantryChat`
+- runs `lean4checker` or `leanchecker` on every package module
 
 CI runs the gate tests and the same check in the `formal` job.
 

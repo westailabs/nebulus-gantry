@@ -1,3 +1,8 @@
-# Formal proof gate and the CI workflow that runs it.
-formal/check.py @jlwestsr
+# Formal proof gate, its tests, Lake config, and the CI workflow that runs it.
+.github/CODEOWNERS @jlwestsr
 .github/workflows/ci.yml @jlwestsr
+formal/check.py @jlwestsr
+formal/test_check.py @jlwestsr
+formal/lakefile.toml @jlwestsr
+formal/lean-toolchain @jlwestsr
+formal/lake-manifest.json @jlwestsr
