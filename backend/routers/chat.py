@@ -652,7 +652,11 @@ async def send_message(  # noqa: C901
                         user_id=owner_id,
                         created_at=conversation_created_at,
                     ).id
-                except (ConversationUnavailable, IntegrityError) as exc:
+                except (
+                    ConversationUnavailable,
+                    IntegrityError,
+                    ObjectDeletedError,
+                ) as exc:
                     if not _conversation_gone(exc):
                         chat.db.rollback()
                         raise
@@ -770,6 +774,9 @@ async def send_message(  # noqa: C901
                     temperature=persona_temperature,
                     ip_address=ip,
                 )
+                if not _still_owned():
+                    yield _conversation_missing_event()
+                    return
                 yield f"data: {json.dumps({'content': full_response})}\n\n"
             else:
                 async for chunk in llm.stream_chat(

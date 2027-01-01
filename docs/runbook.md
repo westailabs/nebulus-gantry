@@ -78,10 +78,11 @@ needs its own backup procedure.
 On startup the API enables SQLite foreign keys and runs
 `migrate_chat_integrity`. That rebuilds `conversations` and `messages` with
 `AUTOINCREMENT`, adds `ON DELETE CASCADE` from messages to conversations, and
-quarantines pre-existing orphaned messages into `orphaned_messages`. Back up
-the live database first. Do not drop the quarantine table without a separate
-human review. Full steps and rollback-by-restore are in
-[chat schema migration](security/chat-schema-migration.md).
+quarantines pre-existing orphaned messages into `orphaned_messages`, and
+clears dangling `conversations.persona_id` values. Back up the live database
+first, then run the dry-run preflight on a copy. Do not drop the quarantine
+table without a separate human review. Full steps and rollback-by-restore
+are in [chat schema migration](security/chat-schema-migration.md).
 
 ## Restore SQLite
 

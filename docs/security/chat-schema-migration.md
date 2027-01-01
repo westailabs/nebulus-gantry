@@ -20,6 +20,17 @@ This repository change does not migrate production data.
   copied to `orphaned_messages` and then removed from `messages`. That
   quarantine keeps the original row data. Deleting or reattaching those rows
   is a separate step that a person must approve.
+- `sqlite_sequence` for `conversations` is seeded to the highest of live
+  conversation IDs, quarantined `conversation_id` values, numeric
+  `audit_events.resource_id` values for `resource_type='conversation'`, and
+  any previous sequence value. The `messages` sequence also includes
+  quarantined orphan message IDs. A deleted highest ID is not reused.
+- A dangling `conversations.persona_id` is set to NULL (the same outcome as
+  `ON DELETE SET NULL`) and logged. `PRAGMA foreign_key_check` runs before
+  commit; any remaining violation rolls the migration back.
+- Custom indexes and triggers on `conversations` and `messages` are replayed
+  from `sqlite_master` after the rebuild. Autoindexes are recreated by
+  SQLite.
 
 ### PostgreSQL
 
@@ -38,21 +49,23 @@ A database that already has the new constraints is left unchanged.
 1. Stop writers, or stop Gantry.
 2. Take a SQLite backup with the procedure in the [runbook](../runbook.md),
    or a PostgreSQL dump if that is the configured `DATABASE_URL`.
-3. Run the read-only orphan report against a copy of the backup, not the live
-   file:
+3. Run the read-only preflight against a copy of the backup, not the live
+   file. Dry-run reports orphaned messages, dangling `persona_id` values, and
+   current foreign-key check rows. It does not change the database:
 
    ```bash
    PYTHONPATH=. python3 -c "
    from backend.database import get_engine
-   from backend.chat_schema import report_orphaned_messages
+   from backend.chat_schema import migrate_chat_integrity
    engine = get_engine('sqlite:////absolute/path/to/gantry-copy.db')
-   for row in report_orphaned_messages(engine):
-       print(row)
+   report = migrate_chat_integrity(engine, dry_run=True)
+   print(report)
    "
    ```
 
-4. Review the report. The migration quarantines those rows; it does not
-   attach them to a conversation and it does not delete the quarantine table.
+4. Review the report. The real migration quarantines orphaned messages and
+   sets dangling `persona_id` values to NULL. It does not attach orphans to a
+   conversation and it does not delete the quarantine table.
 
 ## Apply
 
@@ -75,6 +88,9 @@ Confirm:
 - `PRAGMA foreign_key_list(messages)` shows `ON DELETE CASCADE`.
 - Row counts for conversations and non-orphaned messages match the backup.
 - Any previously orphaned messages are in `orphaned_messages`.
+- `PRAGMA foreign_key_check` returns no rows.
+- The next conversation ID is greater than any previously used conversation
+  ID, including IDs that appear only in `orphaned_messages` or audit history.
 
 ## Rollback
 

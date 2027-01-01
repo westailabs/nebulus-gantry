@@ -725,8 +725,9 @@ docker compose up -d
 **Before updating:**
 
 ```bash
-# 1. Backup database
-cp data/gantry.db data/gantry.db.backup
+# 1. Backup database (SQLite backup API; do not copy a live file with cp)
+sqlite3 data/gantry.db ".backup data/gantry.db.backup"
+# or: sqlite3 data/gantry.db "VACUUM INTO 'data/gantry.db.backup'"
 
 # 2. Test migration (dry run)
 docker compose run --rm backend alembic upgrade head --sql

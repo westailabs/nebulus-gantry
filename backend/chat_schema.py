@@ -1,10 +1,13 @@
 """Chat table integrity: AUTOINCREMENT, cascading message deletes, orphan report."""
 from __future__ import annotations
 
+import logging
 from datetime import datetime, timezone
 
 from sqlalchemy import inspect, text
 from sqlalchemy.engine import Engine
+
+logger = logging.getLogger(__name__)
 
 ORPHAN_TABLE = "orphaned_messages"
 CONVERSATION_COLUMNS = (
@@ -48,52 +51,125 @@ def report_orphaned_messages(engine: Engine) -> list[dict]:
     return [dict(row) for row in rows]
 
 
-def migrate_chat_integrity(engine: Engine) -> None:
-    """Rebuild or alter chat tables so IDs are not reused and FKs cascade.
+def report_dangling_personas(engine: Engine) -> list[dict]:
+    """Return conversations whose persona_id does not match a live persona.
 
-    Idempotent. Quarantines pre-existing orphaned messages into
-    ``orphaned_messages`` instead of dropping them.
+    Read-only. A missing personas table treats every non-null persona_id as
+    dangling.
     """
     inspector = inspect(engine)
     tables = set(inspector.get_table_names())
-    if "conversations" not in tables or "messages" not in tables:
-        return
+    if "conversations" not in tables:
+        return []
+    if "personas" not in tables:
+        sql = text(
+            "SELECT id, user_id, persona_id FROM conversations "
+            "WHERE persona_id IS NOT NULL ORDER BY id"
+        )
+    else:
+        sql = text(
+            "SELECT c.id, c.user_id, c.persona_id FROM conversations c "
+            "LEFT JOIN personas p ON p.id = c.persona_id "
+            "WHERE c.persona_id IS NOT NULL AND p.id IS NULL "
+            "ORDER BY c.id"
+        )
+    with engine.connect() as conn:
+        rows = conn.execute(sql).mappings().all()
+    return [dict(row) for row in rows]
+
+
+def preflight_chat_integrity(engine: Engine) -> dict:
+    """Read-only report used before migrating a copy of a live database."""
+    inspector = inspect(engine)
+    tables = set(inspector.get_table_names())
     dialect = engine.dialect.name
+    already = False
+    if dialect == "sqlite" and "conversations" in tables and "messages" in tables:
+        already = _sqlite_already_migrated(engine)
+    fk_problems: list = []
+    if dialect == "sqlite" and "conversations" in tables:
+        with engine.connect() as conn:
+            fk_problems = [
+                tuple(row) for row in conn.execute(text("PRAGMA foreign_key_check"))
+            ]
+    return {
+        "dialect": dialect,
+        "already_migrated": already,
+        "orphaned_messages": report_orphaned_messages(engine),
+        "dangling_personas": report_dangling_personas(engine),
+        "foreign_key_check": fk_problems,
+    }
+
+
+def migrate_chat_integrity(engine: Engine, *, dry_run: bool = False) -> dict | None:
+    """Rebuild or alter chat tables so IDs are not reused and FKs cascade.
+
+    Idempotent. Quarantines pre-existing orphaned messages into
+    ``orphaned_messages`` instead of dropping them. Dangling
+    ``conversations.persona_id`` values are set to NULL.
+
+    When ``dry_run`` is true, returns the preflight report and changes nothing.
+    """
+    report = preflight_chat_integrity(engine)
+    if dry_run:
+        logger.info(
+            "chat integrity dry-run: orphans=%s dangling_personas=%s "
+            "already_migrated=%s fk_problems=%s",
+            len(report["orphaned_messages"]),
+            len(report["dangling_personas"]),
+            report["already_migrated"],
+            len(report["foreign_key_check"]),
+        )
+        return report
+    inspector = inspect(engine)
+    tables = set(inspector.get_table_names())
+    if "conversations" not in tables or "messages" not in tables:
+        return None
+    dialect = engine.dialect.name
+    logger.info("chat integrity migration starting (%s)", dialect)
     if dialect == "sqlite":
         _migrate_sqlite(engine)
-        return
-    if dialect == "postgresql":
+    elif dialect == "postgresql":
         _migrate_postgresql(engine)
+    logger.info("chat integrity migration finished (%s)", dialect)
+    return None
 
 
 def _migrate_sqlite(engine: Engine) -> None:
-    if _sqlite_already_migrated(engine):
-        _quarantine_orphans(engine)
-        return
     raw = engine.raw_connection()
     try:
         cursor = raw.cursor()
         cursor.execute("PRAGMA foreign_keys=OFF")
         cursor.execute("BEGIN")
         try:
-            _sqlite_rebuild(cursor)
+            if _sqlite_already_migrated_cursor(cursor):
+                _repair_sqlite_chat(cursor)
+            else:
+                _sqlite_rebuild(cursor)
+            _assert_sqlite_fk_ok(cursor)
             raw.commit()
         except Exception:
             raw.rollback()
             raise
-        cursor.execute("PRAGMA foreign_keys=ON")
-        cursor.execute("PRAGMA foreign_key_check")
-        problems = cursor.fetchall()
-        if problems:
-            raise RuntimeError(f"foreign key check failed after chat migration: {problems}")
     finally:
-        raw.close()
+        try:
+            raw.cursor().execute("PRAGMA foreign_keys=ON")
+        finally:
+            raw.close()
 
 
 def _sqlite_already_migrated(engine: Engine) -> bool:
     with engine.connect() as conn:
         conv_sql = _sqlite_table_sql(conn, "conversations")
         msg_sql = _sqlite_table_sql(conn, "messages")
+    conv_ok = "AUTOINCREMENT" in conv_sql.upper()
+    msg_ok = "AUTOINCREMENT" in msg_sql.upper() and "ON DELETE CASCADE" in msg_sql.upper()
+    return conv_ok and msg_ok
+
+
+def _sqlite_already_migrated_cursor(cursor) -> bool:
+    conv_sql = _cursor_table_sql(cursor, "conversations")
+    msg_sql = _cursor_table_sql(cursor, "messages")
     conv_ok = "AUTOINCREMENT" in conv_sql.upper()
     msg_ok = "AUTOINCREMENT" in msg_sql.upper() and "ON DELETE CASCADE" in msg_sql.upper()
     return conv_ok and msg_ok
@@ -107,9 +183,32 @@ def _sqlite_table_sql(conn, name: str) -> str:
     return row[0] if row and row[0] else ""
 
 
-def _sqlite_rebuild(cursor) -> None:
+def _cursor_table_sql(cursor, name: str) -> str:
+    cursor.execute(
+        "SELECT sql FROM sqlite_master WHERE type='table' AND name=?",
+        (name,),
+    )
+    row = cursor.fetchone()
+    return row[0] if row and row[0] else ""
+
+
+def _repair_sqlite_chat(cursor) -> None:
     _ensure_orphan_table_sqlite(cursor)
     _quarantine_orphans_sqlite(cursor)
+    _null_dangling_personas_sqlite(cursor)
+    prior_conv = _read_sqlite_sequence(cursor, "conversations")
+    prior_msg = _read_sqlite_sequence(cursor, "messages")
+    _bump_conversation_sequence(cursor, prior_conv)
+    _bump_message_sequence(cursor, prior_msg)
+
+
+def _sqlite_rebuild(cursor) -> None:
+    saved_objects = _sqlite_custom_objects(cursor, ("conversations", "messages"))
+    prior_conv = _read_sqlite_sequence(cursor, "conversations")
+    prior_msg = _read_sqlite_sequence(cursor, "messages")
+    _ensure_orphan_table_sqlite(cursor)
+    _quarantine_orphans_sqlite(cursor)
+    _null_dangling_personas_sqlite(cursor)
     cursor.execute("ALTER TABLE messages RENAME TO messages_old_chat_integrity")
     cursor.execute("ALTER TABLE conversations RENAME TO conversations_old_chat_integrity")
     cursor.execute(_sqlite_conversations_ddl())
@@ -130,8 +229,9 @@ def _sqlite_rebuild(cursor) -> None:
         "CREATE INDEX IF NOT EXISTS ix_conversations_id ON conversations (id)"
     )
     cursor.execute("CREATE INDEX IF NOT EXISTS ix_messages_id ON messages (id)")
-    _bump_sqlite_sequence(cursor, "conversations", "conversations")
-    _bump_sqlite_sequence(cursor, "messages", "messages", extra_table=ORPHAN_TABLE)
+    _replay_sqlite_objects(cursor, saved_objects)
+    _bump_conversation_sequence(cursor, prior_conv)
+    _bump_message_sequence(cursor, prior_msg)
 
 
 def _sqlite_conversations_ddl() -> str:
@@ -181,7 +281,7 @@ def _ensure_orphan_table_sqlite(cursor) -> None:
     )
 
 
-def _quarantine_orphans_sqlite(cursor) -> None:
+def _quarantine_orphans_sqlite(cursor) -> int:
     now = datetime.now(timezone.utc).replace(tzinfo=None).isoformat(sep=" ")
     cursor.execute(
         f"""
@@ -195,25 +295,127 @@ def _quarantine_orphans_sqlite(cursor) -> None:
         """,
         (now,),
     )
+    quarantined = cursor.rowcount if cursor.rowcount and cursor.rowcount > 0 else 0
     cursor.execute(
         """
         DELETE FROM messages
         WHERE conversation_id NOT IN (SELECT id FROM conversations)
         """
     )
+    if quarantined:
+        logger.warning("quarantined %s orphaned message(s)", quarantined)
+    return quarantined
 
 
-def _bump_sqlite_sequence(cursor, table: str, seq_name: str, extra_table: str | None = None) -> None:
-    cursor.execute(f"SELECT COALESCE(MAX(id), 0) FROM {table}")
-    max_id = cursor.fetchone()[0] or 0
-    if extra_table:
+def _null_dangling_personas_sqlite(cursor) -> int:
+    if not _cursor_table_exists(cursor, "conversations"):
+        return 0
+    if _cursor_table_exists(cursor, "personas"):
         cursor.execute(
-            "SELECT name FROM sqlite_master WHERE type='table' AND name=?",
-            (extra_table,),
+            """
+            UPDATE conversations
+            SET persona_id = NULL
+            WHERE persona_id IS NOT NULL
+              AND persona_id NOT IN (SELECT id FROM personas)
+            """
+        )
+    else:
+        cursor.execute(
+            "UPDATE conversations SET persona_id = NULL WHERE persona_id IS NOT NULL"
+        )
+    cleared = cursor.rowcount if cursor.rowcount and cursor.rowcount > 0 else 0
+    if cleared:
+        logger.warning(
+            "cleared %s dangling conversations.persona_id value(s)", cleared
+        )
+    return cleared
+
+
+def _assert_sqlite_fk_ok(cursor) -> None:
+    cursor.execute("PRAGMA foreign_key_check")
+    problems = cursor.fetchall()
+    if problems:
+        raise RuntimeError(
+            f"foreign key check failed during chat migration: {problems}"
+        )
+
+
+def _sqlite_custom_objects(cursor, tables: tuple[str, ...]) -> list[tuple]:
+    placeholders = ", ".join("?" for _ in tables)
+    cursor.execute(
+        "SELECT type, name, sql FROM sqlite_master "
+        f"WHERE tbl_name IN ({placeholders}) "
+        "AND type IN ('index', 'trigger') AND sql IS NOT NULL",
+        tables,
+    )
+    return list(cursor.fetchall())
+
+
+def _replay_sqlite_objects(cursor, objects: list[tuple]) -> None:
+    for _kind, name, sql in objects:
+        if not sql:
+            continue
+        cursor.execute(
+            "SELECT 1 FROM sqlite_master WHERE name=?",
+            (name,),
         )
         if cursor.fetchone():
-            cursor.execute(f"SELECT COALESCE(MAX(id), 0) FROM {extra_table}")
-            max_id = max(max_id, cursor.fetchone()[0] or 0)
+            continue
+        cursor.execute(sql)
+
+
+def _cursor_table_exists(cursor, name: str) -> bool:
+    cursor.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
+        (name,),
+    )
+    return cursor.fetchone() is not None
+
+
+def _read_sqlite_sequence(cursor, name: str) -> int:
+    if not _cursor_table_exists(cursor, "sqlite_sequence"):
+        return 0
+    cursor.execute("SELECT seq FROM sqlite_sequence WHERE name=?", (name,))
+    row = cursor.fetchone()
+    if row is None or row[0] is None:
+        return 0
+    return int(row[0])
+
+
+def _bump_conversation_sequence(cursor, prior_seq: int) -> None:
+    max_id = prior_seq
+    cursor.execute("SELECT COALESCE(MAX(id), 0) FROM conversations")
+    max_id = max(max_id, cursor.fetchone()[0] or 0)
+    if _cursor_table_exists(cursor, ORPHAN_TABLE):
+        cursor.execute(
+            f"SELECT COALESCE(MAX(conversation_id), 0) FROM {ORPHAN_TABLE}"
+        )
+        max_id = max(max_id, cursor.fetchone()[0] or 0)
+    if _cursor_table_exists(cursor, "audit_events"):
+        cursor.execute(
+            """
+            SELECT COALESCE(MAX(CAST(resource_id AS INTEGER)), 0)
+            FROM audit_events
+            WHERE resource_type = 'conversation'
+              AND resource_id IS NOT NULL
+              AND CAST(resource_id AS TEXT) GLOB '[0-9]*'
+            """
+        )
+        max_id = max(max_id, cursor.fetchone()[0] or 0)
+    _write_sqlite_sequence(cursor, "conversations", max_id)
+
+
+def _bump_message_sequence(cursor, prior_seq: int) -> None:
+    max_id = prior_seq
+    cursor.execute("SELECT COALESCE(MAX(id), 0) FROM messages")
+    max_id = max(max_id, cursor.fetchone()[0] or 0)
+    if _cursor_table_exists(cursor, ORPHAN_TABLE):
+        cursor.execute(f"SELECT COALESCE(MAX(id), 0) FROM {ORPHAN_TABLE}")
+        max_id = max(max_id, cursor.fetchone()[0] or 0)
+    _write_sqlite_sequence(cursor, "messages", max_id)
+
+
+def _write_sqlite_sequence(cursor, seq_name: str, max_id: int) -> None:
     cursor.execute("SELECT seq FROM sqlite_sequence WHERE name=?", (seq_name,))
     row = cursor.fetchone()
     if row is None:
@@ -229,25 +431,8 @@ def _bump_sqlite_sequence(cursor, table: str, seq_name: str, extra_table: str | 
         )
 
 
-def _quarantine_orphans(engine: Engine) -> None:
-    dialect = engine.dialect.name
-    if dialect == "sqlite":
-        raw = engine.raw_connection()
-        try:
-            cursor = raw.cursor()
-            cursor.execute("PRAGMA foreign_keys=OFF")
-            _ensure_orphan_table_sqlite(cursor)
-            _quarantine_orphans_sqlite(cursor)
-            raw.commit()
-            cursor.execute("PRAGMA foreign_keys=ON")
-        finally:
-            raw.close()
-        return
-    if dialect == "postgresql":
-        _quarantine_orphans_postgresql(engine)
-
-
 def _migrate_postgresql(engine: Engine) -> None:
+    _null_dangling_personas_postgresql(engine)
     _quarantine_orphans_postgresql(engine)
     inspector = inspect(engine)
     fks = inspector.get_foreign_keys("messages")
@@ -260,19 +445,51 @@ def _migrate_postgresql(engine: Engine) -> None:
             if str(ondelete).upper() == "CASCADE":
                 needs_cascade = False
             break
-    if not needs_cascade:
+    if needs_cascade:
+        with engine.begin() as conn:
+            if constraint_name:
+                conn.execute(
+                    text(f'ALTER TABLE messages DROP CONSTRAINT "{constraint_name}"')
+                )
+            conn.execute(
+                text(
+                    "ALTER TABLE messages "
+                    "ADD CONSTRAINT messages_conversation_id_fkey "
+                    "FOREIGN KEY (conversation_id) REFERENCES conversations(id) "
+                    "ON DELETE CASCADE"
+                )
+            )
+
+
+def _null_dangling_personas_postgresql(engine: Engine) -> None:
+    inspector = inspect(engine)
+    tables = set(inspector.get_table_names())
+    if "conversations" not in tables:
         return
     with engine.begin() as conn:
-        if constraint_name:
-            conn.execute(text(f'ALTER TABLE messages DROP CONSTRAINT "{constraint_name}"'))
-        conn.execute(
-            text(
-                "ALTER TABLE messages "
-                "ADD CONSTRAINT messages_conversation_id_fkey "
-                "FOREIGN KEY (conversation_id) REFERENCES conversations(id) "
-                "ON DELETE CASCADE"
+        if "personas" in tables:
+            result = conn.execute(
+                text(
+                    """
+                    UPDATE conversations
+                    SET persona_id = NULL
+                    WHERE persona_id IS NOT NULL
+                      AND persona_id NOT IN (SELECT id FROM personas)
+                    """
+                )
             )
-        )
+        else:
+            result = conn.execute(
+                text(
+                    "UPDATE conversations SET persona_id = NULL "
+                    "WHERE persona_id IS NOT NULL"
+                )
+            )
+        cleared = result.rowcount or 0
+        if cleared:
+            logger.warning(
+                "cleared %s dangling conversations.persona_id value(s)", cleared
+            )
 
 
 def _quarantine_orphans_postgresql(engine: Engine) -> None:
@@ -293,7 +510,7 @@ def _quarantine_orphans_postgresql(engine: Engine) -> None:
                 """
             )
         )
-        conn.execute(
+        result = conn.execute(
             text(
                 f"""
                 INSERT INTO {ORPHAN_TABLE} (
@@ -308,6 +525,7 @@ def _quarantine_orphans_postgresql(engine: Engine) -> None:
             ),
             {"now": now},
         )
+        quarantined = result.rowcount or 0
         conn.execute(
             text(
                 """
@@ -316,3 +534,5 @@ def _quarantine_orphans_postgresql(engine: Engine) -> None:
                 """
             )
         )
+        if quarantined:
+            logger.warning("quarantined %s orphaned message(s)", quarantined)

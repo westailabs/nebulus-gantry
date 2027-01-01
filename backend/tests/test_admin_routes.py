@@ -17,7 +17,10 @@ from backend.dependencies import get_db  # noqa: E402
 from backend.main import app  # noqa: E402
 from backend.models.user import User  # noqa: E402, F401
 from backend.models.session import Session  # noqa: E402, F401
+from backend.models.conversation import Conversation  # noqa: E402, F401
+from backend.models.message import Message  # noqa: E402, F401
 from backend.services.auth_service import AuthService  # noqa: E402
+from backend.services.chat_service import ChatService  # noqa: E402
 
 
 # ── Test database setup ──────────────────────────────────────────────────────
@@ -832,6 +835,33 @@ class TestUserManagementCRUD:
         )
         emails = {u["email"] for u in list_resp.json()["users"]}
         assert "user@test.com" not in emails
+
+    def test_delete_user_with_conversations(self, client, db, admin_user, regular_user):
+        """Deleting a user who has conversations must succeed and remove those rows."""
+        user_obj, _ = regular_user
+        user_id = user_obj.id
+        _, admin_token = admin_user
+        chat = ChatService(db)
+        conv = chat.create_conversation(user_id, title="Owned thread")
+        chat.add_message(
+            conv.id,
+            "user",
+            "keep until user delete",
+            user_id=user_id,
+            created_at=conv.created_at,
+        )
+        conv_id = conv.id
+        response = client.delete(
+            f"/api/admin/users/{user_id}",
+            cookies={"session_token": admin_token},
+        )
+        assert response.status_code == 200
+        db.expire_all()
+        assert db.query(User).filter(User.id == user_id).first() is None
+        assert db.query(Conversation).filter(Conversation.id == conv_id).first() is None
+        assert (
+            db.query(Message).filter(Message.conversation_id == conv_id).count() == 0
+        )
 
     def test_delete_user_not_found_404(self, client, admin_user):
         """DELETE /admin/users/:id with non-existent id returns 404."""

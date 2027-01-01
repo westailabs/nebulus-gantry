@@ -18,7 +18,7 @@ from backend.models.conversation import Conversation  # noqa: E402
 from backend.models.message import Message  # noqa: E402
 from backend.models.user import User  # noqa: E402, F401
 from backend.services.auth_service import AuthService  # noqa: E402
-from backend.services.chat_service import ChatService  # noqa: E402
+from backend.services.chat_service import ChatService, ConversationUnavailable  # noqa: E402
 from backend.services.export_service import ExportService  # noqa: E402
 from backend.services.persona_service import PersonaService  # noqa: E402
 import backend.models  # noqa: E402, F401
@@ -337,3 +337,149 @@ def test_cross_user_cannot_pin_export_or_scope(client, db):
     )
     assert own.status_code == 200
     assert own.json()["conversation"]["pinned"] is False
+
+
+def _same_user_reuse(db, conversation_id, user_id, title="Same user reuse"):
+    db.query(Message).filter(Message.conversation_id == conversation_id).delete()
+    db.query(Conversation).filter(Conversation.id == conversation_id).delete()
+    db.commit()
+    return _reuse(db, conversation_id, user_id, title=title)
+
+
+def test_same_user_pin_rejects_stale_created_at_after_id_reuse(db):
+    owner, _ = _user(db, "same-pin@example.com")
+    chat = ChatService(db)
+    conv = chat.create_conversation(owner.id)
+    conv_id = conv.id
+    stale = conv.created_at
+    original_get = ChatService.get_conversation
+
+    def steal(self, conversation_id, user_id):
+        found = original_get(self, conversation_id, user_id)
+        if found is not None and conversation_id == conv_id and user_id == owner.id:
+            _same_user_reuse(db, conv_id, owner.id, title="Reused pin")
+        return found
+
+    with patch.object(ChatService, "get_conversation", steal):
+        result = chat.toggle_pin(conv_id, owner.id)
+    assert result is None
+    reused = db.query(Conversation).filter_by(id=conv_id).one()
+    assert reused.user_id == owner.id
+    assert reused.pinned is False
+    assert reused.created_at != stale
+
+
+def test_same_user_document_scope_rejects_stale_created_at_after_id_reuse(db):
+    owner, _ = _user(db, "same-scope@example.com")
+    chat = ChatService(db)
+    conv = chat.create_conversation(owner.id)
+    conv_id = conv.id
+    stale = conv.created_at
+    original_get = ChatService.get_conversation
+
+    def steal(self, conversation_id, user_id):
+        found = original_get(self, conversation_id, user_id)
+        if found is not None and conversation_id == conv_id and user_id == owner.id:
+            _same_user_reuse(db, conv_id, owner.id, title="Reused scope")
+        return found
+
+    with patch.object(ChatService, "get_conversation", steal):
+        result = chat.set_document_scope(
+            conv_id, owner.id, '[{"type":"document","id":1}]'
+        )
+    assert result is None
+    reused = db.query(Conversation).filter_by(id=conv_id).one()
+    assert reused.user_id == owner.id
+    assert reused.document_scope is None
+    assert reused.created_at != stale
+
+
+def test_same_user_persona_rejects_stale_created_at_after_id_reuse(db):
+    owner, _ = _user(db, "same-persona@example.com")
+    chat = ChatService(db)
+    personas = PersonaService(db)
+    persona = personas.create_persona(owner.id, "Mine", "Prompt")
+    conv = chat.create_conversation(owner.id)
+    conv_id = conv.id
+    stale = conv.created_at
+
+    class _Query:
+        def __init__(self, query):
+            self._query = query
+
+        def filter(self, *args, **kwargs):
+            self._query = self._query.filter(*args, **kwargs)
+            return self
+
+        def first(self):
+            found = self._query.first()
+            if (
+                found is not None
+                and isinstance(found, Conversation)
+                and found.id == conv_id
+                and found.user_id == owner.id
+            ):
+                _same_user_reuse(db, conv_id, owner.id, title="Reused persona")
+            return found
+
+        def __getattr__(self, name):
+            return getattr(self._query, name)
+
+    original_query = personas.db.query
+
+    def wrapped_query(*args, **kwargs):
+        return _Query(original_query(*args, **kwargs))
+
+    personas.db.query = wrapped_query
+    try:
+        result = personas.set_conversation_persona(conv_id, persona.id, owner.id)
+    finally:
+        personas.db.query = original_query
+    assert result is None
+    reused = db.query(Conversation).filter_by(id=conv_id).one()
+    assert reused.user_id == owner.id
+    assert reused.persona_id is None
+    assert reused.created_at != stale
+
+
+def test_same_user_export_rejects_stale_created_at_after_id_reuse(db):
+    owner, _ = _user(db, "same-export@example.com")
+    chat = ChatService(db)
+    conv = chat.create_conversation(owner.id)
+    chat.add_message(
+        conv.id, "user", "original secret", user_id=owner.id, created_at=conv.created_at
+    )
+    conv_id = conv.id
+    stale = conv.created_at
+    _same_user_reuse(db, conv_id, owner.id, title="Reused export")
+    reused = db.query(Conversation).filter_by(id=conv_id).one()
+    chat.add_message(
+        reused.id,
+        "user",
+        "replacement secret",
+        user_id=owner.id,
+        created_at=reused.created_at,
+    )
+    assert chat.get_owned_messages(conv_id, owner.id, stale) is None
+    exported = ExportService(db).export_json(conv_id, owner.id)
+    assert exported is not None
+    contents = [msg["content"] for msg in exported["messages"]]
+    assert contents == ["replacement secret"]
+    assert "original secret" not in contents
+
+
+def test_same_user_add_message_rejects_stale_created_at_after_id_reuse(db):
+    owner, _ = _user(db, "same-write@example.com")
+    chat = ChatService(db)
+    conv = chat.create_conversation(owner.id)
+    conv_id = conv.id
+    stale = conv.created_at
+    _same_user_reuse(db, conv_id, owner.id, title="Reused write")
+    with pytest.raises(ConversationUnavailable):
+        chat.add_message(
+            conv_id, "user", "stale write", user_id=owner.id, created_at=stale
+        )
+    leaked = db.query(Message).filter(Message.content == "stale write").count()
+    assert leaked == 0
+    reused = db.query(Conversation).filter_by(id=conv_id).one()
+    assert reused.created_at != stale

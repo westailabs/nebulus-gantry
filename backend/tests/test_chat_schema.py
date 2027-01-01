@@ -10,6 +10,8 @@ from sqlalchemy.orm import sessionmaker  # noqa: E402
 
 from backend.chat_schema import (  # noqa: E402
     migrate_chat_integrity,
+    preflight_chat_integrity,
+    report_dangling_personas,
     report_orphaned_messages,
 )
 from backend.database import Base, get_engine  # noqa: E402
@@ -267,3 +269,209 @@ def test_postgresql_migration_cascades_and_quarantines_orphans():
         with engine.begin() as conn:
             conn.execute(text("DROP TABLE IF EXISTS orphaned_messages"))
         engine.dispose()
+
+
+def test_sqlite_migration_does_not_reuse_deleted_max_conversation_id(tmp_path):
+    engine = _legacy_sqlite(tmp_path / "deleted-max.db")
+    with engine.begin() as conn:
+        conn.execute(text("PRAGMA foreign_keys=OFF"))
+        conn.execute(
+            text(
+                "INSERT INTO conversations "
+                "(id, user_id, title, pinned, created_at, updated_at) "
+                "VALUES (3, 1, 'Deleted max', 0, :now, :now)"
+            ),
+            {"now": _now()},
+        )
+        conn.execute(
+            text(
+                "INSERT INTO messages (id, conversation_id, role, content, created_at) "
+                "VALUES (4, 3, 'user', 'orphan of deleted max', :now), "
+                "(50, 99, 'user', 'high orphan', :now)"
+            ),
+            {"now": _now()},
+        )
+        conn.execute(text("DELETE FROM conversations WHERE id=3"))
+        conn.execute(
+            text(
+                "INSERT INTO audit_events "
+                "(timestamp, action, resource_type, resource_id) "
+                "VALUES (:now, 'chat.query', 'conversation', 3)"
+            ),
+            {"now": _now()},
+        )
+    migrate_chat_integrity(engine)
+    session = sessionmaker(bind=engine)()
+    try:
+        session.add(Conversation(user_id=1, title="after deleted max", pinned=False))
+        session.commit()
+        new_conv = (
+            session.query(Conversation).filter_by(title="after deleted max").one()
+        )
+        assert new_conv.id > 3
+        session.add(
+            Message(conversation_id=new_conv.id, role="user", content="next message")
+        )
+        session.commit()
+        new_msg = session.query(Message).filter_by(content="next message").one()
+        assert new_msg.id > 50
+        orphans = session.execute(
+            text("SELECT id, conversation_id FROM orphaned_messages ORDER BY id")
+        ).all()
+        assert (4, 3) in orphans
+        assert (50, 99) in orphans
+    finally:
+        session.close()
+        engine.dispose()
+
+
+def test_sqlite_migration_clears_dangling_persona_and_survives_restart(tmp_path):
+    engine = _legacy_sqlite(tmp_path / "dangling-persona.db")
+    with engine.begin() as conn:
+        conn.execute(text("PRAGMA foreign_keys=OFF"))
+        conn.execute(text("UPDATE conversations SET persona_id=9999 WHERE id=1"))
+    dangling = report_dangling_personas(engine)
+    assert len(dangling) == 1
+    assert dangling[0]["id"] == 1
+    assert dangling[0]["persona_id"] == 9999
+    migrate_chat_integrity(engine)
+    with engine.connect() as conn:
+        persona_id = conn.execute(
+            text("SELECT persona_id FROM conversations WHERE id=1")
+        ).scalar()
+        problems = conn.execute(text("PRAGMA foreign_key_check")).fetchall()
+        conv_sql = conn.execute(
+            text("SELECT sql FROM sqlite_master WHERE name='conversations'")
+        ).scalar()
+    assert persona_id is None
+    assert problems == []
+    assert "AUTOINCREMENT" in conv_sql.upper()
+    migrate_chat_integrity(engine)
+    with engine.connect() as conn:
+        still = conn.execute(text("PRAGMA foreign_key_check")).fetchall()
+        persona_again = conn.execute(
+            text("SELECT persona_id FROM conversations WHERE id=1")
+        ).scalar()
+    engine.dispose()
+    assert still == []
+    assert persona_again is None
+
+
+def test_sqlite_dry_run_reports_without_changing_schema(tmp_path):
+    engine = _legacy_sqlite(tmp_path / "dry-run.db")
+    with engine.begin() as conn:
+        conn.execute(text("PRAGMA foreign_keys=OFF"))
+        conn.execute(text("UPDATE conversations SET persona_id=9999 WHERE id=1"))
+        before_sql = conn.execute(
+            text("SELECT sql FROM sqlite_master WHERE name='conversations'")
+        ).scalar()
+        before_messages = conn.execute(text("SELECT COUNT(*) FROM messages")).scalar()
+    report = migrate_chat_integrity(engine, dry_run=True)
+    preflight = preflight_chat_integrity(engine)
+    with engine.connect() as conn:
+        after_sql = conn.execute(
+            text("SELECT sql FROM sqlite_master WHERE name='conversations'")
+        ).scalar()
+        after_messages = conn.execute(text("SELECT COUNT(*) FROM messages")).scalar()
+        tables = {
+            row[0]
+            for row in conn.execute(
+                text("SELECT name FROM sqlite_master WHERE type='table'")
+            )
+        }
+        persona_id = conn.execute(
+            text("SELECT persona_id FROM conversations WHERE id=1")
+        ).scalar()
+    engine.dispose()
+    assert report is not None
+    assert len(report["orphaned_messages"]) == 1
+    assert report["dangling_personas"][0]["persona_id"] == 9999
+    assert preflight["already_migrated"] is False
+    assert after_sql == before_sql
+    assert after_messages == before_messages
+    assert "orphaned_messages" not in tables
+    assert persona_id == 9999
+    assert "AUTOINCREMENT" not in after_sql.upper()
+
+
+def test_sqlite_migration_replays_custom_index_and_trigger(tmp_path):
+    engine = _legacy_sqlite(tmp_path / "custom-objects.db")
+    with engine.begin() as conn:
+        conn.execute(
+            text("CREATE INDEX ix_conversations_title ON conversations (title)")
+        )
+        conn.execute(
+            text(
+                "CREATE TRIGGER conversations_touch AFTER UPDATE ON conversations "
+                "BEGIN SELECT 1; END"
+            )
+        )
+    migrate_chat_integrity(engine)
+    with engine.connect() as conn:
+        names = {
+            row[0]
+            for row in conn.execute(
+                text(
+                    "SELECT name FROM sqlite_master "
+                    "WHERE type IN ('index', 'trigger')"
+                )
+            )
+        }
+    engine.dispose()
+    assert "ix_conversations_title" in names
+    assert "conversations_touch" in names
+
+
+def test_sqlite_migration_restores_foreign_keys_after_failure(tmp_path, monkeypatch):
+    engine = _legacy_sqlite(tmp_path / "fk-restore.db")
+
+    def boom(_cursor):
+        raise RuntimeError("injected migration failure")
+
+    monkeypatch.setattr("backend.chat_schema._sqlite_rebuild", boom)
+    with pytest.raises(RuntimeError, match="injected migration failure"):
+        migrate_chat_integrity(engine)
+    with engine.connect() as conn:
+        enabled = conn.execute(text("PRAGMA foreign_keys")).scalar()
+        conv_sql = conn.execute(
+            text("SELECT sql FROM sqlite_master WHERE name='conversations'")
+        ).scalar()
+    engine.dispose()
+    assert enabled == 1
+    assert "AUTOINCREMENT" not in conv_sql.upper()
+
+
+def test_sqlite_migration_logs_start_finish_and_quarantine(tmp_path, caplog):
+    engine = _legacy_sqlite(tmp_path / "logs.db")
+    with caplog.at_level("INFO", logger="backend.chat_schema"):
+        migrate_chat_integrity(engine)
+    engine.dispose()
+    messages = [record.getMessage() for record in caplog.records]
+    assert any("migration starting" in msg for msg in messages)
+    assert any("migration finished" in msg for msg in messages)
+    assert any("quarantined 1 orphaned message" in msg for msg in messages)
+
+
+def test_sqlite_fk_check_rolls_back_unrepairable_violation(tmp_path):
+    engine = _legacy_sqlite(tmp_path / "bad-user.db")
+    with engine.begin() as conn:
+        conn.execute(text("PRAGMA foreign_keys=OFF"))
+        conn.execute(text("UPDATE conversations SET user_id=9999 WHERE id=1"))
+        before_sql = conn.execute(
+            text("SELECT sql FROM sqlite_master WHERE name='conversations'")
+        ).scalar()
+    with pytest.raises(RuntimeError, match="foreign key check failed"):
+        migrate_chat_integrity(engine)
+    with engine.connect() as conn:
+        after_sql = conn.execute(
+            text("SELECT sql FROM sqlite_master WHERE name='conversations'")
+        ).scalar()
+        enabled = conn.execute(text("PRAGMA foreign_keys")).scalar()
+        user_id = conn.execute(
+            text("SELECT user_id FROM conversations WHERE id=1")
+        ).scalar()
+    engine.dispose()
+    assert after_sql == before_sql
+    assert "AUTOINCREMENT" not in after_sql.upper()
+    assert enabled == 1
+    assert user_id == 9999

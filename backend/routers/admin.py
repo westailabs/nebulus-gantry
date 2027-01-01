@@ -11,6 +11,8 @@ from sqlalchemy.orm import Session as DBSession
 from starlette.types import Receive, Scope, Send
 
 from backend.dependencies import get_db
+from backend.models.conversation import Conversation
+from backend.models.message import Message
 from backend.models.session import Session
 from backend.models.user import User
 from backend.routers.auth import get_current_user
@@ -210,7 +212,21 @@ def delete_user(
     user = db.query(User).filter(User.id == user_id).first()
     if not user:
         raise HTTPException(status_code=404, detail="User not found")
-    # Delete associated sessions first to avoid FK constraint violations
+    # Conversations and sessions have no ON DELETE CASCADE, so remove them
+    # before the user row. Messages cascade from conversations.
+    conv_ids = [
+        row[0]
+        for row in db.query(Conversation.id)
+        .filter(Conversation.user_id == user_id)
+        .all()
+    ]
+    if conv_ids:
+        db.query(Message).filter(Message.conversation_id.in_(conv_ids)).delete(
+            synchronize_session=False
+        )
+        db.query(Conversation).filter(Conversation.user_id == user_id).delete(
+            synchronize_session=False
+        )
     db.query(Session).filter(Session.user_id == user_id).delete()
     email, role = user.email, user.role
     db.delete(user)

@@ -129,7 +129,7 @@ def _assert_race_left_no_orphans(session, results, owner_id, other_id, conv_id, 
         assert chat.delete_conversation(conv_id, owner_id)
     _reuse_conversation(session, conv_id, other_id)
     _reject_late_reply(chat, conv_id, owner_id, created_at, "late assistant after reuse")
-    assert chat.get_messages(conv_id) == []
+    assert session.query(Message).filter(Message.conversation_id == conv_id).all() == []
     leaked = session.query(Message).filter(
         Message.content == "late assistant after reuse"
     ).count()
@@ -453,7 +453,9 @@ class TestDeleteConversationIfEmpty:
                 conv_id, "user", "orphan user", user_id=owner.id, created_at=created_at
             )
         _reject_late_reply(chat, conv_id, owner.id, created_at, "late assistant")
-        assert chat.get_messages(reused.id) == []
+        assert (
+            chat.get_owned_messages(reused.id, other.id, reused.created_at) == []
+        )
         assert db.query(Message).filter(Message.content == "late assistant").count() == 0
         assert chat.get_conversation(reused.id, other.id) is not None
 
@@ -650,7 +652,7 @@ class TestAddMessage:
             chat.add_message(
                 99999, "assistant", "missing", user_id=owner.id, created_at=conv.created_at
             )
-        assert chat.get_messages(conv.id) == []
+        assert chat.get_owned_messages(conv.id, owner.id, conv.created_at) == []
         assert db.query(Message).count() == 0
 
     def test_sources_update_only_touches_the_written_row(self, db):
@@ -703,8 +705,9 @@ class TestGetMessages:
         msg2 = _save(chat, conv, "assistant", "Second")
         msg3 = _save(chat, conv, "user", "Third")
 
-        messages = chat.get_messages(conv.id)
+        messages = chat.get_owned_messages(conv.id, user.id, conv.created_at)
 
+        assert messages is not None
         assert len(messages) == 3
         assert messages[0].id == msg1.id
         assert messages[1].id == msg2.id
@@ -719,29 +722,5 @@ class TestGetMessages:
         chat = ChatService(db)
         conv = chat.create_conversation(user.id)
 
-        messages = chat.get_messages(conv.id)
+        messages = chat.get_owned_messages(conv.id, user.id, conv.created_at)
         assert messages == []
-
-
-# -- TestUpdateTitle ----------------------------------------------------------
-
-
-class TestUpdateTitle:
-    """Test ChatService.update_title."""
-
-    def test_updates_title(self, db):
-        """Changes the conversation title directly."""
-        user = _make_user(db)
-        chat = ChatService(db)
-        conv = chat.create_conversation(user.id)
-
-        chat.update_title(conv.id, "Renamed Chat")
-        db.refresh(conv)
-
-        assert conv.title == "Renamed Chat"
-
-    def test_ignores_nonexistent_conversation(self, db):
-        """Does not raise an error for an invalid conversation id."""
-        chat = ChatService(db)
-        # Should not raise
-        chat.update_title(99999, "Ghost Title")

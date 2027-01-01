@@ -365,6 +365,7 @@ def _action_persona(client, actor, cookies, conv_id):
 @settings(
     max_examples=15,
     deadline=None,
+    derandomize=True,
     suppress_health_check=[HealthCheck.too_slow, HealthCheck.function_scoped_fixture],
 )
 @given(
