@@ -105,9 +105,12 @@ Role: user
    - All conversations deleted
    - All sessions invalidated
    - Owned documents, collections, and personas deleted
-   - The user's document ChromaDB collection is deleted on a best-effort basis.
-     Failures are logged without document text and require operator cleanup;
-     SQL account deletion is not rolled back.
+   - Pending tasks and previews are invalidated, and the user's graph file is
+     removed.
+   - Per-user ChromaDB document and memory collections are renamed into
+     quarantine, not deleted. Failures are logged without document text.
+     SQLite user IDs are not reused, and SQL ownership checks prevent stale
+     document chunks from being returned.
 
 **Cannot delete:**
 

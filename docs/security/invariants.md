@@ -10,7 +10,10 @@ after each step of a random two-user action sequence.
 ## Rules
 
 1. A user can never read or write another user's conversations, messages,
-   documents, pins, personas, or exports.
+   documents, pins, personas, or exports. After the user-ID migration, newly
+   generated SQLite user IDs and their vector namespaces are not reused.
+   Historical deleted IDs without retained audit or sequence evidence cannot
+   be recovered.
 2. After the integrity migration, SQLite does not reuse conversation or
    message IDs represented by live rows, retained sequences, quarantine rows,
    or recognized audit history; PostgreSQL identity sequences do not reuse
@@ -27,7 +30,11 @@ after each step of a random two-user action sequence.
 
 - Rule 1 is an application rule. Handlers and services filter by the
   authenticated user on the same statement or transaction as the read or
-  write.
+  write. SQLite user IDs use `AUTOINCREMENT`, seeded above IDs in live rows
+  and audit history. A pre-migration deleted ID absent from both sources
+  cannot be inferred, so legacy Chroma collections must be quarantined before
+  allowing new accounts to be created. Document vector hits are checked
+  against current SQL ownership and the row creation timestamp.
 - Rule 2 is a schema rule with a historical limit. SQLite
   `conversations` and `messages` use `AUTOINCREMENT`. Migration seeds
   `sqlite_sequence` and `chat_id_high_water` from IDs recoverable at that

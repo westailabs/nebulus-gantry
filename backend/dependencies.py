@@ -6,6 +6,7 @@ from sqlalchemy import inspect, text
 from backend.database import get_engine, get_session_maker, Base
 from backend.config import Settings
 from backend.chat_schema import migrate_chat_integrity
+from backend.user_schema import migrate_user_id_autoincrement
 import backend.models  # noqa: F401  (register all tables, incl. audit_events)
 
 logger = logging.getLogger(__name__)
@@ -101,6 +102,7 @@ migrate_add_pinned_column(engine)
 migrate_add_knowledge_vault_columns(engine)
 migrate_add_message_sources_column(engine)
 migrate_ensure_user_preferences_table(engine)
+migrate_user_id_autoincrement(engine)
 migrate_chat_integrity(engine)
 
 

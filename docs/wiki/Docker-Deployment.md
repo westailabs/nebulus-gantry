@@ -737,11 +737,23 @@ engine = get_engine('sqlite:////absolute/path/to/gantry-copy.db')
 print(preflight_chat_integrity(engine))
 "
 
-# 3. Review the report; startup applies the chat integrity migration
+# 3. Review the report. Startup applies the user-ID and chat integrity migrations.
 
-# 4. Restart services
+# 4. Stop Gantry and all writers. Back up Chroma, then inspect the reindex plan
+PYTHONPATH=. python3 -m backend.scripts.reindex_documents
+
+# 5. Before restarting Gantry or creating accounts, quarantine and rebuild
+PYTHONPATH=. python3 -m backend.scripts.reindex_documents --apply
+
+# 6. Restart services
 docker compose restart backend
 ```
+
+Legacy vector collections are renamed into quarantine rather than deleted.
+`--apply --rollback` restores migration-quarantined collections if the vector
+migration must be undone. Database rollback still requires restoring its
+pre-migration backup. Older document rows have no SQL chunk cache; upload
+those source documents again before reindexing.
 
 ---
 

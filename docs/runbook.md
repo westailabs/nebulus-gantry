@@ -75,14 +75,30 @@ needs its own backup procedure.
 
 ## Chat schema migration
 
-On startup the API enables SQLite foreign keys and runs
-`migrate_chat_integrity`. That rebuilds `conversations` and `messages` with
-`AUTOINCREMENT`, adds `ON DELETE CASCADE` from messages to conversations, and
-quarantines pre-existing orphaned messages into `orphaned_messages`, and
-clears dangling `conversations.persona_id` values. Back up the live database
-first, then run the dry-run preflight on a copy. Do not drop the quarantine
-table without a separate human review. Full steps and rollback-by-restore
-are in [chat schema migration](security/chat-schema-migration.md).
+On startup the API enables SQLite foreign keys and runs the user-ID and chat
+integrity migrations. SQLite user IDs are rebuilt with `AUTOINCREMENT`,
+seeded from live and audited IDs. The chat migration rebuilds `conversations`
+and `messages` with `AUTOINCREMENT`, adds `ON DELETE CASCADE` from messages to
+conversations, quarantines pre-existing orphaned messages into
+`orphaned_messages`, and clears dangling `conversations.persona_id` values.
+Back up the live database first, then run the read-only preflight on a copy.
+Do not drop quarantine tables without separate human review.
+
+Stop Gantry and all writers, take both database and Chroma backups, and run
+the chat preflight against a copy. Then inspect the reindex plan and apply it
+before restarting Gantry or allowing new accounts to be created:
+
+```bash
+PYTHONPATH=. python3 -m backend.scripts.reindex_documents
+PYTHONPATH=. python3 -m backend.scripts.reindex_documents --apply
+```
+
+Apply mode migrates SQLite user IDs, preserves legacy Chroma collections
+under quarantine, and rebuilds active document collections from SQL-backed
+chunks. Documents uploaded before the chunk cache existed must be uploaded
+again before they can be reindexed. Never run apply before the backup and
+preflight review. Full migration and rollback details are in
+[chat schema migration](security/chat-schema-migration.md).
 
 ## Restore SQLite
 

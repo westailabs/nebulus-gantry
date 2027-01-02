@@ -7,6 +7,7 @@ from backend.models.message import Message
 from backend.models.session import Session
 from backend.models.collection import Collection
 from backend.models.document import Document
+from backend.models.document_chunk import DocumentChunk
 from backend.models.persona import Persona
 from backend.models.audit_event import AuditEvent
 from backend.models.instance_setting import InstanceSetting
@@ -28,6 +29,7 @@ __all__ = [
     "Session",
     "Collection",
     "Document",
+    "DocumentChunk",
     "Persona",
     "AuditEvent",
     "InstanceSetting",

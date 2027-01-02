@@ -63,6 +63,38 @@ The API process runs the migration at startup after `create_all`, using the
 same helpers as the other idempotent schema updates in `backend/dependencies.py`.
 A database that already has the new constraints is left unchanged.
 
+### User IDs and vector collections
+
+- SQLite `users.id` is rebuilt with `AUTOINCREMENT`; the migration seeds
+  `sqlite_sequence` from the highest live ID, existing sequence, every
+  non-null audit actor `user_id`, and `resource_id` values for user resources.
+  PostgreSQL's generated identity/serial sequence does not reuse values on
+  delete; direct ID insertion or manual sequence resets are outside that
+  guarantee.
+- Existing Chroma collections named `user_{id}_documents` and
+  `user_{id}_messages` are not renamed automatically at application startup.
+  After backing up both the database and Chroma, run
+  `PYTHONPATH=. python3 -m backend.scripts.reindex_documents` to inspect the
+  SQL-backed chunk inventory, then run it with `--apply` during maintenance.
+  The apply step renames legacy collections into `quarantine_*` names and
+  rebuilds active document collections from `document_chunks` rows joined to
+  currently owned, ready SQL documents. It also creates the new chunk-cache
+  table. No legacy collection is deleted.
+- Before this chunk cache was introduced, document text existed only in
+  Chroma, not in SQL. Those older documents are reported as requiring
+  re-upload; their quarantined vectors are deliberately not copied because
+  old collection/document IDs do not prove which account originally owned
+  the chunks.
+- Document search and chunk reads require an owned, ready SQL document and
+  matching `user_id` and `created_at` metadata in the vector result. New
+  uploads persist extracted chunks in SQL so later reindexing does not depend
+  on the active vector collection.
+- `--apply --rollback` renames the latest migration-quarantined collections
+  back to their original names, preserving their data. This reverses only the
+  Chroma namespace change; restore the pre-migration database backup to roll
+  back the SQLite schema. Do not run either migration against production
+  before a person has taken and verified backups.
+
 ## Before you migrate a live database
 
 1. Stop writers, or stop Gantry.

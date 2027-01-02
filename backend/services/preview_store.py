@@ -153,6 +153,19 @@ class PreviewStore:
         with self._lock:
             self._previews.clear()
 
+    def invalidate_user(self, user_id: int) -> int:
+        """Remove pending previews created by a deleted user."""
+        with self._lock:
+            pending = [
+                preview_id
+                for preview_id, preview in self._previews.items()
+                if preview.created_by == user_id
+                and preview.state in (STATE_CREATED, STATE_APPROVED)
+            ]
+            for preview_id in pending:
+                del self._previews[preview_id]
+        return len(pending)
+
     def create(
         self,
         action_type: str,
