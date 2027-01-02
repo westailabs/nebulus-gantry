@@ -1311,3 +1311,36 @@ class TestAdminResetClearsLoginLockout:
         assert r.status_code == 200
         ok = client.post("/api/auth/login", json={"email": "locked@test.com", "password": "newpass456"})
         assert ok.status_code == 200
+
+
+class TestVectorCleanupSafety:
+    def test_failed_delete_commit_never_quarantines(self, client, db, admin_user, regular_user):
+        from sqlalchemy.orm import Session as SQLSession
+
+        user, _ = regular_user
+        user_id = user.id
+        _, token = admin_user
+        chroma = MagicMock()
+        with patch("backend.routers.admin.get_chroma_client", return_value=chroma):
+            with patch.object(SQLSession, "commit", side_effect=RuntimeError("commit failed")):
+                with pytest.raises(RuntimeError, match="commit failed"):
+                    client.delete(
+                        f"/api/admin/users/{user_id}", cookies={"session_token": token}
+                    )
+        chroma.list_collections.assert_not_called()
+        db.expire_all()
+        assert db.query(User).filter_by(id=user_id).one()
+
+    def test_failed_cleanup_is_retained_and_skips_live_user(self, db, regular_user):
+        from backend.models.pending_vector_cleanup import PendingVectorCleanup
+        from backend.services.vector_quarantine import retry_vector_cleanups
+
+        user, _ = regular_user
+        name = f"user_{user.id}_documents"
+        db.add(PendingVectorCleanup(collection_name=name, user_id=user.id))
+        db.commit()
+        chroma = MagicMock()
+        retry_vector_cleanups(db.get_bind(), chroma)
+        chroma.list_collections.assert_not_called()
+        db.expire_all()
+        assert db.get(PendingVectorCleanup, name) is not None

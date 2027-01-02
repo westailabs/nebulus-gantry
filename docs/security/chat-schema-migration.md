@@ -67,33 +67,50 @@ A database that already has the new constraints is left unchanged.
 
 - SQLite `users.id` is rebuilt with `AUTOINCREMENT`; the migration seeds
   `sqlite_sequence` from the highest live ID, existing sequence, every
-  non-null audit actor `user_id`, and `resource_id` values for user resources.
-  PostgreSQL's generated identity/serial sequence does not reuse values on
-  delete; direct ID insertion or manual sequence resets are outside that
-  guarantee.
-- Existing Chroma collections named `user_{id}_documents` and
-  `user_{id}_messages` are not renamed automatically at application startup.
+  non-null audit actor `user_id`, `resource_id` values for user resources,
+  and IDs found in Chroma collection names or quarantine metadata and graph
+  filenames. PostgreSQL sequences are similarly raised using retained
+  evidence; they must be ascending, non-cycling and use `CACHE 1`. Direct ID
+  insertion or manual sequence resets are outside the guarantee.
+- At startup, Gantry scans Chroma and graph filenames for ID evidence and
+  queues orphan user collections for quarantine. A failed rename remains
+  queued for retry. If evidence collection or sequence migration fails,
+  existing users can still operate, but account creation returns 503. Restore
+  access to Chroma and the data directory, then restart Gantry to retry.
+  Legacy collections belonging to live users are not automatically renamed.
   After backing up both the database and Chroma, run
   `PYTHONPATH=. python3 -m backend.scripts.reindex_documents` to inspect the
   SQL-backed chunk inventory, then run it with `--apply` during maintenance.
+  Like startup, `--apply` runs the chat integrity migration before the user ID
+  migration, including quarantine of orphaned chat rows. Review the chat
+  preflight below before applying it.
+  The default JSON report lists affected user IDs and document IDs and filenames,
+  never document contents. Treat filenames as sensitive and restrict report access.
   The apply step renames legacy collections into `quarantine_*` names and
-  rebuilds active document collections from `document_chunks` rows joined to
-  currently owned, ready SQL documents. It also creates the new chunk-cache
+  rebuilds active document collections from complete `document_chunks` rows
+  joined to currently owned, ready SQL documents. It also creates the new chunk-cache
   table. No legacy collection is deleted.
 - Before this chunk cache was introduced, document text existed only in
   Chroma, not in SQL. Those older documents are reported as requiring
   re-upload; their quarantined vectors are deliberately not copied because
   old collection/document IDs do not prove which account originally owned
-  the chunks.
+  the chunks. Before quarantine begins, affected records are marked
+  `needs_reupload` and the owner sees “Needs re-upload” in Knowledge Vault,
+  even if a later collection rename fails. Retry `--apply` after resolving the
+  failure. The owner should upload the original file again and may delete the
+  old record. The report includes previously marked records on subsequent runs.
+- Documents with a complete SQL chunk cache are marked `reindex_pending` before
+  quarantine and display “Reindex pending” until their owner's replacement
+  collection is built. If the rebuild fails, retry `--apply`; cached documents
+  remain eligible and become ready after their collection is installed.
 - Document search and chunk reads require an owned, ready SQL document and
   matching `user_id` and `created_at` metadata in the vector result. New
   uploads persist extracted chunks in SQL so later reindexing does not depend
   on the active vector collection.
-- `--apply --rollback` renames the latest migration-quarantined collections
-  back to their original names, preserving their data. This reverses only the
-  Chroma namespace change; restore the pre-migration database backup to roll
-  back the SQLite schema. Do not run either migration against production
-  before a person has taken and verified backups.
+- The command does not restore quarantined legacy collections to active names;
+  their provenance cannot be verified. For a database schema rollback, restore
+  the pre-migration database backup. Do not run either migration against
+  production before a person has taken and verified backups.
 
 ## Before you migrate a live database
 

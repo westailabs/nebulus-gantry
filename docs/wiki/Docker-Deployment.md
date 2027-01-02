@@ -750,10 +750,10 @@ docker compose restart backend
 ```
 
 Legacy vector collections are renamed into quarantine rather than deleted.
-`--apply --rollback` restores migration-quarantined collections if the vector
-migration must be undone. Database rollback still requires restoring its
-pre-migration backup. Older document rows have no SQL chunk cache; upload
-those source documents again before reindexing.
+Unverified legacy vectors must not be restored to active collections. Database
+rollback requires restoring its pre-migration backup. Older document rows have
+no SQL chunk cache; owners must re-upload those documents. The dry-run report
+lists the affected document IDs and filenames by user.
 
 ---
 

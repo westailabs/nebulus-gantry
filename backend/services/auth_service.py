@@ -36,6 +36,9 @@ class AuthService:
         self.settings = Settings()
 
     def create_user(self, email: str, password: str, display_name: str, role: str = "user") -> User:
+        from backend.dependencies import require_user_creation_ready
+
+        require_user_creation_ready()
         password_hash = hash_password(password)
         user = User(
             email=email,

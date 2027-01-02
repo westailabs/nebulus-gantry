@@ -10,11 +10,24 @@ Graceful degradation: If ChromaDB is unavailable, operations return
 empty results without crashing the application.
 """
 import logging
+import re
 from typing import Optional
 
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from backend.models.conversation import Conversation
+from backend.models.message import Message
+from backend.models.user import User
 from backend.services.chroma_pool import get_vector_client
 
 logger = logging.getLogger(__name__)
+
+
+def _open_session() -> Session:
+    from backend.dependencies import SessionLocal
+
+    return SessionLocal()
 
 
 class MemoryService:
@@ -106,20 +119,67 @@ class MemoryService:
                 self._collection_name, query, n_results=limit
             )
 
-            # Format results
+            # Vector IDs are only candidates; SQL owns both access and content.
+            ids = results.get("ids") or [[]]
+            candidate_ids = [
+                int(value[4:]) for value in ids[0]
+                if isinstance(value, str) and re.fullmatch(r"msg_[1-9][0-9]*", value)
+            ]
+            if not candidate_ids:
+                return []
+            document_batches = results.get("documents")
+            if (
+                not isinstance(document_batches, list)
+                or not document_batches
+                or not isinstance(document_batches[0], list)
+            ):
+                return []
+            documents = document_batches[0]
+            with _open_session() as db:
+                messages = db.execute(
+                    select(Message).join(Conversation).join(
+                        User, Conversation.user_id == User.id,
+                    ).where(
+                        Message.id.in_(candidate_ids),
+                        User.id == self.user_id,
+                        Conversation.created_at >= User.created_at,
+                        Message.created_at >= User.created_at,
+                    )
+                ).scalars().all()
+                owned_messages = {
+                    f"msg_{message.id}": {
+                        "content": message.content,
+                        "metadata": {
+                            "conversation_id": message.conversation_id,
+                            "role": message.role,
+                            "timestamp": (
+                                message.created_at.isoformat()
+                                if message.created_at is not None else None
+                            ),
+                        },
+                    }
+                    for message in messages
+                }
+
             formatted_results = []
-            if results["documents"] and results["documents"][0]:
-                documents = results["documents"][0]
-                distances = results["distances"][0] if results.get("distances") else [0] * len(documents)
-                metadatas = results["metadatas"][0] if results.get("metadatas") else [{}] * len(documents)
-
-                for i, doc in enumerate(documents):
+            distances = results["distances"][0] if results.get("distances") else []
+            seen = set()
+            for i, result_id in enumerate(ids[0]):
+                if not isinstance(result_id, str) or result_id in seen:
+                    continue
+                message = owned_messages.get(result_id)
+                # A reused ID must not expose scores derived from old content.
+                if (
+                    message is not None
+                    and i < len(documents)
+                    and isinstance(documents[i], str)
+                    and documents[i] == message["content"]
+                ):
                     formatted_results.append({
-                        "content": doc,
+                        **message,
                         "score": distances[i] if i < len(distances) else 0,
-                        "metadata": metadatas[i] if i < len(metadatas) else {}
                     })
-
+                    seen.add(result_id)
             return formatted_results
         except Exception as e:
             logger.error(f"Failed to search similar messages: {e}")

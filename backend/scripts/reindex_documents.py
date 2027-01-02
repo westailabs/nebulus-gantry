@@ -2,20 +2,22 @@
 from __future__ import annotations
 
 import argparse
+import json
 import logging
 import re
 import uuid
 from datetime import datetime, timezone
 
-from sqlalchemy import inspect
+from sqlalchemy import func, inspect
 from sqlalchemy.orm import Session
 
-from backend.config import settings
+from backend.chat_schema import migrate_chat_integrity
+from backend.config import DATA_DIR, settings
 from backend.database import get_engine
 from backend.models import Document, DocumentChunk, User
 from backend.services.chroma_pool import get_chroma_client, get_vector_client
 from backend.services.vector_quarantine import quarantine_user_collection
-from backend.user_schema import migrate_user_id_autoincrement
+from backend.user_schema import collect_user_id_evidence, migrate_user_id_autoincrement
 
 logger = logging.getLogger(__name__)
 _COLLECTION = re.compile(r"^user_(\d+)_(documents|messages)$")
@@ -24,6 +26,17 @@ BATCH_SIZE = 256
 
 def _name(item) -> str:
     return item if isinstance(item, str) else item.name
+
+
+def _collection_names(client) -> list[str]:
+    names = []
+    offset = 0
+    while True:
+        page = client.list_collections(limit=100, offset=offset)
+        names.extend(_name(item) for item in page)
+        if len(page) < 100:
+            return names
+        offset += len(page)
 
 
 def _add_vector_batch(client, vector, name, batch) -> None:
@@ -54,7 +67,7 @@ def _add_vector_batch(client, vector, name, batch) -> None:
 
 def _quarantine_legacy(client) -> int:
     quarantined = 0
-    for name in [_name(item) for item in client.list_collections()]:
+    for name in _collection_names(client):
         match = _COLLECTION.fullmatch(name)
         if not match:
             continue
@@ -68,89 +81,84 @@ def _quarantine_legacy(client) -> int:
     return quarantined
 
 
-def _restore_legacy(client) -> int:
-    listed = client.list_collections()
-    candidates: dict[str, list] = {}
-    for item in listed:
-        collection = item if not isinstance(item, str) else client.get_collection(name=item)
-        metadata = collection.metadata or {}
-        if metadata.get("gantry_quarantined_by") == "migration":
-            candidates.setdefault(metadata["gantry_quarantined_from"], []).append(collection)
-    known_names = {_name(item) for item in listed}
-
-    restored = 0
-    for original_name, archived in candidates.items():
-        archived.sort(
-            key=lambda collection: (collection.metadata or {}).get(
-                "gantry_quarantined_at", ""
-            ),
-            reverse=True,
-        )
-        if original_name in known_names:
-            quarantine_user_collection(
-                client,
-                int(_COLLECTION.fullmatch(original_name).group(1)),
-                _COLLECTION.fullmatch(original_name).group(2),
-                reason="rollback",
-            )
-        collection = archived[0]
-        metadata = dict(collection.metadata or {})
-        metadata.pop("gantry_quarantined_from", None)
-        metadata.pop("gantry_quarantined_at", None)
-        metadata.pop("gantry_quarantined_by", None)
-        collection.modify(name=original_name, metadata=metadata or None)
-        restored += 1
-    return restored
+def _set_indexable_status(documents, document_ids, status) -> None:
+    for doc in documents:
+        if doc.id in document_ids:
+            doc.status = status
 
 
-def reindex(*, apply: bool = False, rollback: bool = False) -> dict[str, int]:
+def reindex(*, apply: bool = False, rollback: bool = False) -> dict:
     """Report or apply safe collection quarantine and SQL-backed reindexing."""
+    if rollback:
+        raise ValueError("Restoring unverified legacy vectors is not supported")
     engine = get_engine(settings.database_url)
     if apply:
-        migrate_user_id_autoincrement(engine)
+        client = get_chroma_client()
+        if client is None:
+            raise RuntimeError("ChromaDB is unavailable")
+        evidence = collect_user_id_evidence(chroma_client=client, graph_dir=DATA_DIR)
+        migrate_chat_integrity(engine)
+        migrate_user_id_autoincrement(engine, evidence_user_ids=evidence)
         DocumentChunk.__table__.create(bind=engine, checkfirst=True)
     with Session(engine) as db:
         users = {row.id for row in db.query(User.id).all()}
         documents = (
             db.query(Document)
-            .filter(Document.status == "ready", Document.user_id.in_(users or {-1}))
+            .filter(
+                Document.status.in_(("ready", "reindex_pending", "needs_reupload")),
+                Document.user_id.in_(users or {-1}),
+            )
             .order_by(Document.user_id, Document.id)
             .all()
         )
-        docs_with_chunks = set()
+        chunk_stats = {}
         if inspect(engine).has_table(DocumentChunk.__tablename__) and documents:
-            docs_with_chunks = {
-                row[0]
-                for row in db.query(DocumentChunk.document_id)
-                .join(Document, Document.id == DocumentChunk.document_id)
-                .filter(
-                    DocumentChunk.document_id.in_([doc.id for doc in documents]),
-                    Document.created_at.is_not(None),
+            chunk_stats = {
+                row.document_id: (row.count, row.first, row.last)
+                for row in db.query(
+                    DocumentChunk.document_id,
+                    func.count(DocumentChunk.id).label("count"),
+                    func.min(DocumentChunk.chunk_index).label("first"),
+                    func.max(DocumentChunk.chunk_index).label("last"),
                 )
-                .distinct()
+                .filter(DocumentChunk.document_id.in_([doc.id for doc in documents]))
+                .group_by(DocumentChunk.document_id)
                 .all()
             }
+        docs_with_chunks = {
+            doc.id for doc in documents
+            if doc.status in ("ready", "reindex_pending")
+            and doc.created_at is not None
+            and doc.chunk_count
+            and chunk_stats.get(doc.id) == (doc.chunk_count, 0, doc.chunk_count - 1)
+        }
+        reupload = [doc for doc in documents if doc.id not in docs_with_chunks]
+        by_user = {}
+        for doc in reupload:
+            by_user.setdefault(doc.user_id, []).append(
+                {"document_id": doc.id, "filename": doc.filename}
+            )
         counts = {
             "users": len(users),
-            "ready_documents": len(documents),
+            "ready_documents": sum(doc.status == "ready" for doc in documents),
             "reindexable_documents": len(docs_with_chunks),
-            "documents_requiring_reupload": len(documents) - len(docs_with_chunks),
+            "documents_requiring_reupload": len(reupload),
+            "reupload_by_user": [
+                {"user_id": user_id, "documents": docs}
+                for user_id, docs in sorted(by_user.items())
+            ],
             "quarantined_collections": 0,
             "reindexed_collections": 0,
-            "restored_collections": 0,
         }
         if not apply:
             return counts
 
-        client = get_chroma_client()
-        vector = get_vector_client()
-        if client is None:
-            raise RuntimeError("ChromaDB is unavailable")
-        if rollback:
-            counts["restored_collections"] = _restore_legacy(client)
-            return counts
-
+        for doc in reupload:
+            doc.status = "needs_reupload"
+        _set_indexable_status(documents, docs_with_chunks, "reindex_pending")
+        db.commit()
         counts["quarantined_collections"] = _quarantine_legacy(client)
+        vector = get_vector_client()
         for user_id in sorted({doc.user_id for doc in documents if doc.id in docs_with_chunks}):
             owned_documents = [doc for doc in documents if doc.user_id == user_id]
             rows = (
@@ -158,7 +166,7 @@ def reindex(*, apply: bool = False, rollback: bool = False) -> dict[str, int]:
                 .join(Document, Document.id == DocumentChunk.document_id)
                 .filter(
                     Document.user_id == user_id,
-                    Document.status == "ready",
+                    Document.status == "reindex_pending",
                     Document.created_at.is_not(None),
                     DocumentChunk.document_id.in_(
                         [doc.id for doc in owned_documents if doc.id in docs_with_chunks]
@@ -173,7 +181,7 @@ def reindex(*, apply: bool = False, rollback: bool = False) -> dict[str, int]:
                 _add_vector_batch(client, vector, stage_name, batch)
 
             canonical = f"user_{user_id}_documents"
-            if canonical in {_name(item) for item in client.list_collections()}:
+            if canonical in _collection_names(client):
                 old = client.get_collection(name=canonical)
                 archived = f"quarantine_{user_id}_documents_{uuid.uuid4().hex[:12]}"
                 metadata = dict(old.metadata or {})
@@ -190,6 +198,8 @@ def reindex(*, apply: bool = False, rollback: bool = False) -> dict[str, int]:
             metadata = dict(staged.metadata or {})
             metadata["gantry_reindexed"] = True
             staged.modify(name=canonical, metadata=metadata)
+            _set_indexable_status(owned_documents, docs_with_chunks, "ready")
+            db.commit()
             counts["reindexed_collections"] += 1
         return counts
 
@@ -204,13 +214,13 @@ def main() -> None:
     parser.add_argument(
         "--rollback",
         action="store_true",
-        help="restore the latest migration-quarantined legacy collections",
+        help=argparse.SUPPRESS,
     )
     args = parser.parse_args()
-    if args.rollback and not args.apply:
-        parser.error("--rollback requires --apply")
+    if args.rollback:
+        parser.error("restoring unverified legacy vectors is not supported")
     logging.basicConfig(level=logging.INFO)
-    print(reindex(apply=args.apply, rollback=args.rollback))
+    print(json.dumps(reindex(apply=args.apply), indent=2))
 
 
 if __name__ == "__main__":

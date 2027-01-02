@@ -15,6 +15,7 @@ export function KnowledgeVault() {
     isLoading,
     error,
     fetchCollections,
+    fetchDocuments,
     createCollection,
     deleteCollection,
     selectCollection,
@@ -39,6 +40,12 @@ export function KnowledgeVault() {
       fetchCollections();
     }
   }, [isExpanded, collections.length, fetchCollections]);
+
+  useEffect(() => {
+    if (isExpanded) {
+      fetchDocuments(selectedCollectionId ?? undefined);
+    }
+  }, [isExpanded, selectedCollectionId, fetchDocuments]);
 
   const handleCreateCollection = async () => {
     if (!newCollectionName.trim()) return;
@@ -274,6 +281,12 @@ export function KnowledgeVault() {
                       <span className="text-red-500" title={doc.error_message || 'Failed'}>
                         {doc.error_message || 'Failed'}
                       </span>
+                    )}
+                    {doc.status === 'needs_reupload' && (
+                      <span className="text-yellow-500">Needs re-upload</span>
+                    )}
+                    {doc.status === 'reindex_pending' && (
+                      <span className="text-yellow-500">Reindex pending</span>
                     )}
                     {doc.status === 'ready' && (
                       <span className="text-gray-500">{formatFileSize(doc.file_size)}</span>

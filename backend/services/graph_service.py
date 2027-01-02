@@ -11,19 +11,32 @@ Used alongside ChromaDB for comprehensive long-term memory:
 - ChromaDB handles semantic similarity search
 - GraphService handles structured relationships and facts
 """
+import hashlib
 import json
 import logging
 import os
 import re
-from pathlib import Path
 from typing import Optional
+from uuid import uuid4
 
 import networkx as nx
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from backend.config import DATA_DIR as CONFIG_DATA_DIR
+from backend.models.user import User
 
 logger = logging.getLogger(__name__)
 
 # Data directory for graph storage (can be patched in tests)
-DATA_DIR = str(Path(__file__).parent.parent.parent / "data")
+DATA_DIR = str(CONFIG_DATA_DIR)
+
+
+def _open_session() -> Session:
+    from backend.dependencies import SessionLocal
+
+    return SessionLocal()
+
 
 # Common words that shouldn't be extracted as entities when at sentence start
 COMMON_WORDS = {
@@ -56,6 +69,7 @@ class GraphService:
             user_id: The user ID for which to create/access the graph.
         """
         self.user_id = user_id
+        self._account_identity = self._get_account_identity()
         self._ensure_data_directory()
         self.graph = self._load_or_create_graph()
         logger.info(f"GraphService initialized for user {user_id}")
@@ -70,14 +84,34 @@ class GraphService:
         """Get the path to this user's graph file."""
         return os.path.join(DATA_DIR, f"user_{self.user_id}_graph.json")
 
+    def _get_account_identity(self) -> Optional[str]:
+        """Resolve an immutable account incarnation from SQL, never a file."""
+        try:
+            with _open_session() as db:
+                created_at = db.execute(
+                    select(User.created_at).where(User.id == self.user_id)
+                ).scalar_one_or_none()
+            if created_at is None:
+                return None
+            identity = f"{self.user_id}:{created_at.isoformat(timespec='microseconds')}"
+            return hashlib.sha256(identity.encode()).hexdigest()
+        except Exception as e:
+            logger.warning(f"Unable to verify graph account identity: {e}")
+            return None
+
     def _load_or_create_graph(self) -> nx.DiGraph:
         """Load existing graph from file or create a new one."""
         graph_path = self._get_graph_path()
 
-        if os.path.exists(graph_path):
+        if self._account_identity is not None and os.path.exists(graph_path):
             try:
                 with open(graph_path, "r") as f:
                     data = json.load(f)
+                # Legacy graphs have no trustworthy account provenance. Never
+                # adopt them based on a filename or a reused numeric user ID.
+                if data.get("graph", {}).get("account_identity") != self._account_identity:
+                    logger.warning(f"Ignoring unverified graph for user {self.user_id}")
+                    return nx.DiGraph()
                 graph = nx.node_link_graph(data)
                 logger.info(
                     f"Loaded graph for user {self.user_id}: "
@@ -303,7 +337,29 @@ class GraphService:
         graph_path = self._get_graph_path()
 
         try:
+            if (
+                self._account_identity is None
+                or self._get_account_identity() != self._account_identity
+            ):
+                raise ValueError("Cannot save graph for an unverified account")
+            if os.path.exists(graph_path):
+                try:
+                    with open(graph_path, "r") as f:
+                        existing = json.load(f)
+                    verified = (
+                        existing.get("graph", {}).get("account_identity")
+                        == self._account_identity
+                    )
+                except (ValueError, AttributeError):
+                    verified = False
+                if not verified:
+                    quarantine_path = (
+                        f"{graph_path}.quarantine-{uuid4().hex}"
+                    )
+                    os.rename(graph_path, quarantine_path)
+                    logger.warning(f"Quarantined unverified graph for user {self.user_id}")
             data = nx.node_link_data(self.graph)
+            data["graph"]["account_identity"] = self._account_identity
             with open(graph_path, "w") as f:
                 json.dump(data, f, indent=2)
             logger.info(

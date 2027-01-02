@@ -53,7 +53,7 @@ from backend.services.docker_service import (
 )
 from backend.services.service_manager import ServiceManager
 from backend.services.runner.service import get_runner_service
-from backend.services.vector_quarantine import quarantine_user_collection
+from backend.services.vector_quarantine import retry_vector_cleanups, schedule_user_cleanup
 from backend.schemas.persona import PersonaCreate, PersonaUpdate, PersonaResponse
 from backend.utils.rate_limit import reset_attempts
 
@@ -123,34 +123,25 @@ def shutdown_docker_service() -> None:
     _service_manager.close()
 
 
-def _cleanup_deleted_user_data(user_id: int) -> None:
+def _cleanup_deleted_user_data(user_id: int, engine) -> None:
     """Invalidate pending work and isolate persistent data for a deleted user."""
-    try:
-        runner = get_runner_service()
-        runner.tasks.invalidate_user(user_id)
-        runner.previews.invalidate_user(user_id)
-    except Exception:
-        logger.warning("Pending work invalidation failed for user_id=%s", user_id)
+    def cleanup_local() -> None:
+        try:
+            runner = get_runner_service()
+            runner.tasks.invalidate_user(user_id)
+            runner.previews.invalidate_user(user_id)
+        except Exception:
+            logger.warning("Pending work invalidation failed for user_id=%s", user_id)
+
+        try:
+            (Path(DATA_DIR) / f"user_{user_id}_graph.json").unlink(missing_ok=True)
+        except OSError:
+            logger.warning("Graph cleanup failed for user_id=%s", user_id)
 
     try:
-        (Path(DATA_DIR) / f"user_{user_id}_graph.json").unlink(missing_ok=True)
-    except OSError:
-        logger.warning("Graph cleanup failed for user_id=%s", user_id)
-
-    try:
-        chroma = get_chroma_client()
-        if chroma is None:
-            logger.warning("ChromaDB cleanup unavailable for user_id=%s", user_id)
-            return
-        for kind in ("documents", "messages"):
-            try:
-                quarantine_user_collection(chroma, user_id, kind)
-            except Exception:
-                logger.warning(
-                    "ChromaDB cleanup failed for user_id=%s collection=%s",
-                    user_id,
-                    kind,
-                )
+        retry_vector_cleanups(
+            engine, get_chroma_client(), after_delete=(user_id, cleanup_local)
+        )
     except Exception:
         logger.warning("ChromaDB cleanup unavailable for user_id=%s", user_id)
 
@@ -283,9 +274,10 @@ def delete_user(
     )
     db.query(Session).filter(Session.user_id == owner_id).delete()
 
-    _cleanup_deleted_user_data(owner_id)
+    schedule_user_cleanup(db, owner_id)
     db.delete(user)
     db.commit()
+    _cleanup_deleted_user_data(owner_id, db.get_bind())
     AuditService(db).record(
         "user.delete", user=admin, resource_type="user", resource_id=owner_id,
         ip_address=client_ip(http_request),

@@ -31,8 +31,9 @@ after each step of a random two-user action sequence.
 - Rule 1 is an application rule. Handlers and services filter by the
   authenticated user on the same statement or transaction as the read or
   write. SQLite user IDs use `AUTOINCREMENT`, seeded above IDs in live rows
-  and audit history. A pre-migration deleted ID absent from both sources
-  cannot be inferred, so legacy Chroma collections must be quarantined before
+  audit history, Chroma collection names, and graph filenames. A pre-migration
+  deleted ID absent from all retained sources cannot be inferred, so legacy
+  Chroma collections must be quarantined before
   allowing new accounts to be created. Document vector hits are checked
   against current SQL ownership and the row creation timestamp.
 - Rule 2 is a schema rule with a historical limit. SQLite

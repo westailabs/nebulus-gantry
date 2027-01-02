@@ -77,12 +77,24 @@ needs its own backup procedure.
 
 On startup the API enables SQLite foreign keys and runs the user-ID and chat
 integrity migrations. SQLite user IDs are rebuilt with `AUTOINCREMENT`,
-seeded from live and audited IDs. The chat migration rebuilds `conversations`
-and `messages` with `AUTOINCREMENT`, adds `ON DELETE CASCADE` from messages to
+seeded from live and audited IDs, pending cleanup IDs, Chroma collection names
+(including recognized quarantines), and graph filenames. PostgreSQL user
+sequences must be ascending, non-cycling, and use `CACHE 1` for safe reseeding.
+The chat migration rebuilds `conversations` and `messages` with `AUTOINCREMENT`,
+adds `ON DELETE CASCADE` from messages to
 conversations, quarantines pre-existing orphaned messages into
 `orphaned_messages`, and clears dangling `conversations.persona_id` values.
 Back up the live database first, then run the read-only preflight on a copy.
 Do not drop quarantine tables without separate human review.
+
+Before accepting new accounts, startup scans Chroma and the graph data directory,
+updates the user sequence, and queues orphaned Chroma collections for quarantine.
+If scanning, sequence migration, or queueing fails, existing users can still
+sign in, but account creation returns HTTP 503. Check Chroma, data directory
+access, and sequence configuration, then restart Gantry to retry; inspect the
+startup error type in the logs.
+Individual failed quarantine renames remain queued and are retried on startup or
+subsequent cleanup. Do not remove the queue or quarantine data without review.
 
 Stop Gantry and all writers, take both database and Chroma backups, and run
 the chat preflight against a copy. Then inspect the reindex plan and apply it
@@ -95,8 +107,9 @@ PYTHONPATH=. python3 -m backend.scripts.reindex_documents --apply
 
 Apply mode migrates SQLite user IDs, preserves legacy Chroma collections
 under quarantine, and rebuilds active document collections from SQL-backed
-chunks. Documents uploaded before the chunk cache existed must be uploaded
-again before they can be reindexed. Never run apply before the backup and
+chunks. The dry run lists document IDs and filenames requiring re-upload by
+user. Apply marks these documents as needing re-upload; their owners must
+upload them again. Never run apply before the backup and
 preflight review. Full migration and rollback details are in
 [chat schema migration](security/chat-schema-migration.md).
 

@@ -14,6 +14,7 @@ from backend.models.instance_setting import InstanceSetting
 from backend.models.persona_tool_allowlist import PersonaToolAllowlist
 from backend.models.user_preference import UserPreference
 from backend.models.chat_id_high_water import ChatIdHighWater
+from backend.models.pending_vector_cleanup import PendingVectorCleanup
 
 
 @event.listens_for(Conversation, "after_insert")
@@ -36,4 +37,5 @@ __all__ = [
     "PersonaToolAllowlist",
     "UserPreference",
     "ChatIdHighWater",
+    "PendingVectorCleanup",
 ]
