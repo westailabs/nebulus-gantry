@@ -1,4 +1,4 @@
-import { fireEvent, render, screen } from '@testing-library/react';
+import { act, fireEvent, render, screen } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { KnowledgeVault } from '../KnowledgeVault';
 import { useConfigStore } from '../../stores/configStore';
@@ -30,10 +30,11 @@ describe('Knowledge Vault upload size', () => {
       error: null,
       uploadDocument,
       fetchCollections: vi.fn(),
+      fetchDocuments: vi.fn(),
     } as never);
   });
 
-  it('rejects a file larger than 25 MiB before upload and allows exactly 25 MiB', () => {
+  it('rejects a file larger than 25 MiB before upload and allows exactly 25 MiB', async () => {
     render(<KnowledgeVault />);
     fireEvent.click(screen.getByRole('button', { name: /Knowledge Vault/ }));
     const input = document.querySelector('input[type="file"]') as HTMLInputElement;
@@ -44,8 +45,10 @@ describe('Knowledge Vault upload size', () => {
     expect(uploadDocument).not.toHaveBeenCalled();
     expect(showError).toHaveBeenCalledWith(UPLOAD_TOO_LARGE_MESSAGE);
 
-    fireEvent.change(input, {
-      target: { files: [fileOfSize('exact.pdf', MAX_UPLOAD_BYTES)] },
+    await act(async () => {
+      fireEvent.change(input, {
+        target: { files: [fileOfSize('exact.pdf', MAX_UPLOAD_BYTES)] },
+      });
     });
     expect(uploadDocument).toHaveBeenCalledTimes(1);
     expect(uploadDocument.mock.calls[0][0].name).toBe('exact.pdf');

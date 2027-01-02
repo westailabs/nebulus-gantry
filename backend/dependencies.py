@@ -4,10 +4,55 @@ from sqlalchemy.orm import Session as DBSession
 from sqlalchemy import inspect, text
 
 from backend.database import get_engine, get_session_maker, Base
-from backend.config import Settings
+from backend.config import DATA_DIR, Settings
+from backend.chat_schema import migrate_chat_integrity
+from backend.user_schema import collect_user_id_evidence, migrate_user_id_autoincrement
 import backend.models  # noqa: F401  (register all tables, incl. audit_events)
 
 logger = logging.getLogger(__name__)
+
+_user_creation_ready = False
+
+
+class UserCreationUnavailable(RuntimeError):
+    """User IDs are not safe to allocate until startup evidence is scanned."""
+
+
+def disable_user_creation() -> None:
+    global _user_creation_ready
+    _user_creation_ready = False
+
+
+def require_user_creation_ready() -> None:
+    if not _user_creation_ready:
+        raise UserCreationUnavailable(
+            "User creation is unavailable until Chroma and graph data are scanned. "
+            "Check Chroma, graph data access, and the database sequence, then restart Gantry."
+        )
+
+
+def initialize_user_creation_safety() -> bool:
+    """Scan persisted IDs and quarantine orphaned collections before creating users."""
+    global _user_creation_ready
+    disable_user_creation()
+    try:
+        from backend.services.chroma_pool import get_chroma_client
+        from backend.services.vector_quarantine import quarantine_orphaned_collections
+
+        client = get_chroma_client()
+        evidence = collect_user_id_evidence(chroma_client=client, graph_dir=DATA_DIR)
+        migrate_user_id_autoincrement(engine, evidence_user_ids=evidence)
+        quarantine_orphaned_collections(engine, client)
+    except Exception as exc:
+        logger.error(
+            "User creation disabled: could not scan user ID evidence or quarantine "
+            "orphaned collections. Check Chroma, data directory access, and database "
+            "sequence configuration, then restart Gantry. Error type: %s", type(exc).__name__,
+        )
+        return False
+    _user_creation_ready = True
+    logger.info("User ID evidence scan completed; user creation enabled")
+    return True
 
 
 def migrate_add_pinned_column(engine) -> None:
@@ -100,6 +145,7 @@ migrate_add_pinned_column(engine)
 migrate_add_knowledge_vault_columns(engine)
 migrate_add_message_sources_column(engine)
 migrate_ensure_user_preferences_table(engine)
+migrate_chat_integrity(engine)
 
 
 def seed_default_personas(session_factory) -> None:

@@ -57,9 +57,21 @@ is enabled. Protected routes resolve the current user from that session.
 
 Documents and conversations include a user ID. Document collections, reads,
 searches, and deletes are filtered by the authenticated user. Task reads are
-limited to the creator and admins; task mutations require an admin. This
-documents those code paths, not a proof that every resource in the application
-is isolated.
+limited to the creator and admins; task mutations require an admin. Chat data
+must also obey the numbered rules in [chat data invariants](security/invariants.md):
+cross-user isolation, no reuse of deleted conversation or message IDs, no
+orphaned messages after a conversation delete, and owner/`created_at` scoping
+on conversation and message reads and writes. SQLite connections enable
+foreign keys, and `messages.conversation_id` cascades on conversation delete.
+Existing databases are upgraded by the startup migration described in
+[chat schema migration](security/chat-schema-migration.md).
+SQLite user IDs also use `AUTOINCREMENT`, seeded from retained audit IDs.
+Document search and chunk reads require a current SQL-owned document and
+matching owner/creation metadata in the vector result. Legacy per-user Chroma
+collections must be quarantined and rebuilt with
+`python3 -m backend.scripts.reindex_documents --apply`; SQL-backed chunks
+support future reindexing, while older documents without cached chunks must
+be uploaded again.
 
 ## Document upload and extraction
 

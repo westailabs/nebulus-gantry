@@ -33,6 +33,8 @@ the guarded Compose development setup.
   work.
 - [Local testing](local-testing.md)
 - [Login rate limiting](login-rate-limiting.md)
+- [Chat data invariants](security/invariants.md)
+- [Chat schema migration](security/chat-schema-migration.md)
 - [Feature template](feature_template.md)
 - [Wiki publishing guide](wiki-publish-guide.md)
 - [Wiki sync script](sync-wiki.sh) — script, not a Markdown guide.

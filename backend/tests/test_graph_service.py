@@ -9,22 +9,43 @@ Tests cover:
 """
 import json
 import os
-import tempfile
+from datetime import datetime
+from pathlib import Path
 import pytest
-from unittest.mock import patch  # noqa: F401
+from unittest.mock import MagicMock, patch
 
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker
+
+import backend.models  # noqa: F401
+from backend.database import Base
+from backend.models.user import User
 import backend.services.graph_service as graph_service_module
 from backend.services.graph_service import GraphService
 
 
+@pytest.fixture(autouse=True)
+def graph_db(monkeypatch):
+    engine = create_engine("sqlite:///:memory:")
+    Base.metadata.create_all(engine)
+    factory = sessionmaker(bind=engine)
+    monkeypatch.setattr(graph_service_module, "_open_session", factory)
+    with factory() as db:
+        for user_id in (1, 2, 42):
+            db.add(User(
+                id=user_id, email=f"user{user_id}@example.com", display_name="Test",
+                password_hash="test", created_at=datetime(2024, 1, 1),
+            ))
+        db.commit()
+    yield factory
+    engine.dispose()
+
+
 @pytest.fixture
-def temp_data_dir():
+def temp_data_dir(tmp_path, monkeypatch):
     """Create a temporary directory and patch DATA_DIR to use it."""
-    with tempfile.TemporaryDirectory() as tmpdir:
-        original_data_dir = graph_service_module.DATA_DIR
-        graph_service_module.DATA_DIR = tmpdir
-        yield tmpdir
-        graph_service_module.DATA_DIR = original_data_dir
+    monkeypatch.setattr(graph_service_module, "DATA_DIR", str(tmp_path))
+    return str(tmp_path)
 
 
 class TestGraphServiceInit:
@@ -44,7 +65,7 @@ class TestGraphServiceInit:
         graph_data = {
             "directed": True,
             "multigraph": False,
-            "graph": {},
+            "graph": {"account_identity": GraphService(42)._account_identity},
             "nodes": [
                 {"id": "Alice", "type": "person"},
                 {"id": "Project X", "type": "project"}
@@ -64,17 +85,12 @@ class TestGraphServiceInit:
         assert "Alice" in service.graph.nodes
         assert "Project X" in service.graph.nodes
 
-    def test_init_creates_data_directory_if_missing(self):
+    def test_init_creates_data_directory_if_missing(self, temp_data_dir, monkeypatch):
         """Test that initialization creates the data directory if it doesn't exist."""
-        with tempfile.TemporaryDirectory() as tmpdir:
-            data_dir = os.path.join(tmpdir, "nonexistent_data")
-            original_data_dir = graph_service_module.DATA_DIR
-            graph_service_module.DATA_DIR = data_dir
-            try:
-                GraphService(user_id=42)
-                assert os.path.exists(data_dir)
-            finally:
-                graph_service_module.DATA_DIR = original_data_dir
+        data_dir = os.path.join(temp_data_dir, "nonexistent_data")
+        monkeypatch.setattr(graph_service_module, "DATA_DIR", data_dir)
+        GraphService(user_id=42)
+        assert os.path.exists(data_dir)
 
 
 class TestExtractEntities:
@@ -303,6 +319,119 @@ class TestSaveLoad:
 
         assert "Charlie" in reload2.graph.nodes
         assert "Alice" not in reload2.graph.nodes
+
+    @pytest.mark.parametrize("marker", [None, 42, "42", "unrelated-account"])
+    def test_legacy_or_wrong_identity_graph_is_not_adopted(self, temp_data_dir, marker):
+        graph_file = os.path.join(temp_data_dir, "user_42_graph.json")
+        with open(graph_file, "w") as f:
+            json.dump({
+                "directed": True, "multigraph": False,
+                "graph": {} if marker is None else {"account_identity": marker},
+                "nodes": [{"id": "Previous owner's secret"}], "edges": [],
+            }, f)
+        original_bytes = Path(graph_file).read_bytes()
+        service = GraphService(42)
+        assert service.graph.number_of_nodes() == 0
+        # Saving new facts must not stamp or adopt the old file's contents.
+        service.add_fact("New", "knows", "Account")
+        service.save()
+        assert set(GraphService(42).graph.nodes) == {"New", "Account"}
+        quarantined = list(Path(temp_data_dir).glob("user_42_graph.json.quarantine-*"))
+        assert len(quarantined) == 1
+        assert quarantined[0].read_bytes() == original_bytes
+
+    def test_account_id_reuse_rejects_preexisting_verified_graph(self, temp_data_dir, graph_db):
+        original = GraphService(42)
+        original.add_fact("Previous", "owns", "Secret")
+        original.save()
+        with graph_db() as db:
+            db.delete(db.get(User, 42))
+            db.flush()
+            db.add(User(
+                id=42, email="replacement@example.com", display_name="Replacement",
+                password_hash="test", created_at=datetime(2024, 1, 2),
+            ))
+            db.commit()
+        replacement = GraphService(42)
+        assert replacement._account_identity != original._account_identity
+        assert replacement.get_related("Previous") == []
+        with pytest.raises(ValueError, match="unverified account"):
+            original.save()
+
+    def test_corrupt_graph_is_preserved_before_new_save(self, temp_data_dir):
+        graph_file = Path(temp_data_dir) / "user_42_graph.json"
+        graph_file.write_text("unreadable legacy graph")
+        service = GraphService(42)
+        service.add_fact("New", "knows", "Account")
+        service.save()
+        quarantined = list(Path(temp_data_dir).glob("user_42_graph.json.quarantine-*"))
+        assert quarantined[0].read_text() == "unreadable legacy graph"
+        assert set(GraphService(42).graph.nodes) == {"New", "Account"}
+
+    def test_failed_quarantine_does_not_overwrite_legacy_graph(self, temp_data_dir, monkeypatch):
+        graph_file = Path(temp_data_dir) / "user_42_graph.json"
+        graph_file.write_text("unreadable legacy graph")
+        service = GraphService(42)
+        monkeypatch.setattr(graph_service_module.os, "rename", MagicMock(side_effect=OSError("Denied")))
+        with pytest.raises(OSError, match="Denied"):
+            service.save()
+        assert graph_file.read_text() == "unreadable legacy graph"
+
+    def test_identity_is_stable_across_profile_and_password_changes(self, temp_data_dir, graph_db):
+        service = GraphService(42)
+        service.add_fact("Alice", "knows", "Bob")
+        service.save()
+        with graph_db() as db:
+            user = db.get(User, 42)
+            user.email = "changed@example.com"
+            user.password_hash = "changed"
+            user.display_name = "Renamed"
+            db.commit()
+        assert GraphService(42).get_related("Alice")[0]["connected_entity"] == "Bob"
+
+    @pytest.mark.parametrize("missing_user", [True, False])
+    def test_missing_account_or_creation_time_cannot_load_or_save(self, temp_data_dir, graph_db, missing_user):
+        service = GraphService(42)
+        service.add_fact("Private", "knows", "Data")
+        service.save()
+        with graph_db() as db:
+            user = db.get(User, 42)
+            if missing_user:
+                db.delete(user)
+            else:
+                user.created_at = None
+            db.commit()
+        with patch("backend.services.graph_service.open", create=True) as file_open:
+            unverified = GraphService(42)
+            assert unverified.graph.number_of_nodes() == 0
+            with pytest.raises(ValueError, match="unverified account"):
+                unverified.save()
+            file_open.assert_not_called()
+
+    def test_sql_error_does_not_read_or_overwrite_existing_graph(self, temp_data_dir, monkeypatch):
+        service = GraphService(42)
+        service.add_fact("Private", "knows", "Data")
+        service.save()
+        monkeypatch.setattr(
+            graph_service_module, "_open_session",
+            MagicMock(side_effect=RuntimeError("SQL unavailable")),
+        )
+        with patch("backend.services.graph_service.open", create=True) as file_open:
+            unverified = GraphService(42)
+            assert unverified.get_related("Private") == []
+            with pytest.raises(ValueError, match="unverified account"):
+                unverified.save()
+            file_open.assert_not_called()
+
+    def test_graph_copied_between_accounts_is_rejected(self, temp_data_dir):
+        source = GraphService(1)
+        source.add_fact("Private", "knows", "Data")
+        source.save()
+        with open(source._get_graph_path()) as f:
+            data = json.load(f)
+        with open(os.path.join(temp_data_dir, "user_2_graph.json"), "w") as f:
+            json.dump(data, f)
+        assert GraphService(2).graph.number_of_nodes() == 0
 
 
 class TestEntityTypes:

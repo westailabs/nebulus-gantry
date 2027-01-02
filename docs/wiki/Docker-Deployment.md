@@ -725,18 +725,35 @@ docker compose up -d
 **Before updating:**
 
 ```bash
-# 1. Backup database
-cp data/gantry.db data/gantry.db.backup
+# 1. Backup database (SQLite backup API; do not copy a live file with cp)
+sqlite3 data/gantry.db ".backup data/gantry.db.backup"
+# or: sqlite3 data/gantry.db "VACUUM INTO 'data/gantry.db.backup'"
 
-# 2. Test migration (dry run)
-docker compose run --rm backend alembic upgrade head --sql
+# 2. Run read-only chat integrity preflight against a copy of the backup
+PYTHONPATH=. python3 -c "
+from backend.database import get_engine
+from backend.chat_schema import preflight_chat_integrity
+engine = get_engine('sqlite:////absolute/path/to/gantry-copy.db')
+print(preflight_chat_integrity(engine))
+"
 
-# 3. Apply migration
-docker compose run --rm backend alembic upgrade head
+# 3. Review the report. Startup applies the user-ID and chat integrity migrations.
 
-# 4. Restart services
+# 4. Stop Gantry and all writers. Back up Chroma, then inspect the reindex plan
+PYTHONPATH=. python3 -m backend.scripts.reindex_documents
+
+# 5. Before restarting Gantry or creating accounts, quarantine and rebuild
+PYTHONPATH=. python3 -m backend.scripts.reindex_documents --apply
+
+# 6. Restart services
 docker compose restart backend
 ```
+
+Legacy vector collections are renamed into quarantine rather than deleted.
+Unverified legacy vectors must not be restored to active collections. Database
+rollback requires restoring its pre-migration backup. Older document rows have
+no SQL chunk cache; owners must re-upload those documents. The dry-run report
+lists the affected document IDs and filenames by user.
 
 ---
 

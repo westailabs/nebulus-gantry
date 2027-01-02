@@ -2,6 +2,7 @@ import asyncio
 import logging
 import threading
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import AsyncGenerator, Callable, Generator, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
@@ -11,6 +12,12 @@ from sqlalchemy.orm import Session as DBSession
 from starlette.types import Receive, Scope, Send
 
 from backend.dependencies import get_db
+from backend.config import DATA_DIR
+from backend.models.collection import Collection
+from backend.models.conversation import Conversation
+from backend.models.document import Document
+from backend.models.message import Message
+from backend.models.persona import Persona
 from backend.models.session import Session
 from backend.models.user import User
 from backend.routers.auth import get_current_user
@@ -33,6 +40,7 @@ from backend.schemas.admin import (
     ChatToolsPersonaAllowlistUpdate,
 )
 from backend.services import audit_service
+from backend.services.chroma_pool import get_chroma_client
 from backend.services.audit_service import AuditService, client_ip, event_to_dict, events_to_csv
 from backend.services.auth_service import AuthService, hash_password
 from backend.services.model_service import ModelService
@@ -44,6 +52,8 @@ from backend.services.docker_service import (
     try_acquire_log_stream_slot,
 )
 from backend.services.service_manager import ServiceManager
+from backend.services.runner.service import get_runner_service
+from backend.services.vector_quarantine import retry_vector_cleanups, schedule_user_cleanup
 from backend.schemas.persona import PersonaCreate, PersonaUpdate, PersonaResponse
 from backend.utils.rate_limit import reset_attempts
 
@@ -111,6 +121,29 @@ def _unavailable_detail() -> str:
 def shutdown_docker_service() -> None:
     """Close service management clients on application shutdown."""
     _service_manager.close()
+
+
+def _cleanup_deleted_user_data(user_id: int, engine) -> None:
+    """Invalidate pending work and isolate persistent data for a deleted user."""
+    def cleanup_local() -> None:
+        try:
+            runner = get_runner_service()
+            runner.tasks.invalidate_user(user_id)
+            runner.previews.invalidate_user(user_id)
+        except Exception:
+            logger.warning("Pending work invalidation failed for user_id=%s", user_id)
+
+        try:
+            (Path(DATA_DIR) / f"user_{user_id}_graph.json").unlink(missing_ok=True)
+        except OSError:
+            logger.warning("Graph cleanup failed for user_id=%s", user_id)
+
+    try:
+        retry_vector_cleanups(
+            engine, get_chroma_client(), after_delete=(user_id, cleanup_local)
+        )
+    except Exception:
+        logger.warning("ChromaDB cleanup unavailable for user_id=%s", user_id)
 
 
 MAX_AUDIT_EXPORT_ROWS = 100_000
@@ -210,16 +243,55 @@ def delete_user(
     user = db.query(User).filter(User.id == user_id).first()
     if not user:
         raise HTTPException(status_code=404, detail="User not found")
-    # Delete associated sessions first to avoid FK constraint violations
-    db.query(Session).filter(Session.user_id == user_id).delete()
-    email, role = user.email, user.role
+    owner_id = int(user.id)
+    email = user.email
+    role = user.role
+    # Conversations and sessions have no ON DELETE CASCADE, so remove them
+    # before the user row. Messages cascade from conversations.
+    conv_ids = [
+        row[0]
+        for row in db.query(Conversation.id)
+        .filter(Conversation.user_id == owner_id)
+        .all()
+    ]
+    message_count = 0
+    conversation_count = 0
+    if conv_ids:
+        message_count = db.query(Message).filter(Message.conversation_id.in_(conv_ids)).delete(
+            synchronize_session=False
+        )
+        conversation_count = db.query(Conversation).filter(Conversation.user_id == owner_id).delete(
+            synchronize_session=False
+        )
+    document_count = db.query(Document).filter(Document.user_id == owner_id).delete(
+        synchronize_session=False
+    )
+    collection_count = db.query(Collection).filter(Collection.user_id == owner_id).delete(
+        synchronize_session=False
+    )
+    persona_count = db.query(Persona).filter(Persona.user_id == owner_id).delete(
+        synchronize_session=False
+    )
+    db.query(Session).filter(Session.user_id == owner_id).delete()
+
+    schedule_user_cleanup(db, owner_id)
     db.delete(user)
     db.commit()
+    _cleanup_deleted_user_data(owner_id, db.get_bind())
     AuditService(db).record(
-        "user.delete", user=admin, resource_type="user", resource_id=user_id,
-        ip_address=client_ip(http_request), detail={"email": email, "role": role},
+        "user.delete", user=admin, resource_type="user", resource_id=owner_id,
+        ip_address=client_ip(http_request),
+        detail={
+            "conversation_ids": conv_ids,
+            "conversations": conversation_count,
+            "messages": message_count,
+            "documents": document_count,
+            "collections": collection_count,
+            "personas": persona_count,
+            "role": role,
+        },
     )
-    return DeleteUserResponse(message=f"User {user.email} deleted")
+    return DeleteUserResponse(message=f"User {email} deleted")
 
 
 # ── Service Management ───────────────────────────────────────────────────────

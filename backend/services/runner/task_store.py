@@ -117,6 +117,24 @@ class TaskStore:
             items = list(self._tasks.values())
         return sorted(items, key=lambda t: t.created_at, reverse=True)
 
+    def invalidate_user(self, user_id: int) -> int:
+        """Fail pending tasks owned by a deleted user."""
+        changed = 0
+        with self._lock:
+            for task in self._tasks.values():
+                if task.created_by == user_id and task.status in (
+                    STATUS_CREATED,
+                    STATUS_PLANNED,
+                ):
+                    task.status = STATUS_FAILED
+                    task.error = "Task invalidated because its owner was deleted."
+                    task.preview_id = None
+                    task.updated_at = _now()
+                    changed += 1
+            if changed:
+                self._persist()
+        return changed
+
     def clear(self) -> None:
         with self._lock:
             self._tasks.clear()

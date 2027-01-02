@@ -104,8 +104,13 @@ Role: user
    - Account deleted from database
    - All conversations deleted
    - All sessions invalidated
-   - All documents deleted
-   - All memories erased from ChromaDB
+   - Owned documents, collections, and personas deleted
+   - Pending tasks and previews are invalidated, and the user's graph file is
+     removed.
+   - Per-user ChromaDB document and memory collections are renamed into
+     quarantine, not deleted. Failures are logged without document text.
+     SQLite user IDs are not reused, and SQL ownership checks prevent stale
+     document chunks from being returned.
 
 **Cannot delete:**
 

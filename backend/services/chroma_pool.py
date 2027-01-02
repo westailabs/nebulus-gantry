@@ -38,7 +38,7 @@ def get_vector_client():
             f"ChromaDB connected via VectorClient (mode={settings.get('mode')})"
         )
     except Exception as e:
-        logger.warning(f"ChromaDB unavailable: {e}")
+        logger.warning("ChromaDB unavailable (error type: %s)", type(e).__name__)
         _vector_client = None
 
     return _vector_client

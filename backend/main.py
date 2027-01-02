@@ -2,8 +2,10 @@ from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 
 from backend.config import CORS_ALLOW_CREDENTIALS, log_transport_warnings, settings, validate_cors_config
+from backend.dependencies import UserCreationUnavailable
 from backend.routers import (
     admin, auth, chat, config, csv, documents, health, mcp, models, orchestrator, overlord, personas, preferences, suggestions, tasks,
 )
@@ -26,6 +28,9 @@ async def lifespan(app: FastAPI):
 
         if (os.getenv("GANTRY_RUNNER_TOKEN") or os.getenv("GANTRY_APPLY_TOKEN") or "").strip():
             raise
+    from backend.dependencies import disable_user_creation, initialize_user_creation_safety
+
+    initialize_user_creation_safety()
     # Plumb R4-2: close orphan pending apply_result rows left by crashes / old bugs.
     try:
         from backend.dependencies import SessionLocal
@@ -41,12 +46,21 @@ async def lifespan(app: FastAPI):
     from backend.services.gantry_help import check_help_doc_at_startup
 
     check_help_doc_at_startup()
-    yield
-    close_chroma_client()
-    admin.shutdown_docker_service()
+    try:
+        yield
+    finally:
+        disable_user_creation()
+        close_chroma_client()
+        admin.shutdown_docker_service()
 
 
 app = FastAPI(title="Nebulus Gantry", version=APP_VERSION, lifespan=lifespan)
+
+
+@app.exception_handler(UserCreationUnavailable)
+async def user_creation_unavailable_handler(_request, exc: UserCreationUnavailable):
+    return JSONResponse(status_code=503, content={"detail": str(exc)})
+
 
 # CORS. Fails fast (import time, so uvicorn exits) if '*' is combined with credentials.
 validate_cors_config(settings.cors_origins, CORS_ALLOW_CREDENTIALS, settings.https_enabled)

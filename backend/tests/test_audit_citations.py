@@ -380,14 +380,47 @@ class TestDocumentServiceSources:
 
     def test_get_chunk_text(self, db):
         from backend.services.document_service import DocumentService
+        from backend.models.document import Document
+        from backend.models.user import User
+
+        user = User(
+            email="chunk-owner@example.com",
+            password_hash="x",
+            display_name="Owner",
+            role="user",
+        )
+        db.add(user)
+        db.flush()
+        document = Document(
+            user_id=user.id,
+            filename="owned.txt",
+            content_type="text/plain",
+            file_size=1,
+            status="ready",
+        )
+        db.add(document)
+        db.commit()
+        db.refresh(document)
         svc = DocumentService(db)
         coll = MagicMock()
-        coll.get.return_value = {"ids": ["doc_3_chunk_1"], "documents": ["chunk text"]}
+        coll.get.return_value = {
+            "ids": [f"doc_{document.id}_chunk_1"],
+            "documents": ["chunk text"],
+            "metadatas": [{
+                "user_id": user.id,
+                "document_created_at": document.created_at.isoformat(),
+            }],
+        }
         svc._vector_client = MagicMock()
         svc._vector_client.get_or_create_collection.return_value = coll
         svc._chroma_available = True
-        assert svc.get_chunk_text(user_id=1, document_id=3, chunk_index=1) == "chunk text"
-        coll.get.assert_called_once_with(ids=["doc_3_chunk_1"])
+        assert svc.get_chunk_text(
+            user_id=user.id, document_id=document.id, chunk_index=1
+        ) == "chunk text"
+        coll.get.assert_called_once_with(
+            ids=[f"doc_{document.id}_chunk_1"],
+            include=["documents", "metadatas"],
+        )
 
 
 # ── Reasoning stripping ─────────────────────────────────────────────────────

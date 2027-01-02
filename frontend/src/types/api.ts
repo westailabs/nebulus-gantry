@@ -198,7 +198,7 @@ export interface Document {
   content_type: string;
   file_size: number;
   chunk_count: number;
-  status: 'processing' | 'ready' | 'failed';
+  status: 'processing' | 'ready' | 'failed' | 'needs_reupload' | 'reindex_pending';
   error_message: string | null;
   collection_id: number | null;
   created_at: string;

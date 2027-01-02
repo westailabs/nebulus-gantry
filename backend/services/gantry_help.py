@@ -51,6 +51,9 @@ def help_doc_text() -> str:
     return help_doc_path().read_text(encoding="utf-8")
 
 
+_clear_help_doc_text_cache = help_doc_text.cache_clear
+
+
 def _extract_about_section(doc: str) -> str:
     start = doc.find(ABOUT_START)
     end = doc.find(ABOUT_END)
@@ -77,7 +80,7 @@ def about_gantry_block() -> str:
 
 def clear_help_cache() -> None:
     """Drop cached help text. Used by tests that rewrite the doc."""
-    help_doc_text.cache_clear()
+    _clear_help_doc_text_cache()
     about_gantry_block.cache_clear()
 
 

@@ -119,6 +119,59 @@ def get_chat_service(db: DBSession = Depends(get_db)) -> ChatService:
     return ChatService(db)
 
 
+def _search_owned_messages(db: DBSession, user_id: int, query: str) -> list[SearchResult]:
+    """Search the caller's messages in one join so a delete cannot retarget a hit."""
+    from sqlalchemy import or_
+
+    rows = (
+        db.query(Message, Conversation)
+        .join(Conversation, Message.conversation_id == Conversation.id)
+        .filter(
+            Conversation.user_id == user_id,
+            or_(
+                Message.content.ilike(f"%{query}%"),
+                Conversation.title.ilike(f"%{query}%"),
+            ),
+        )
+        .order_by(Message.created_at.desc())
+        .limit(20)
+        .all()
+    )
+    results = []
+    for msg, conversation in rows:
+        if conversation.user_id != user_id:
+            continue
+        results.append(
+            SearchResult(
+                conversation_id=conversation.id,
+                conversation_title=conversation.title,
+                message_snippet=_search_snippet(msg.content, query),
+                role=msg.role,
+                created_at=msg.created_at,
+            )
+        )
+    return results
+
+
+def _search_snippet(content: str, query: str) -> str:
+    lower_content = content.lower()
+    lower_q = query.lower()
+    idx = lower_content.find(lower_q)
+    if idx != -1:
+        start = max(0, idx - 60)
+        end = min(len(content), idx + len(query) + 60)
+        snippet = content[start:end]
+        if start > 0:
+            snippet = "..." + snippet
+        if end < len(content):
+            snippet = snippet + "..."
+        return snippet
+    snippet = content[:150]
+    if len(content) > 150:
+        snippet += "..."
+    return snippet
+
+
 def build_ltm_context(similar_messages: list, related_facts: list) -> str:
     """Build a context string from long-term memory results.
 
@@ -182,60 +235,7 @@ def search_conversations(
     if not q or not q.strip():
         return SearchResponse(results=[])
 
-    from sqlalchemy import or_
-    from backend.models.message import Message
-    from backend.models.conversation import Conversation
-
-    # Search messages belonging to user's conversations (message content OR title match)
-    results = (
-        chat.db.query(Message)
-        .join(Conversation, Message.conversation_id == Conversation.id)
-        .filter(
-            Conversation.user_id == user.id,
-            or_(
-                Message.content.ilike(f"%{q.strip()}%"),
-                Conversation.title.ilike(f"%{q.strip()}%"),
-            ),
-        )
-        .order_by(Message.created_at.desc())
-        .limit(20)
-        .all()
-    )
-
-    # Build response with snippets
-    search_results = []
-    for msg in results:
-        conversation = msg.conversation
-
-        # Create a snippet around the matched text
-        content = msg.content
-        lower_content = content.lower()
-        lower_q = q.strip().lower()
-        idx = lower_content.find(lower_q)
-        if idx != -1:
-            start = max(0, idx - 60)
-            end = min(len(content), idx + len(q.strip()) + 60)
-            snippet = content[start:end]
-            if start > 0:
-                snippet = "..." + snippet
-            if end < len(content):
-                snippet = snippet + "..."
-        else:
-            snippet = content[:150]
-            if len(content) > 150:
-                snippet += "..."
-
-        search_results.append(
-            SearchResult(
-                conversation_id=conversation.id,
-                conversation_title=conversation.title,
-                message_snippet=snippet,
-                role=msg.role,
-                created_at=msg.created_at,
-            )
-        )
-
-    return SearchResponse(results=search_results)
+    return SearchResponse(results=_search_owned_messages(chat.db, user.id, q.strip()))
 
 
 @router.post("/conversations", response_model=ConversationResponse)
@@ -652,7 +652,11 @@ async def send_message(  # noqa: C901
                         user_id=owner_id,
                         created_at=conversation_created_at,
                     ).id
-                except (ConversationUnavailable, IntegrityError) as exc:
+                except (
+                    ConversationUnavailable,
+                    IntegrityError,
+                    ObjectDeletedError,
+                ) as exc:
                     if not _conversation_gone(exc):
                         chat.db.rollback()
                         raise
@@ -770,6 +774,9 @@ async def send_message(  # noqa: C901
                     temperature=persona_temperature,
                     ip_address=ip,
                 )
+                if not _still_owned():
+                    yield _conversation_missing_event()
+                    return
                 yield f"data: {json.dumps({'content': full_response})}\n\n"
             else:
                 async for chunk in llm.stream_chat(
@@ -926,19 +933,13 @@ def set_conversation_document_scope(
     chat: ChatService = Depends(get_chat_service),
 ):
     """Set the document scope for RAG in a conversation."""
-    conversation = chat.get_conversation(conversation_id, user.id)
+    # Serialize document scope as JSON
+    scope = [item.model_dump() for item in request.document_scope or []]
+    stored_scope = json.dumps(scope) if scope else None
+    conversation = chat.set_document_scope(conversation_id, user.id, stored_scope)
     if not conversation:
         raise HTTPException(status_code=404, detail="Conversation not found")
 
-    # Serialize document scope as JSON
-    scope = [item.model_dump() for item in request.document_scope or []]
-    if scope:
-        conversation.document_scope = json.dumps(scope)
-    else:
-        conversation.document_scope = None
-
-    chat.db.commit()
-    chat.db.refresh(conversation)
     AuditService(chat.db).record(
         "conversation.scope_change", user=user, resource_type="conversation",
         resource_id=conversation_id, ip_address=client_ip(http_request),

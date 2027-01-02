@@ -18,3 +18,11 @@ def _reset_login_rate_limit():
     _reset_store()
     yield
     _reset_store()
+
+
+@pytest.fixture(autouse=True)
+def _allow_user_creation_for_isolated_tests(monkeypatch):
+    """Unrelated tests use isolated databases, not the production startup scan."""
+    from backend import dependencies
+
+    monkeypatch.setattr(dependencies, "_user_creation_ready", True)

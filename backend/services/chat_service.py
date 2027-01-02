@@ -1,9 +1,10 @@
 from datetime import datetime, timezone
 
-from sqlalchemy import exists, insert, literal, select
+from sqlalchemy import case, exists, insert, literal, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session as DBSession
 
+from backend.chat_schema import raise_chat_id_high_water
 from backend.models.conversation import Conversation
 from backend.models.message import Message
 from backend.schemas.utc_datetime import serialize_utc_datetime
@@ -41,9 +42,13 @@ class ChatService:
             persona_id=default.id if default is not None else None,
         )
         self.db.add(conversation)
+        self.db.flush()
+        conv_id = int(conversation.id)
         self.db.commit()
-        self.db.refresh(conversation)
-        return conversation
+        owned = self.get_conversation(conv_id, user_id)
+        if owned is None:
+            raise ConversationUnavailable()
+        return owned
 
     def get_conversations(self, user_id: int) -> list[Conversation]:
         return (
@@ -135,9 +140,19 @@ class ChatService:
         conversation = self.get_conversation(conversation_id, user_id)
         if not conversation:
             return False
-        self.db.delete(conversation)
+        created_at = conversation.created_at
+        owned = _owned_conversation(conversation_id, user_id, created_at)
+        self.db.query(Message).filter(
+            Message.conversation_id == conversation_id,
+            owned,
+        ).delete(synchronize_session=False)
+        deleted = (
+            self.db.query(Conversation)
+            .filter(*_owned_filters(conversation_id, user_id, created_at))
+            .delete(synchronize_session=False)
+        )
         self.db.commit()
-        return True
+        return deleted == 1
 
     def delete_conversation_if_empty(
         self,
@@ -166,12 +181,15 @@ class ChatService:
             updated_at=updated_at,
         ):
             return False
+        created_at = conversation.created_at
+        self._lock_owned_conversation(conversation_id, user_id, created_at)
         has_messages = exists().where(Message.conversation_id == conversation_id)
         deleted = (
             self.db.query(Conversation)
             .filter(
                 Conversation.id == conversation_id,
                 Conversation.user_id == user_id,
+                Conversation.created_at == created_at,
                 Conversation.updated_at == conversation.updated_at,
                 Conversation.title == title,
                 Conversation.pinned == pinned,
@@ -181,16 +199,18 @@ class ChatService:
             )
             .delete(synchronize_session=False)
         )
+        if deleted == 1:
+            still_live = (
+                self.db.query(Conversation.id)
+                .filter(Conversation.id == conversation_id)
+                .first()
+            )
+            if still_live is None:
+                self.db.query(Message).filter(
+                    Message.conversation_id == conversation_id
+                ).delete(synchronize_session=False)
         self.db.commit()
         return deleted == 1
-
-    def update_title(self, conversation_id: int, title: str) -> None:
-        conversation = self.db.query(Conversation).filter(
-            Conversation.id == conversation_id
-        ).first()
-        if conversation:
-            conversation.title = title
-            self.db.commit()
 
     def add_message(
         self,
@@ -209,6 +229,7 @@ class ChatService:
         """
         message_created_at = datetime.now(timezone.utc).replace(tzinfo=None)
         try:
+            self._lock_owned_conversation(conversation_id, user_id, created_at)
             new_id = self._insert_message_row(
                 conversation_id,
                 role,
@@ -217,6 +238,7 @@ class ChatService:
                 created_at,
                 message_created_at,
             )
+            raise_chat_id_high_water(self.db.connection(), "messages", new_id)
             message = self._message_for_owner(
                 new_id, conversation_id, user_id, created_at
             )
@@ -232,8 +254,12 @@ class ChatService:
             if is_foreign_key_violation(exc):
                 raise ConversationUnavailable() from None
             raise
-        self.db.refresh(message)
-        return message
+        owned = self._message_for_owner(
+            new_id, conversation_id, user_id, created_at
+        )
+        if owned is None:
+            raise ConversationUnavailable()
+        return owned
 
     def _insert_message_row(
         self,
@@ -302,13 +328,39 @@ class ChatService:
         role: str,
         content: str,
     ) -> None:
-        conversation = self.get_owned_conversation(conversation_id, user_id, created_at)
-        if conversation is None:
+        now = datetime.now(timezone.utc).replace(tzinfo=None)
+        owned = _owned_filters(conversation_id, user_id, created_at)
+        updated = 0
+        if role == "user":
+            titled = self.db.execute(
+                update(Conversation)
+                .where(*owned, Conversation.title == "New Thread")
+                .values(title=_auto_title(content), updated_at=now)
+            )
+            updated = titled.rowcount or 0
+        if updated != 1:
+            touched = self.db.execute(
+                update(Conversation).where(*owned).values(updated_at=now)
+            )
+            updated = touched.rowcount or 0
+        if updated != 1:
             self.db.rollback()
             raise ConversationUnavailable()
-        conversation.updated_at = datetime.now(timezone.utc).replace(tzinfo=None)
-        if role == "user" and conversation.title == "New Thread":
-            conversation.title = _auto_title(content)
+
+    def _lock_owned_conversation(
+        self,
+        conversation_id: int,
+        user_id: int,
+        created_at: datetime,
+    ) -> None:
+        """Take a row lock on PostgreSQL so concurrent deletes wait."""
+        if _dialect_name(self.db) != "postgresql":
+            return
+        self.db.execute(
+            select(Conversation.id)
+            .where(*_owned_filters(conversation_id, user_id, created_at))
+            .with_for_update()
+        )
 
     def set_message_sources(
         self,
@@ -331,22 +383,47 @@ class ChatService:
         self.db.commit()
         return updated == 1
 
-    def get_messages(self, conversation_id: int) -> list[Message]:
-        return (
-            self.db.query(Message)
-            .filter(Message.conversation_id == conversation_id)
-            .order_by(Message.created_at.asc())
-            .all()
-        )
-
     def toggle_pin(self, conversation_id: int, user_id: int) -> Conversation | None:
-        """Toggle the pinned status of a conversation."""
-        conv = self.get_conversation(conversation_id, user_id)
-        if conv:
-            conv.pinned = not conv.pinned
-            self.db.commit()
-            self.db.refresh(conv)
-        return conv
+        """Toggle pin in one UPDATE scoped to the owner and created_at."""
+        owned = self.get_conversation(conversation_id, user_id)
+        if owned is None:
+            return None
+        created_at = owned.created_at
+        now = datetime.now(timezone.utc).replace(tzinfo=None)
+        result = self.db.execute(
+            update(Conversation)
+            .where(*_owned_filters(conversation_id, user_id, created_at))
+            .values(
+                pinned=case((Conversation.pinned.is_(True), False), else_=True),
+                updated_at=now,
+            )
+        )
+        self.db.commit()
+        if result.rowcount != 1:
+            return None
+        return self.get_owned_conversation(conversation_id, user_id, created_at)
+
+    def set_document_scope(
+        self,
+        conversation_id: int,
+        user_id: int,
+        document_scope: str | None,
+    ) -> Conversation | None:
+        """Write document_scope in one UPDATE scoped to owner and created_at."""
+        owned = self.get_conversation(conversation_id, user_id)
+        if owned is None:
+            return None
+        created_at = owned.created_at
+        now = datetime.now(timezone.utc).replace(tzinfo=None)
+        result = self.db.execute(
+            update(Conversation)
+            .where(*_owned_filters(conversation_id, user_id, created_at))
+            .values(document_scope=document_scope, updated_at=now)
+        )
+        self.db.commit()
+        if result.rowcount != 1:
+            return None
+        return self.get_owned_conversation(conversation_id, user_id, created_at)
 
 
 def is_foreign_key_violation(exc: BaseException) -> bool:

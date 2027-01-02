@@ -19,6 +19,7 @@ from sqlalchemy.orm import Session as DBSession
 
 from backend.models.collection import Collection
 from backend.models.document import Document
+from backend.models.document_chunk import DocumentChunk
 from backend.services.chroma_pool import get_vector_client
 from backend.services.keyword_boost import apply_boost, boost_settings
 
@@ -364,6 +365,17 @@ class DocumentService:
                 chunks = chunk_text(text)
 
             document.chunk_count = len(chunks)
+            self.db.query(DocumentChunk).filter(
+                DocumentChunk.document_id == document.id
+            ).delete(synchronize_session=False)
+            self.db.add_all(
+                DocumentChunk(
+                    document_id=document.id,
+                    chunk_index=index,
+                    content=chunk,
+                )
+                for index, chunk in enumerate(chunks)
+            )
 
             # Index chunks in ChromaDB
             if self._chroma_available and self._vector_client and chunks:
@@ -375,6 +387,8 @@ class DocumentService:
                         "chunk_index": i,
                         "filename": filename,
                         "collection_id": collection_id or -1,
+                        "user_id": user_id,
+                        "document_created_at": document.created_at.isoformat(),
                     }
                     for i in range(len(chunks))
                 ]
@@ -469,12 +483,41 @@ class DocumentService:
             documents = results["documents"][0]
             distances = results["distances"][0] if results.get("distances") else [0] * len(documents)
             metadatas = results["metadatas"][0] if results.get("metadatas") else [{}] * len(documents)
+            document_ids = set()
+            for meta in metadatas:
+                try:
+                    document_ids.add(int((meta or {}).get("document_id")))
+                except (TypeError, ValueError):
+                    continue
+            owned = {
+                item.id: item
+                for item in self.db.query(Document)
+                .filter(
+                    Document.user_id == user_id,
+                    Document.status == "ready",
+                    Document.id.in_(document_ids or {-1}),
+                )
+                .all()
+            }
             for i, doc in enumerate(documents):
                 meta = (metadatas[i] if i < len(metadatas) else {}) or {}
+                try:
+                    document_id = int(meta.get("document_id"))
+                except (TypeError, ValueError):
+                    continue
+                owner_document = owned.get(document_id)
+                if (
+                    owner_document is None
+                    or owner_document.created_at is None
+                    or meta.get("user_id") != user_id
+                    or meta.get("document_created_at")
+                    != owner_document.created_at.isoformat()
+                ):
+                    continue
                 # Convert distance to similarity (lower distance = higher similarity)
                 similarity = 1.0 / (1.0 + (distances[i] if i < len(distances) else 0))
                 formatted_results.append({
-                    "document_id": meta.get("document_id", 0),
+                    "document_id": document_id,
                     "filename": meta.get("filename", "Unknown"),
                     "chunk_text": doc,
                     "similarity": similarity,
@@ -576,13 +619,36 @@ class DocumentService:
         """Return the stored text of one chunk, or None if unavailable."""
         if not self._chroma_available or not self._vector_client:
             return None
+        document = (
+            self.db.query(Document)
+            .filter(
+                Document.id == document_id,
+                Document.user_id == user_id,
+                Document.status == "ready",
+            )
+            .first()
+        )
+        if document is None:
+            return None
         try:
             collection = self._vector_client.get_or_create_collection(
                 self._get_collection_name(user_id)
             )
-            res = collection.get(ids=[f"doc_{document_id}_chunk_{chunk_index}"])
+            res = collection.get(
+                ids=[f"doc_{document_id}_chunk_{chunk_index}"],
+                include=["documents", "metadatas"],
+            )
             docs = res.get("documents") or []
-            return docs[0] if docs else None
+            metadatas = res.get("metadatas") or []
+            metadata = metadatas[0] if metadatas else {}
+            if (
+                not docs
+                or document.created_at is None
+                or metadata.get("user_id") != user_id
+                or metadata.get("document_created_at") != document.created_at.isoformat()
+            ):
+                return None
+            return docs[0]
         except Exception as e:
             logger.warning(f"Failed to fetch chunk {document_id}/{chunk_index}: {e}")
             return None

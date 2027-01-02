@@ -6,6 +6,7 @@ from backend.database import Base
 
 class Conversation(Base):
     __tablename__ = "conversations"
+    __table_args__ = {"sqlite_autoincrement": True}
 
     id = Column(Integer, primary_key=True, index=True)
     user_id = Column(Integer, ForeignKey("users.id"), nullable=False)
@@ -24,7 +25,10 @@ class Conversation(Base):
 
     user = relationship("User", backref="conversations")
     messages = relationship(
-        "Message", back_populates="conversation", cascade="all, delete-orphan"
+        "Message",
+        back_populates="conversation",
+        cascade="all, delete-orphan",
+        passive_deletes=True,
     )
     persona = relationship("Persona")
 

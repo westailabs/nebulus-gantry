@@ -16,6 +16,7 @@ from backend.models.conversation import Conversation  # noqa: E402, F401
 from backend.models.message import Message  # noqa: E402, F401
 from backend.models.collection import Collection  # noqa: E402, F401
 from backend.models.document import Document  # noqa: E402, F401
+from backend.models.document_chunk import DocumentChunk  # noqa: E402, F401
 from backend.models.persona import Persona  # noqa: E402, F401
 from backend.services.auth_service import AuthService  # noqa: E402
 from backend.services.document_service import (  # noqa: E402
@@ -217,6 +218,10 @@ class TestDocumentUpload:
         assert document.id is not None
         assert document.filename == "test.txt"
         assert document.content_type == "txt"
+        chunks = db.query(DocumentChunk).filter_by(document_id=document.id).all()
+        assert [(item.chunk_index, item.content) for item in chunks] == [
+            (0, "This is test content for the document.")
+        ]
         assert document.status == "ready"
         assert document.chunk_count >= 1
 
@@ -356,14 +361,29 @@ class TestDocumentSearch:
     def test_search_with_mock_chroma(self, mock_get_vc, db):
         """Tests search with mocked VectorClient results."""
         mock_vc = MagicMock()
+        user = _make_user(db)
+        document = Document(
+            user_id=user.id,
+            filename="test.txt",
+            content_type="text/plain",
+            file_size=1,
+            status="ready",
+        )
+        db.add(document)
+        db.commit()
+        db.refresh(document)
         mock_vc.search.return_value = {
             "documents": [["Test document content"]],
             "distances": [[0.5]],
-            "metadatas": [[{"document_id": 1, "filename": "test.txt", "chunk_index": 0}]],
+            "metadatas": [[{
+                "document_id": document.id,
+                "filename": "test.txt",
+                "chunk_index": 0,
+                "user_id": user.id,
+                "document_created_at": document.created_at.isoformat(),
+            }]],
         }
         mock_get_vc.return_value = mock_vc
-
-        user = _make_user(db)
         service = DocumentService(db)
 
         results = service.search_documents(user.id, "test query", top_k=5)
@@ -371,6 +391,66 @@ class TestDocumentSearch:
         assert len(results) == 1
         assert results[0]["filename"] == "test.txt"
         assert results[0]["chunk_text"] == "Test document content"
+
+    @patch("backend.services.document_service.get_vector_client")
+    def test_search_ignores_stale_chunks_without_owned_sql_document(self, mock_get_vc, db):
+        user = _make_user(db)
+        other = _make_user(db, "other-search-owner@example.com")
+        foreign_document = Document(
+            user_id=other.id,
+            filename="foreign.txt",
+            content_type="text/plain",
+            file_size=1,
+            status="ready",
+        )
+        db.add(foreign_document)
+        db.commit()
+        db.refresh(foreign_document)
+        mock_vc = MagicMock()
+        mock_vc.search.return_value = {
+            "documents": [["foreign private text"]],
+            "distances": [[0.1]],
+            "metadatas": [[{
+                "document_id": foreign_document.id,
+                "filename": "foreign.txt",
+                "chunk_index": 0,
+                "user_id": user.id,
+                "document_created_at": foreign_document.created_at.isoformat(),
+            }]],
+        }
+        mock_get_vc.return_value = mock_vc
+
+        assert DocumentService(db).search_documents(user.id, "query") == []
+
+    def test_get_chunk_text_requires_owned_document_and_matching_vector_metadata(self, db):
+        from datetime import datetime, timezone
+
+        user = _make_user(db)
+        document = Document(
+            user_id=user.id,
+            filename="owned.txt",
+            content_type="text/plain",
+            file_size=1,
+            status="ready",
+            created_at=datetime.now(timezone.utc),
+        )
+        db.add(document)
+        db.commit()
+        db.refresh(document)
+        service = DocumentService(db)
+        collection = MagicMock()
+        collection.get.return_value = {
+            "documents": ["old account's text"],
+            "metadatas": [{
+                "user_id": user.id,
+                "document_created_at": "2020-01-01T00:00:00",
+            }],
+        }
+        service._vector_client = MagicMock()
+        service._vector_client.get_or_create_collection.return_value = collection
+        service._chroma_available = True
+
+        assert service.get_chunk_text(user.id, document.id, 0) is None
 
 
 # -- Test CSV Extraction -----------------------------------------------------

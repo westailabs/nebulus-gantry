@@ -1,5 +1,7 @@
 """Tests for admin routes and role-based access control."""
+import json
 import os
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 # Set test database URL before any backend imports to avoid the module-level
@@ -17,7 +19,18 @@ from backend.dependencies import get_db  # noqa: E402
 from backend.main import app  # noqa: E402
 from backend.models.user import User  # noqa: E402, F401
 from backend.models.session import Session  # noqa: E402, F401
+from backend.models.collection import Collection  # noqa: E402, F401
+from backend.models.conversation import Conversation  # noqa: E402, F401
+from backend.models.document import Document  # noqa: E402, F401
+from backend.models.document_chunk import DocumentChunk  # noqa: E402, F401
+from backend.models.message import Message  # noqa: E402, F401
+from backend.models.persona import Persona  # noqa: E402, F401
+from backend.models.audit_event import AuditEvent  # noqa: E402, F401
 from backend.services.auth_service import AuthService  # noqa: E402
+from backend.services.chat_service import ChatService  # noqa: E402
+from backend.services.document_service import DocumentService  # noqa: E402
+from backend.services.runner.task_store import TaskStore  # noqa: E402
+from backend.services.preview_store import PreviewNotFound, PreviewStore  # noqa: E402
 
 
 # ── Test database setup ──────────────────────────────────────────────────────
@@ -833,6 +846,290 @@ class TestUserManagementCRUD:
         emails = {u["email"] for u in list_resp.json()["users"]}
         assert "user@test.com" not in emails
 
+    def test_delete_user_with_conversations(self, client, db, admin_user, regular_user):
+        """Deleting a user who has conversations must succeed and remove those rows."""
+        user_obj, _ = regular_user
+        user_id = user_obj.id
+        _, admin_token = admin_user
+        chat = ChatService(db)
+        conv = chat.create_conversation(user_id, title="Owned thread")
+        chat.add_message(
+            conv.id,
+            "user",
+            "keep until user delete",
+            user_id=user_id,
+            created_at=conv.created_at,
+        )
+        conv_id = conv.id
+        response = client.delete(
+            f"/api/admin/users/{user_id}",
+            cookies={"session_token": admin_token},
+        )
+        assert response.status_code == 200
+        db.expire_all()
+        assert db.query(User).filter(User.id == user_id).first() is None
+        assert db.query(Conversation).filter(Conversation.id == conv_id).first() is None
+        assert (
+            db.query(Message).filter(Message.conversation_id == conv_id).count() == 0
+        )
+
+    def test_delete_user_removes_only_their_documents_and_collections(
+        self, client, db, admin_user, regular_user
+    ):
+        user_obj, _ = regular_user
+        other = User(
+            email="other-docs@test.com",
+            password_hash="x",
+            display_name="Other User",
+            role="user",
+        )
+        db.add(other)
+        db.commit()
+        target_collection = Collection(user_id=user_obj.id, name="Target")
+        other_collection = Collection(user_id=other.id, name="Other")
+        db.add_all([target_collection, other_collection])
+        db.commit()
+        target_document = Document(
+            user_id=user_obj.id,
+            collection_id=target_collection.id,
+            filename="target.txt",
+            content_type="text/plain",
+            file_size=1,
+        )
+        other_document = Document(
+            user_id=other.id,
+            collection_id=other_collection.id,
+            filename="other.txt",
+            content_type="text/plain",
+            file_size=1,
+        )
+        db.add_all([target_document, other_document])
+        db.commit()
+        target_document_id = target_document.id
+        target_collection_id = target_collection.id
+        other_document_id = other_document.id
+        other_collection_id = other_collection.id
+        _, admin_token = admin_user
+
+        response = client.delete(
+            f"/api/admin/users/{user_obj.id}",
+            cookies={"session_token": admin_token},
+        )
+
+        assert response.status_code == 200
+        db.expire_all()
+        assert db.query(Document).filter_by(id=target_document_id).first() is None
+        assert db.query(Collection).filter_by(id=target_collection_id).first() is None
+        assert db.query(Document).filter_by(id=other_document_id).first() is not None
+        assert db.query(Collection).filter_by(id=other_collection_id).first() is not None
+
+    def test_delete_user_removes_persona_chroma_and_audits_counts(
+        self, client, db, admin_user, regular_user
+    ):
+        user, _ = regular_user
+        user_id = user.id
+        admin, token = admin_user
+        persona = Persona(user_id=user_id, name="Private", system_prompt="private prompt")
+        db.add(persona)
+        db.commit()
+        persona_id = persona.id
+        conversation = ChatService(db).create_conversation(user_id)
+        conversation_id = conversation.id
+        ChatService(db).add_message(
+            conversation_id, "user", "private text",
+            user_id=user_id, created_at=conversation.created_at,
+        )
+        collection = Collection(user_id=user_id, name="private")
+        db.add(collection)
+        db.flush()
+        db.add(Document(
+            user_id=user_id, collection_id=collection.id, filename="private.txt",
+            content_type="text/plain", file_size=1,
+        ))
+        db.commit()
+        chroma = MagicMock()
+        doc_collection = MagicMock()
+        doc_collection.metadata = {}
+        messages_collection = MagicMock()
+        messages_collection.metadata = {}
+        chroma.list_collections.return_value = [
+            SimpleNamespace(name=f"user_{user_id}_documents"),
+            SimpleNamespace(name=f"user_{user_id}_messages"),
+        ]
+        chroma.get_collection.side_effect = [doc_collection, messages_collection]
+        with patch("backend.routers.admin.get_chroma_client", return_value=chroma):
+            response = client.delete(
+                f"/api/admin/users/{user_id}", cookies={"session_token": token}
+            )
+        assert response.status_code == 200
+        chroma.delete_collection.assert_not_called()
+        assert doc_collection.modify.call_args.kwargs["name"].startswith(
+            f"quarantine_{user_id}_documents_"
+        )
+        assert messages_collection.modify.call_args.kwargs["name"].startswith(
+            f"quarantine_{user_id}_messages_"
+        )
+        db.expire_all()
+        assert db.query(Persona).filter_by(id=persona_id).first() is None
+        listing = client.get("/api/personas", cookies={"session_token": token})
+        assert listing.status_code == 200
+        assert persona_id not in [item["id"] for item in listing.json()]
+        assert client.get(
+            f"/api/personas/{persona_id}", cookies={"session_token": token}
+        ).status_code == 404
+        audit = db.query(AuditEvent).filter_by(
+            action="user.delete", resource_id=user_id, user_id=admin.id
+        ).one()
+        assert json.loads(audit.detail) == {
+            "conversation_ids": [conversation_id],
+            "conversations": 1,
+            "messages": 1,
+            "documents": 1,
+            "collections": 1,
+            "personas": 1,
+            "role": "user",
+        }
+
+    def test_delete_user_logs_chroma_failure_without_exception_text(
+        self, client, admin_user, regular_user, caplog
+    ):
+        user, _ = regular_user
+        user_id = user.id
+        _, token = admin_user
+        chroma = MagicMock()
+        collection = MagicMock()
+        collection.metadata = {}
+        collection.modify.side_effect = RuntimeError("private document text")
+        chroma.list_collections.return_value = [
+            SimpleNamespace(name=f"user_{user_id}_documents")
+        ]
+        chroma.get_collection.return_value = collection
+        with patch("backend.routers.admin.get_chroma_client", return_value=chroma):
+            response = client.delete(
+                f"/api/admin/users/{user_id}", cookies={"session_token": token}
+            )
+        assert response.status_code == 200
+        assert f"ChromaDB cleanup failed for user_id={user_id} collection=documents" in caplog.text
+        assert "private document text" not in caplog.text
+
+    def test_deleted_highest_user_id_is_not_reused_after_vector_cleanup_failure(
+        self, client, db, admin_user, regular_user
+    ):
+        user, _ = regular_user
+        old_id = user.id
+        _, token = admin_user
+        stale_document = Document(
+            user_id=old_id,
+            filename="old.txt",
+            content_type="text/plain",
+            file_size=1,
+            status="ready",
+        )
+        db.add(stale_document)
+        db.commit()
+        db.refresh(stale_document)
+        old_doc_id = stale_document.id
+        chroma = MagicMock()
+        collection = MagicMock()
+        collection.metadata = {}
+        collection.modify.side_effect = RuntimeError("cleanup failure")
+        chroma.list_collections.return_value = [
+            SimpleNamespace(name=f"user_{old_id}_documents")
+        ]
+        chroma.get_collection.return_value = collection
+        with patch("backend.routers.admin.get_chroma_client", return_value=chroma):
+            deleted = client.delete(
+                f"/api/admin/users/{old_id}", cookies={"session_token": token}
+            )
+        assert deleted.status_code == 200
+
+        created = client.post(
+            "/api/admin/users",
+            json={
+                "email": "replacement@test.com",
+                "password": "replacement-password",
+                "display_name": "Replacement",
+            },
+            cookies={"session_token": token},
+        )
+        assert created.status_code == 201
+        replacement_id = created.json()["id"]
+        assert replacement_id > old_id
+
+        vector = MagicMock()
+        vector.search.return_value = {
+            "documents": [["old account private text"]],
+            "distances": [[0.1]],
+            "metadatas": [[{
+                "document_id": old_doc_id,
+                "filename": "old.txt",
+                "chunk_index": 0,
+                "user_id": old_id,
+                "document_created_at": stale_document.created_at.isoformat(),
+            }]],
+        }
+        with patch("backend.services.document_service.get_vector_client", return_value=vector):
+            assert DocumentService(db).search_documents(replacement_id, "old") == []
+        assert vector.search.call_args.args[0] == f"user_{replacement_id}_documents"
+
+        import asyncio
+        from backend.services.memory_service import MemoryService
+
+        memory_vector = MagicMock()
+        memory_vector.search.side_effect = lambda name, query, n_results: {
+            "documents": [["old account memory"]] if name == f"user_{old_id}_messages"
+            else [[]],
+            "distances": [[0.1]] if name == f"user_{old_id}_messages" else [[]],
+            "metadatas": [[{}]] if name == f"user_{old_id}_messages" else [[]],
+        }
+        with patch(
+            "backend.services.memory_service.get_vector_client",
+            return_value=memory_vector,
+        ):
+            memory = MemoryService(replacement_id)
+            assert asyncio.run(memory.search_similar("old")) == []
+        assert memory_vector.search.call_args.args[0] == f"user_{replacement_id}_messages"
+
+    def test_delete_user_invalidates_pending_work_and_removes_graph(
+        self, client, admin_user, regular_user, tmp_path, monkeypatch
+    ):
+        from backend.routers import admin as admin_router
+
+        user, _ = regular_user
+        user_id = user.id
+        _, token = admin_user
+        tasks = TaskStore()
+        pending = tasks.create("pending prompt", user_id)
+        completed = tasks.create("done", user_id)
+        tasks.update(completed.id, status="applied")
+        another_user_task = tasks.create("other user's task", user_id + 100)
+        previews = PreviewStore()
+        pending_preview = previews.create(
+            "runner.plan_apply", {"prompt": "private"}, created_by=user_id
+        )
+        other_preview = previews.create(
+            "runner.plan_apply", {"prompt": "other"}, created_by=user_id + 100
+        )
+        runner = SimpleNamespace(tasks=tasks, previews=previews)
+        graph = tmp_path / f"user_{user_id}_graph.json"
+        graph.write_text('{"private":"graph"}')
+        monkeypatch.setattr(admin_router, "DATA_DIR", tmp_path)
+
+        with patch("backend.routers.admin.get_runner_service", return_value=runner):
+            response = client.delete(
+                f"/api/admin/users/{user_id}", cookies={"session_token": token}
+            )
+
+        assert response.status_code == 200
+        assert tasks.get(pending.id).status == "failed"
+        assert tasks.get(pending.id).preview_id is None
+        assert tasks.get(completed.id).status == "applied"
+        assert tasks.get(another_user_task.id).status == "created"
+        with pytest.raises(PreviewNotFound):
+            previews.get(pending_preview.preview_id)
+        assert previews.get(other_preview.preview_id) is other_preview
+        assert not graph.exists()
+
     def test_delete_user_not_found_404(self, client, admin_user):
         """DELETE /admin/users/:id with non-existent id returns 404."""
         _, token = admin_user
@@ -1014,3 +1311,36 @@ class TestAdminResetClearsLoginLockout:
         assert r.status_code == 200
         ok = client.post("/api/auth/login", json={"email": "locked@test.com", "password": "newpass456"})
         assert ok.status_code == 200
+
+
+class TestVectorCleanupSafety:
+    def test_failed_delete_commit_never_quarantines(self, client, db, admin_user, regular_user):
+        from sqlalchemy.orm import Session as SQLSession
+
+        user, _ = regular_user
+        user_id = user.id
+        _, token = admin_user
+        chroma = MagicMock()
+        with patch("backend.routers.admin.get_chroma_client", return_value=chroma):
+            with patch.object(SQLSession, "commit", side_effect=RuntimeError("commit failed")):
+                with pytest.raises(RuntimeError, match="commit failed"):
+                    client.delete(
+                        f"/api/admin/users/{user_id}", cookies={"session_token": token}
+                    )
+        chroma.list_collections.assert_not_called()
+        db.expire_all()
+        assert db.query(User).filter_by(id=user_id).one()
+
+    def test_failed_cleanup_is_retained_and_skips_live_user(self, db, regular_user):
+        from backend.models.pending_vector_cleanup import PendingVectorCleanup
+        from backend.services.vector_quarantine import retry_vector_cleanups
+
+        user, _ = regular_user
+        name = f"user_{user.id}_documents"
+        db.add(PendingVectorCleanup(collection_name=name, user_id=user.id))
+        db.commit()
+        chroma = MagicMock()
+        retry_vector_cleanups(db.get_bind(), chroma)
+        chroma.list_collections.assert_not_called()
+        db.expire_all()
+        assert db.get(PendingVectorCleanup, name) is not None

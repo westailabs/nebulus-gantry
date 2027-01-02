@@ -5,6 +5,7 @@ import { useConfigStore } from '../../stores/configStore';
 import { useDocumentStore } from '../../stores/documentStore';
 
 const fetchCollections = vi.fn();
+const fetchDocuments = vi.fn();
 const sampleCollection = {
   id: 3, user_id: 2, name: 'SAMPLE Clients (synthetic)', description: null,
   document_count: 7, created_at: '', updated_at: '',
@@ -14,7 +15,8 @@ describe('Client Files pane (CPA demo mode)', () => {
   beforeEach(() => {
     vi.clearAllMocks();
     useDocumentStore.setState({
-      collections: [], documents: [], selectedCollectionId: null, isLoading: false, fetchCollections,
+      collections: [], documents: [], selectedCollectionId: null, isLoading: false,
+      fetchCollections, fetchDocuments,
     } as never);
   });
 
@@ -56,5 +58,31 @@ describe('Client Files pane (CPA demo mode)', () => {
     expect(screen.getByRole('button', { name: /Knowledge Vault/ })).toHaveAttribute('aria-expanded', 'false');
     act(() => useConfigStore.setState({ demoMode: true, loaded: true }));
     expect(screen.getByRole('button', { name: /Client Files/ })).toHaveAttribute('aria-expanded', 'true');
+  });
+
+  it('loads unfiled documents and identifies those needing re-upload', () => {
+    useConfigStore.setState({ demoMode: true, firmName: '', loaded: true });
+    useDocumentStore.setState({
+      documents: [
+        {
+          id: 8, filename: 'old.txt', content_type: 'txt', file_size: 10,
+          chunk_count: 1, status: 'needs_reupload', error_message: null,
+          collection_id: null, created_at: '',
+        },
+        {
+          id: 9, filename: 'cached.txt', content_type: 'txt', file_size: 20,
+          chunk_count: 1, status: 'reindex_pending', error_message: null,
+          collection_id: null, created_at: '',
+        },
+      ],
+    });
+    render(<KnowledgeVault />);
+    expect(fetchDocuments).toHaveBeenCalledWith(undefined);
+    expect(screen.getByText('old.txt')).toBeInTheDocument();
+    expect(screen.getByText('Needs re-upload')).toBeInTheDocument();
+    expect(screen.getByText('cached.txt')).toBeInTheDocument();
+    expect(screen.getByText('Reindex pending')).toBeInTheDocument();
+    expect(screen.queryByText('10 B')).not.toBeInTheDocument();
+    expect(screen.queryByText('20 B')).not.toBeInTheDocument();
   });
 });

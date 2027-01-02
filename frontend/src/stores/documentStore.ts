@@ -91,7 +91,6 @@ export const useDocumentStore = create<DocumentState>((set, get) => ({
 
   selectCollection: (id: number | null) => {
     set({ selectedCollectionId: id });
-    get().fetchDocuments(id ?? undefined);
   },
 
   fetchDocuments: async (collectionId?: number) => {
